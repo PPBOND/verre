@@ -1,7 +1,7 @@
 import { ArrowDownIcon, ArrowUpIcon, MinusIcon, PlusIcon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { client } from "~/api/client";
-import type { GitFileChange, GitReviewGap, GitReviewResult, GitReviewRow } from "~/api/types";
+import type { GitFileChange, GitReviewGap, GitReviewResult, GitReviewRow, ReviewNote } from "~/api/types";
 import { useT } from "~/i18n";
 import { cn } from "~/lib/utils";
 import { errorMessage } from "~/state/toast";
@@ -18,6 +18,10 @@ const EMPTY_GAP: ExpandedGap = { above: [], below: [], end: false };
 const CONTEXT_PAGE = 100;
 const CONTEXT_BUDGET = 2_000;
 
+function isNoteRow(entry: ContextRow | ContextGap, note: ReviewNote) {
+  return "row" in entry && (note.side === "old" ? entry.row.oldLine : entry.row.newLine) === note.startLine;
+}
+
 function GitReviewContent({ cwd, latest, failure, visible }: {
   cwd: string; latest: GitReviewResult; failure?: string; visible: boolean;
 }) {
@@ -25,6 +29,7 @@ function GitReviewContent({ cwd, latest, failure, visible }: {
   const highlight = useHighlighter();
   const [result, setResult] = useState(latest);
   const [expansion, setExpansion] = useState<{ snapshot: string; gaps: Record<number, ExpandedGap> }>();
+  const [location, setLocation] = useState<{ snapshot: string; beforeRow: number; rows: ContextRow[] }>();
   const [loadingContext, setLoadingContext] = useState<number>();
   const [contextError, setContextError] = useState<string>();
   const language = result.path.split(".").at(-1);
@@ -37,8 +42,9 @@ function GitReviewContent({ cwd, latest, failure, visible }: {
   useEffect(() => {
     if (!review.draft && result !== latest) setResult(latest);
   }, [review.draft, result, latest]);
-  const [jump, setJump] = useState<{ index: number; request: number }>();
+  const [target, setTarget] = useState<{ note: ReviewNote; request: number }>();
   const expanded = expansion?.snapshot === result.snapshot ? expansion.gaps : NO_CONTEXT;
+  const located = location?.snapshot === result.snapshot ? location : undefined;
   const expandedCount = Object.values(expanded).reduce((sum, detail) => sum + detail.above.length + detail.below.length, 0);
   const { rows, width } = useMemo(() => {
     const entries: (ContextRow | ContextGap)[] = [];
@@ -49,9 +55,16 @@ function GitReviewContent({ cwd, latest, failure, visible }: {
       const gap = gaps.get(index);
       if (!gap) return;
       const detail = expanded[index] ?? EMPTY_GAP;
+      const below = detail.below.at(-1)?.row.oldLine ?? 0;
+      const above = detail.above[0]?.row.oldLine ?? Infinity;
+      const middle = located?.beforeRow === index
+        ? located.rows.filter(({ row }) => (row.oldLine ?? 0) > below && (row.oldLine ?? 0) < above)
+        : [];
       if (detail.below.length) entries.push({ gap, collapse: true });
       entries.push(...detail.below);
       if (!detail.end && (gap.count === null || detail.below.length + detail.above.length < gap.count)) entries.push({ gap });
+      entries.push(...middle);
+      if (middle.length) entries.push({ gap, collapse: true });
       entries.push(...detail.above);
       if (detail.above.length) entries.push({ gap, collapse: true });
     };
@@ -65,7 +78,26 @@ function GitReviewContent({ cwd, latest, failure, visible }: {
     const tail = entries.at(-1);
     if (tail && "row" in tail) last = Math.max(last, tail.row.oldLine ?? 0, tail.row.newLine ?? 0);
     return { rows: entries, width: `${Math.max(3, String(last).length)}ch` };
-  }, [result.rows, result.gaps, expanded]);
+  }, [result.rows, result.gaps, expanded, located]);
+
+  const index = useMemo(() => target?.note.snapshot === result.snapshot
+    ? rows.findIndex((entry) => isNoteRow(entry, target.note)) : -1, [rows, target, result.snapshot]);
+  const jump = useMemo(() => target && index >= 0 ? { index, request: target.request } : undefined, [index, target]);
+
+  async function loadContext(gap: GitReviewGap, offset: number, count: number) {
+    setLoadingContext(gap.beforeRow);
+    setContextError(undefined);
+    try {
+      const context = await client().request("workspace.gitReviewContext", {
+        cwd, path: result.path, oldPath, snapshot: result.snapshot, oldLine: gap.oldLine + offset, newLine: gap.newLine + offset, count,
+      });
+      return context.map((row): ContextRow => ({ row, group: `context:${gap.beforeRow}:${offset}`, context: true }));
+    } catch (error) {
+      setContextError(errorMessage(error));
+    } finally {
+      setLoadingContext(undefined);
+    }
+  }
 
   async function expand(gap: GitReviewGap, direction: "above" | "below") {
     if (loadingContext !== undefined || blocked || review.draft || expandedCount >= CONTEXT_BUDGET) return;
@@ -76,23 +108,40 @@ function GitReviewContent({ cwd, latest, failure, visible }: {
     const offset = direction === "above" && gap.count !== null
       ? gap.count - detail.above.length - count
       : detail.below.length;
-    const snapshot = result.snapshot;
-    setLoadingContext(gap.beforeRow);
-    setContextError(undefined);
-    try {
-      const context = await client().request("workspace.gitReviewContext", {
-        cwd, path: result.path, oldPath, snapshot, oldLine: gap.oldLine + offset, newLine: gap.newLine + offset, count,
-      });
-      const added = context.map((row): ContextRow => ({ row, group: `context:${gap.beforeRow}:${offset}`, context: true }));
-      const next = direction === "above"
-        ? { ...detail, above: [...added, ...detail.above] }
-        : { ...detail, below: [...detail.below, ...added], end: added.length < count };
-      setExpansion({ snapshot, gaps: { ...expanded, [gap.beforeRow]: next } });
-    } catch (error) {
-      setContextError(errorMessage(error));
-    } finally {
-      setLoadingContext(undefined);
+    setTarget(undefined);
+    const added = await loadContext(gap, offset, count);
+    if (!added) return;
+    const next = direction === "above"
+      ? { ...detail, above: [...added, ...detail.above] }
+      : { ...detail, below: [...detail.below, ...added], end: added.length < count };
+    setExpansion({ snapshot: result.snapshot, gaps: { ...expanded, [gap.beforeRow]: next } });
+  }
+
+  async function jumpToNote(note: ReviewNote) {
+    if (note.snapshot !== result.snapshot || blocked) return;
+    const select = () => setTarget((current) => ({ note, request: (current?.request ?? 0) + 1 }));
+    if (rows.some((entry) => isNoteRow(entry, note))) {
+      select();
+      return;
     }
+    if (loadingContext !== undefined || review.draft) return;
+    const start = (gap: GitReviewGap) => note.side === "old" ? gap.oldLine : gap.newLine;
+    const gap = result.gaps?.find((gap) => note.startLine >= start(gap) &&
+      (gap.count === null || note.startLine - start(gap) < gap.count));
+    if (!gap) {
+      setContextError(t("changes.noText"));
+      return;
+    }
+    const count = Math.min(CONTEXT_PAGE, gap.count ?? CONTEXT_PAGE);
+    const offset = Math.max(0, Math.min(note.startLine - start(gap) - Math.floor(count / 2), (gap.count ?? Infinity) - count));
+    const context = await loadContext(gap, offset, count);
+    if (!context) return;
+    if (!context.some((entry) => isNoteRow(entry, note))) {
+      setContextError(t("changes.noText"));
+      return;
+    }
+    setLocation({ snapshot: result.snapshot, beforeRow: gap.beforeRow, rows: context });
+    select();
   }
   const hasRows = !result.binary && result.rows.length > 0;
 
@@ -101,10 +150,7 @@ function GitReviewContent({ cwd, latest, failure, visible }: {
       {oldPath ? <p className="break-all border-b px-3 py-1.5 font-mono text-xs text-muted-foreground">{oldPath} → {result.path}</p> : null}
       {blocked ? <p role={review.draft ? undefined : "status"} className="border-b px-3 py-2 text-xs text-warning-foreground">{blocked}</p> : null}
       {contextError ? <p role="alert" className="border-b px-3 py-2 text-xs text-warning-foreground">{contextError}</p> : null}
-      <ReviewControls review={review} visible={visible} onJump={(note) => {
-        const index = rows.findIndex((entry) => "row" in entry && (note.side === "old" ? entry.row.oldLine : entry.row.newLine) === note.startLine);
-        setJump((current) => ({ index, request: (current?.request ?? 0) + 1 }));
-      }} />
+      <ReviewControls review={review} visible={visible} onJump={(note) => void jumpToNote(note)} />
       {hasRows ? (
         <div className="flex items-center gap-1.5 border-b px-2 py-1.5 text-2xs">
           <span className="rounded bg-diff-deletion px-1.5 py-0.5 text-diff-deletion-foreground">− {t("changes.before")}</span>
@@ -133,6 +179,8 @@ function GitReviewContent({ cwd, latest, failure, visible }: {
                     <Button size="icon-xs" variant="ghost" className="h-5 w-7" aria-label={collapse} title={collapse}
                       disabled={loadingContext !== undefined || !!review.draft} onClick={() => {
                         setExpansion({ snapshot: result.snapshot, gaps: { ...expanded, [gap.beforeRow]: EMPTY_GAP } });
+                        if (located?.beforeRow === gap.beforeRow) setLocation(undefined);
+                        setTarget(undefined);
                         setContextError(undefined);
                       }}><MinusIcon /></Button>
                   ) : null}
@@ -177,14 +225,19 @@ export function GitReview({ cwd, file, revision, visible }: {
 }) {
   const [result, setResult] = useState<GitReviewResult>();
   const [error, setError] = useState<string>();
+  const t = useT();
+  const [loading, setLoading] = useState(false);
   useEffect(() => {
+    if (!visible) return;
     let active = true;
+    setLoading(true);
     client().request("workspace.gitReview", { cwd, path: file.path, oldPath: file.oldPath ?? undefined })
       .then((next) => { if (active) { setResult(next); setError(undefined); } })
-      .catch((err: unknown) => { if (active) setError(errorMessage(err)); });
+      .catch((err: unknown) => { if (active) setError(errorMessage(err)); })
+      .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [cwd, file.path, file.oldPath, revision]);
-  if (result) return <GitReviewContent cwd={cwd} latest={result} failure={error} visible={visible} />;
+  }, [cwd, file.path, file.oldPath, revision, visible]);
+  if (result) return <GitReviewContent cwd={cwd} latest={result} failure={loading ? t("common.loading") : error} visible={visible} />;
   if (error) return <p className="break-words px-3 py-2 text-xs text-destructive-foreground">{error}</p>;
   return <Spinner className="mx-auto my-3 size-3.5 text-muted-foreground" />;
 }
