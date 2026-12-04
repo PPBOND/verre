@@ -91,8 +91,10 @@ export function reviewPages(text: string): ReviewBlock[][] {
     const raw = token.raw;
     const end = raw.trimEnd().length;
     const cost = nodes(token);
-    if (cost <= MAX_NODES && raw.length <= MAX_CHARS && (token.type !== "code" || raw.length <= 2048 && offsets(raw).length <= CHUNK_LINES)) {
-      append(token, base, base < 0 ? -1 : base + end, token.type === "code" ? MAX_NODES : cost);
+    const codeLines = token.type === "code" && raw.length <= 2048 ? offsets(raw).length : 0;
+    if (cost <= MAX_NODES && raw.length <= MAX_CHARS && (token.type !== "code" || codeLines > 0 && codeLines <= CHUNK_LINES)) {
+      const weight = token.type === "code" ? Math.min(MAX_NODES, 6 + codeLines * 2 + Math.ceil(raw.length / 16)) : cost;
+      append(token, base, base < 0 ? -1 : base + end, weight);
       return;
     }
     if (token.type === "list") {

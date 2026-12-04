@@ -380,28 +380,7 @@ pub(crate) fn read_file(
         None if !remote && path.is_absolute() => path,
         None => return Err(bad_request("File preview requires a workspace directory")),
     };
-    let canonical = fs::canonicalize(&target)
-        .map(files::display_path)
-        .map_err(|_| bad_request("File does not exist or cannot be opened"))?;
-    check_preview_target(&canonical, cwd)?;
-    if !canonical.is_file() {
-        return Err(bad_request("Expected a regular file"));
-    }
-
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-    }
-    let file = options.open(&canonical).map_err(internal)?;
-    let metadata = file.metadata().map_err(internal)?;
-    if !metadata.is_file() {
-        return Err(bad_request("Expected a regular file"));
-    }
-    let resolved = files::display_path(opened_file_path(&file).map_err(internal)?);
-    check_preview_target(&resolved, cwd)?;
+    let (file, metadata, resolved) = open_preview_file(&target, cwd)?;
 
     let extension = target
         .extension()
@@ -460,6 +439,34 @@ pub(crate) fn read_file(
         content,
         review,
     })
+}
+
+fn open_preview_file(
+    target: &Path,
+    cwd: Option<&Path>,
+) -> Result<(fs::File, fs::Metadata, PathBuf)> {
+    let canonical = fs::canonicalize(target)
+        .map(files::display_path)
+        .map_err(|_| bad_request("File does not exist or cannot be opened"))?;
+    check_preview_target(&canonical, cwd)?;
+    if !canonical.is_file() {
+        return Err(bad_request("Expected a regular file"));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(&canonical).map_err(internal)?;
+    let metadata = file.metadata().map_err(internal)?;
+    if !metadata.is_file() {
+        return Err(bad_request("Expected a regular file"));
+    }
+    let resolved = files::display_path(opened_file_path(&file).map_err(internal)?);
+    check_preview_target(&resolved, cwd)?;
+    Ok((file, metadata, resolved))
 }
 
 pub(crate) fn preview_relative(path: &Path) -> String {
@@ -1167,9 +1174,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cwd = files::normalize(temp.path());
         git(&cwd, &["init", "-q"]);
-        let before = (1..=250)
-            .map(|line| format!("context {line:03}\n"))
+        let before = (1..=28_000)
+            .map(|line| format!("context line {line:05}\n"))
             .collect::<String>();
+        assert_eq!(before.len(), 532_000);
         fs::write(cwd.join("context.txt"), &before).unwrap();
         fs::write(cwd.join("replaced.txt"), "before\nold end").unwrap();
         git(&cwd, &["add", "."]);
@@ -1187,7 +1195,9 @@ mod tests {
         );
         git(&cwd, &["rm", "-q", "replaced.txt"]);
         fs::write(cwd.join("replaced.txt"), "after\r\nnew end").unwrap();
-        let after = before.replace("context 130", "changed 130");
+        let after = before
+            .replace("context line 00130", "changed 130")
+            .replace("context line 27000", "changed 27000");
         fs::write(cwd.join("context.txt"), &after).unwrap();
 
         let status = git_status(&cwd).await.unwrap();
@@ -1227,7 +1237,16 @@ mod tests {
         let context = repo.clone().review_context(&request).await.unwrap();
         assert_eq!(context.len(), 100);
         assert_eq!(context[0].new_line, Some(20));
-        assert_eq!(context[99].text, "context 119");
+        assert_eq!(context[99].text, "context line 00119");
+        let deep = GitReviewContextParams {
+            old_line: 26_897,
+            new_line: 26_897,
+            ..request.clone()
+        };
+        let context = repo.clone().review_context(&deep).await.unwrap();
+        assert_eq!(context.len(), 100);
+        assert_eq!(context[0].new_line, Some(26_897));
+        assert_eq!(context[99].text, "context line 26996");
         fs::write(cwd.join("context.txt"), before).unwrap();
         assert!(repo.review_context(&request).await.is_err());
     }

@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 use sha2::{Digest, Sha256};
 use verre_agent_api::Result;
@@ -8,12 +11,13 @@ use verre_proto::rpc::{
 };
 
 use super::{
-    contained_path, has_git_component, preview_relative, read_file, relative_path, Repository,
-    TEXT_LIMIT,
+    contained_path, has_git_component, open_preview_file, preview_relative, read_file,
+    relative_path, Capture, Repository, TEXT_LIMIT,
 };
 use crate::bad_request;
 
 const ROW_LIMIT: usize = 12_000;
+const CONTEXT_SCAN_LIMIT: usize = 8 * 1024 * 1024;
 
 pub(crate) fn file_snapshot(content: &FilePreviewContent) -> Option<FileReview> {
     let FilePreviewContent::Text {
@@ -69,15 +73,27 @@ fn checked_path(root: &Path, raw: &str) -> Result<(String, PathBuf)> {
 }
 
 impl Repository {
-    pub(crate) async fn review(mut self, raw: &str, old: Option<&str>) -> Result<GitReviewResult> {
+    pub(crate) async fn review(self, raw: &str, old: Option<&str>) -> Result<GitReviewResult> {
+        self.review_at(raw, old, None).await
+    }
+
+    async fn review_at(
+        mut self,
+        raw: &str,
+        old: Option<&str>,
+        head: Option<Capture>,
+    ) -> Result<GitReviewResult> {
         let (path, absolute) = checked_path(self.root(), raw)?;
         let old = old
             .map(|raw| checked_path(self.root(), raw).map(|(path, _)| path))
             .transpose()?;
         self.disable_filters().await?;
-        let base = match self.head().await? {
+        let base = match head {
             Some(head) => head,
-            None => self.empty_tree().await?,
+            None => match self.head().await? {
+                Some(head) => head,
+                None => self.empty_tree().await?,
+            },
         };
         let mut paths = vec![path.as_str()];
         if let Some(old) = old.as_deref() {
@@ -260,9 +276,13 @@ impl Repository {
                 "Expected 1–100 context lines with positive offsets",
             ));
         }
+        let Some(head) = self.head().await? else {
+            return Ok(Vec::new());
+        };
+        let commit = head.line().to_owned();
         let latest = self
             .clone()
-            .review(&params.path, params.old_path.as_deref())
+            .review_at(&params.path, params.old_path.as_deref(), Some(head))
             .await?;
         if latest.snapshot != params.snapshot {
             return Err(bad_request(
@@ -284,36 +304,32 @@ impl Repository {
         let Some(old_path) = latest.old_path else {
             return Ok(Vec::new());
         };
-        let Some(head) = self.head().await? else {
-            return Ok(Vec::new());
+        let spec = format!("{commit}:{old_path}");
+        let args = ["show", "--no-textconv", spec.as_str()];
+        let old_read = self.run(&args, CONTEXT_SCAN_LIMIT);
+        let root = self.root().to_owned();
+        let path = relative_path(&latest.path)?;
+        let new_read = async {
+            tokio::task::spawn_blocking(move || {
+                let (file, _, _) = open_preview_file(&root.join(path), Some(&root))?;
+                let mut data = Vec::new();
+                file.take((CONTEXT_SCAN_LIMIT + 1) as u64)
+                    .read_to_end(&mut data)
+                    .map_err(crate::internal)?;
+                Ok::<_, verre_agent_api::AgentError>(data)
+            })
+            .await
+            .map_err(crate::internal)?
         };
-        let old = self
-            .run(
-                &[
-                    "show",
-                    "--no-textconv",
-                    &format!("{}:{old_path}", head.line()),
-                ],
-                TEXT_LIMIT,
-            )
-            .await?;
+        let (old, new) = tokio::try_join!(old_read, new_read)?;
         let Some(old) = old.filter(|capture| !capture.binary) else {
             return Ok(Vec::new());
         };
-        let old_text = String::from_utf8_lossy(&old.data);
-        let old_complete = complete_prefix(&old_text, old.truncated);
-        let file =
-            tokio::task::spawn_blocking(move || read_file(Some(&self.root), &latest.path, false))
-                .await
-                .map_err(crate::internal)??;
-        let FilePreviewContent::Text {
-            text, truncated, ..
-        } = file.content
-        else {
-            return Ok(Vec::new());
-        };
-        let new_complete = complete_prefix(&text, truncated);
+        let truncated = new.len() > CONTEXT_SCAN_LIMIT;
+        let old_complete = context_prefix(&old.data, old.truncated)?;
+        let new_complete = context_prefix(&new[..new.len().min(CONTEXT_SCAN_LIMIT)], truncated)?;
         let mut rows = Vec::new();
+        let mut bytes = 0;
         for (offset, (old, new)) in old_complete
             .lines()
             .skip((params.old_line - 1) as usize)
@@ -326,6 +342,12 @@ impl Repository {
                     "The reviewed context changed. Refresh the diff",
                 ));
             }
+            bytes += new.len();
+            if bytes > TEXT_LIMIT {
+                return Err(bad_request(
+                    "The requested context exceeds the response size limit",
+                ));
+            }
             let offset = offset as u32;
             rows.push(row(
                 Kind::Context,
@@ -336,18 +358,31 @@ impl Repository {
         }
         if rows.len() < params.count as usize && (gap.count.is_some() || truncated || old.truncated)
         {
-            return Err(bad_request("Context is outside the readable file preview"));
+            return Err(bad_request(
+                "Context is outside the 8 MiB scan limit or no longer matches the file",
+            ));
         }
         Ok(rows)
     }
 }
 
-fn complete_prefix(text: &str, truncated: bool) -> &str {
-    if truncated && !text.ends_with('\n') {
-        text.rsplit_once('\n').map_or("", |(prefix, _)| prefix)
+fn context_prefix(data: &[u8], truncated: bool) -> Result<&str> {
+    let complete = if truncated && !data.ends_with(b"\n") {
+        &data[..data
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |index| index + 1)]
     } else {
-        text
+        data
+    };
+    if complete
+        .iter()
+        .any(|byte| *byte < b' ' && !matches!(byte, b'\n' | b'\r' | b'\t' | 0x0c))
+    {
+        return Err(bad_request("Git context is only available for text files"));
     }
+    std::str::from_utf8(complete)
+        .map_err(|_| bad_request("Git context is only available for UTF-8 text"))
 }
 
 fn row(kind: Kind, text: &str, old_line: Option<u32>, new_line: Option<u32>) -> GitReviewRow {

@@ -50,9 +50,23 @@ fn main() {
         fake_tailscale(port.to_str().unwrap());
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
+    let mode = std::env::args().nth(1);
+    let review_browser = mode.as_deref() == Some("--workspace-review-fixture");
+    let reopen = mode.as_deref() == Some("--workspace-review-reopen");
+    let fixture_root = if review_browser || reopen {
+        std::env::args_os().nth(2).map(std::path::PathBuf::from)
+    } else {
+        None
+    };
+    assert!(!reopen || fixture_root.is_some());
+    let temp = fixture_root.is_none().then(|| tempfile::tempdir().unwrap());
     // Temp paths can be spelled through a symlink (macOS) or an 8.3 short name (Windows).
-    let canonical = temp.path().canonicalize().unwrap();
+    let canonical = fixture_root
+        .as_deref()
+        .or_else(|| temp.as_ref().map(|dir| dir.path()))
+        .unwrap()
+        .canonicalize()
+        .unwrap();
     let resolved = match canonical
         .to_str()
         .and_then(|text| text.strip_prefix(r"\\?\"))
@@ -67,6 +81,20 @@ fn main() {
     std::env::remove_var("VERRE_WEB_DIR");
     std::env::set_var("VERRE_TEST_LAN_ADDRESS", "127.0.0.1");
     let cwd = path.join("workspace");
+    if reopen {
+        assert!(cwd.join(".git").exists());
+        assert!(path.join(".claude/fake-transcript").is_file());
+        assert!(path.join(".verre/config.json").is_file());
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(browser_fixture(path, &cwd));
+        return;
+    }
+    if fixture_root.is_some() {
+        assert!(fs::read_dir(path).unwrap().next().is_none());
+    }
     fs::create_dir_all(&cwd).unwrap();
     fs::write(cwd.join(".gitignore"), "ignored.rs\n").unwrap();
     fs::write(cwd.join("file.rs"), "sentinel").unwrap();
@@ -75,8 +103,7 @@ fn main() {
         fs::create_dir(path.join(agent_dir)).unwrap();
         fs::write(path.join(agent_dir).join("sentinel"), agent_dir).unwrap();
     }
-    let review_browser = std::env::args().nth(1).as_deref() == Some("--workspace-review-fixture");
-    let browser = review_browser || std::env::args().nth(1).as_deref() == Some("--browser-fixture");
+    let browser = review_browser || mode.as_deref() == Some("--browser-fixture");
     if review_browser {
         workspace_review_fixture(&cwd);
     }
@@ -168,6 +195,7 @@ fn workspace_review_fixture(cwd: &Path) {
     fs::create_dir(cwd.join("nested")).unwrap();
     fs::write(cwd.join("nested/notes.txt"), "one\r\ntwo\r\nthree\r\nfour").unwrap();
     fs::write(cwd.join("README.md"), "# Heading\r\n\r\nFirst paragraph\r\n\r\n- Alpha\r\n- Beta\r\n\r\n```txt\r\nFenced block\r\n```").unwrap();
+    fs::write(cwd.join("short-review.md"), "# Heading\r\n\r\nBefore the list\r\n\r\n- Alpha\r\n- Beta\r\n\r\n```txt\r\nFenced block\r\n```\r\n\r\nAfter the fence").unwrap();
     fs::create_dir_all(cwd.join("sub/deep")).unwrap();
     fs::write(cwd.join("sub/café.md"), "# Café\r\nSecond line").unwrap();
     fs::write(cwd.join("sub/deep/changed.rs"), "fn old() {}\n").unwrap();
@@ -175,6 +203,14 @@ fn workspace_review_fixture(cwd: &Path) {
         .map(|line| format!("context row {line:04}\n"))
         .collect::<String>();
     fs::write(cwd.join("sub/deep/context.txt"), &context).unwrap();
+    let reopen_text = (1..=80)
+        .map(|line| format!("review row {line:02}\n"))
+        .collect::<String>();
+    fs::write(cwd.join("reopen.txt"), &reopen_text).unwrap();
+    let deep_context = (1..=28_000)
+        .map(|line| format!("context line {line:05}\n"))
+        .collect::<String>();
+    fs::write(cwd.join("deep-context.txt"), &deep_context).unwrap();
     fs::write(cwd.join("gone.txt"), "deleted\n").unwrap();
     fs::write(cwd.join("replace.txt"), "before\nold last").unwrap();
     fs::write(
@@ -233,6 +269,16 @@ fn workspace_review_fixture(cwd: &Path) {
     fs::remove_file(cwd.join("gone.txt")).unwrap();
     fs::write(cwd.join("brand-new.txt"), "untracked").unwrap();
     fs::write(cwd.join("sub/deep/changed.rs"), "fn new() {}\n").unwrap();
+    fs::write(
+        cwd.join("reopen.txt"),
+        reopen_text.replace("review row 20", "initial change"),
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("deep-context.txt"),
+        deep_context.replace("context line 27000", "deep context change"),
+    )
+    .unwrap();
     fs::write(
         cwd.join("sub/deep/context.txt"),
         context
