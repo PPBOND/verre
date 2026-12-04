@@ -8,4 +8,4 @@ path: string,
 /**
  * `modified`, `added`, `deleted`, `renamed`, `untracked`, or `other`.
  */
-status: string, additions: number | null, deletions: number | null, };
+status: string, additions: number | null, deletions: number | null, oldPath: string | null, };

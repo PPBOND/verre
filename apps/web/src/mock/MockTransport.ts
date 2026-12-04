@@ -1,10 +1,12 @@
 import type {
   AgentInfo,
   ContentBlock,
+  GitReviewResult,
   Item,
   ItemOf,
   Project,
   RawEntry,
+  ReviewNote,
   ServerEvent,
   ThreadEvent,
   ThreadSummary,
@@ -38,7 +40,7 @@ const MOCK_GIT_FILES = [
   { path: "apps/web/src/components/RawLogPanel.tsx", status: "modified", additions: 14, deletions: 3 },
   { path: "apps/web/src/components/drawer/ChangesPanel.tsx", status: "untracked", additions: null, deletions: null },
   { path: "docs/screenshot.png", status: "added", additions: null, deletions: null },
-];
+].map((file) => ({ ...file, oldPath: null }));
 
 const MOCK_DIFF = `diff --git a/apps/web/src/components/RawLogPanel.tsx b/apps/web/src/components/RawLogPanel.tsx
 --- a/apps/web/src/components/RawLogPanel.tsx
@@ -139,6 +141,11 @@ export class MockTransport implements Transport {
   private voiceInstalled = new Set<string>();
   private prepared = new Set<string>();
   private prefs: unknown = null;
+  private reviews = new Map<string, ReviewNote[]>();
+
+  private reviewKey(cwd: string, path: string, git: boolean) {
+    return JSON.stringify([cwd, path, git]);
+  }
 
   constructor() {
     for (const thread of buildThreads()) this.threads.set(thread.summary.id, thread);
@@ -809,22 +816,68 @@ export class MockTransport implements Transport {
       if (file.status === "untracked") return { path: file.path, oldText: null, newText: MOCK_NEW_FILE, diff: null, binary: false, truncated: false };
       return { path: file.path, oldText: null, newText: null, diff: MOCK_DIFF, binary: false, truncated: false };
     },
+    "workspace.listFiles": ({ cwd, path }) => {
+      const folder = path ? `${cwd}\\${path.replace(/\//g, "\\")}` : cwd;
+      const entries = new Map(this.list({ path: folder }).entries.map((entry) => [entry.name, entry.isDir]));
+      const prefix = path ? `${path}/` : "";
+      for (const candidate of projectFiles) {
+        if (!candidate.startsWith(prefix)) continue;
+        const [name, ...rest] = candidate.slice(prefix.length).split("/");
+        if (name) entries.set(name, rest.length > 0);
+      }
+      return [...entries].map(([name, isDir]) => ({ name, isDir, path: prefix + name }))
+        .sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name));
+    },
+    "workspace.gitReview": ({ cwd, path }) => {
+      const file = MOCK_GIT_FILES.find((entry) => entry.path === path);
+      if (!file) throw new RpcFailure("not_found", "No such file in the working tree");
+      const binary = path.endsWith(".png");
+      const untracked = file.status === "untracked";
+      const rows: GitReviewResult["rows"] = [];
+      if (untracked) {
+        MOCK_NEW_FILE.trimEnd().split("\n").forEach((text, index) => rows.push({ kind: "added", text, oldLine: null, newLine: index + 1 }));
+      } else if (!binary) {
+        let oldLine = 0;
+        let newLine = 0;
+        for (const text of MOCK_DIFF.trimEnd().split("\n").slice(3)) {
+          if (text.startsWith("@@")) rows.push({ kind: "hunk", text, oldLine: null, newLine: null });
+          else if (text.startsWith("+")) rows.push({ kind: "added", text: text.slice(1), oldLine: null, newLine: ++newLine });
+          else if (text.startsWith("-")) rows.push({ kind: "removed", text: text.slice(1), oldLine: ++oldLine, newLine: null });
+          else rows.push({ kind: "context", text: text.slice(1), oldLine: ++oldLine, newLine: ++newLine });
+        }
+      }
+      const snapshot = this.reviewKey(cwd, path, true);
+      return { path, oldPath: untracked ? null : path, snapshot, rows, binary, truncated: false, notes: this.reviews.get(snapshot) ?? [] };
+    },
+    "workspace.saveReview": ({ cwd, path, id, side, oldPath, startLine, endLine, text, snapshot }) => {
+      const key = this.reviewKey(cwd, path, side !== "source");
+      if (key !== snapshot) throw new RpcFailure("bad_request", "The reviewed snapshot changed");
+      const note = { id, side, path: side === "old" ? oldPath ?? path : path, startLine, endLine, text, snapshot };
+      const notes = this.reviews.get(key) ?? [];
+      this.reviews.set(key, [...notes.filter((existing) => existing.id !== id), note]);
+      return note;
+    },
     "workspace.readFile": (params) => {
       const path = params.path.replace(/\\/g, "/");
       const resolvedPath = /^(?:[a-z]:|\/)/i.test(path) || !params.cwd ? path : `${params.cwd}\\${path.replace(/\//g, "\\")}`;
       if (/\.(?:png|jpe?g|gif|webp)$/i.test(path)) {
         const base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
-        return { path, resolvedPath, sizeBytes: 68, content: { kind: "image", mimeType: "image/png", base64 } };
+        return { path, resolvedPath, sizeBytes: 68, content: { kind: "image", mimeType: "image/png", base64 }, review: null };
       }
       if (/\.(?:pdf|bin|woff2?)$/i.test(path)) {
-        return { path, resolvedPath, sizeBytes: 4096, content: { kind: "unsupported", reason: "Binary file" } };
+        return { path, resolvedPath, sizeBytes: 4096, content: { kind: "unsupported", reason: "Binary file" }, review: null };
       }
       const markdown = /\.(?:md|markdown)$/i.test(path);
       const text = markdown
         ? "# Verre\n\nA thin client for the coding agents already on your machine.\n\n- Zero injection\n- Zero footprint\n\n```ts\nconst answer = 42;\n```\n"
         : MOCK_NEW_FILE + MOCK_DIFF.replace(/^[+-]/gm, "");
       const language = markdown ? "markdown" : (path.split(".").at(-1) ?? null);
-      return { path, resolvedPath, sizeBytes: new TextEncoder().encode(text).length, content: { kind: "text", text, language, truncated: false } };
+      const snapshot = this.reviewKey(params.cwd, params.path, false);
+      return {
+        path, resolvedPath, sizeBytes: new TextEncoder().encode(text).length,
+        content: { kind: "text", text, language, truncated: false },
+        review: { snapshot, lastLine: text.replace(/\n$/, "").split("\n").length, notes: this.reviews.get(snapshot) ?? [] },
+      };
     },
     "workspace.worktrees": (params) => {
       if (!/[\\/]verre(?:-preview-drawer)?$/i.test(params.cwd)) return { isRepo: false, mainRoot: null, worktrees: [] };

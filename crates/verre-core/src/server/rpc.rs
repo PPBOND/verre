@@ -450,6 +450,29 @@ async fn call(
             let cwd = workspace_cwd(state, client, &params.cwd)?;
             output(core.git_diff(&cwd, &params.path, client.remote()).await?)
         }
+        "workspace.gitReview" => {
+            let params: GitReviewParams = parse(params)?;
+            let cwd = workspace_cwd(state, client, &params.cwd)?;
+            output(core.git_review(&cwd, &params, client.remote()).await?)
+        }
+        "workspace.listFiles" => {
+            let params: WorkspaceFileParams = parse(params)?;
+            let cwd = workspace_cwd(state, client, &params.cwd)?;
+            output(
+                tokio::task::spawn_blocking(move || {
+                    files::workspace_entries(&files::directory(&cwd)?, &params.path)
+                })
+                .await
+                .map_err(internal)??,
+            )
+        }
+        "workspace.saveReview" => {
+            let params: ReviewSaveParams = parse(params)?;
+            let cwd = (params.side != ReviewSide::Source)
+                .then(|| workspace_cwd(state, client, &params.cwd))
+                .transpose()?;
+            output(core.save_review(cwd, params, client.remote()).await?)
+        }
         "workspace.readFile" => output(
             core.read_workspace_file(parse(params)?, client.remote())
                 .await?,

@@ -188,6 +188,7 @@ export function PopoverPopup({
   align = "start",
   sideOffset = 6,
   initialFocus,
+  anchor,
 }: {
   children: React.ReactNode;
   className?: string;
@@ -195,10 +196,11 @@ export function PopoverPopup({
   align?: PopoverPrimitive.Positioner.Props["align"];
   sideOffset?: number;
   initialFocus?: PopoverPrimitive.Popup.Props["initialFocus"];
+  anchor?: PopoverPrimitive.Positioner.Props["anchor"];
 }) {
   return (
     <PopoverPrimitive.Portal>
-      <PopoverPrimitive.Positioner side={side} align={align} sideOffset={sideOffset} className="z-[130]">
+      <PopoverPrimitive.Positioner anchor={anchor} side={side} align={align} sideOffset={sideOffset} className="z-[130]">
         <PopoverPrimitive.Popup initialFocus={initialFocus} className={cn(popupClass, "flex-col", className)}>
           {children}
         </PopoverPrimitive.Popup>

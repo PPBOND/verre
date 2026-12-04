@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, RwLock,
@@ -23,13 +23,30 @@ use crate::{
     storage::{Filter, Index, SearchScope},
     updater::{GithubReleasesUpdater, UpdateDriver},
     voice::VoiceManager,
-    workspace,
+    workspace::{self, review},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WindowTheme {
     pub theme: Option<String>,
     pub background: Option<String>,
+}
+
+fn review_key(kind: &str, root: &Path, path: &str) -> String {
+    review::fingerprint(&[
+        kind.as_bytes(),
+        root.to_string_lossy().as_bytes(),
+        path.as_bytes(),
+    ])
+}
+
+fn check_review_snapshot(expected: &str, actual: &str) -> Result<()> {
+    if expected != actual {
+        return Err(bad_request(
+            "The reviewed snapshot changed. Reopen the file to review the latest content",
+        ));
+    }
+    Ok(())
 }
 
 pub struct Core {
@@ -197,10 +214,25 @@ impl Core {
     }
 
     pub(crate) async fn read_workspace_file(
-        &self,
+        self: &Arc<Self>,
         params: WorkspaceFileParams,
         remote: bool,
     ) -> Result<WorkspaceFileResult> {
+        let core = self.clone();
+        let (mut result, key, _) = self.workspace_file(params, remote).await?;
+        if let Some(review) = &mut result.review {
+            review.notes = tokio::task::spawn_blocking(move || core.home.review_notes(&key))
+                .await
+                .map_err(internal)??;
+        }
+        Ok(result)
+    }
+
+    async fn workspace_file(
+        &self,
+        params: WorkspaceFileParams,
+        remote: bool,
+    ) -> Result<(WorkspaceFileResult, String, String)> {
         let projects = remote.then(|| self.projects()).transpose()?;
         tokio::task::spawn_blocking(move || {
             let raw_cwd = params.cwd.trim();
@@ -218,10 +250,123 @@ impl Core {
             } else {
                 Some(files::directory(Path::new(raw_cwd))?)
             };
-            workspace::read_file(cwd.as_deref(), &params.path, remote)
+            let result = workspace::read_file(cwd.as_deref(), &params.path, remote)?;
+            let resolved = Path::new(&result.resolved_path);
+            let (root, relative) = match cwd.as_deref() {
+                Some(root) if remote => (root, resolved),
+                Some(root) => (root, resolved.strip_prefix(root).map_err(internal)?),
+                None => (
+                    resolved
+                        .parent()
+                        .ok_or_else(|| bad_request("Expected a file path"))?,
+                    Path::new(
+                        resolved
+                            .file_name()
+                            .ok_or_else(|| bad_request("Expected a file name"))?,
+                    ),
+                ),
+            };
+            let path = workspace::preview_relative(relative);
+            let key = review_key("source", root, &path);
+            Ok((result, key, path))
         })
         .await
         .map_err(internal)?
+    }
+
+    pub(crate) async fn git_review(
+        self: &Arc<Self>,
+        cwd: &Path,
+        params: &GitReviewParams,
+        remote: bool,
+    ) -> Result<GitReviewResult> {
+        let (mut result, key) = self
+            .git_review_snapshot(cwd, &params.path, params.old_path.as_deref(), remote)
+            .await?;
+        let core = self.clone();
+        result.notes = tokio::task::spawn_blocking(move || core.home.review_notes(&key))
+            .await
+            .map_err(internal)??;
+        Ok(result)
+    }
+
+    async fn git_review_snapshot(
+        &self,
+        cwd: &Path,
+        path: &str,
+        old_path: Option<&str>,
+        remote: bool,
+    ) -> Result<(GitReviewResult, String)> {
+        let repo = if remote {
+            self.remote_repository(cwd).await?
+        } else {
+            workspace::Repository::discover(cwd).await?
+        }
+        .ok_or_else(|| bad_request("Workspace is not inside a Git work tree"))?;
+        let root = repo.root().to_owned();
+        let result = repo.review(path, old_path).await?;
+        let key = review_key("git", &root, &result.path);
+        Ok((result, key))
+    }
+
+    pub(crate) async fn save_review(
+        self: &Arc<Self>,
+        cwd: Option<PathBuf>,
+        params: ReviewSaveParams,
+        remote: bool,
+    ) -> Result<ReviewNote> {
+        let text = params.text.trim();
+        if params.id.len() != 32
+            || !params.id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || text.is_empty()
+            || text.len() > 4096
+            || params.start_line == 0
+            || params.start_line > params.end_line
+        {
+            return Err(bad_request(
+                "Expected a review note with a valid line range and up to 4096 bytes of text",
+            ));
+        }
+        let (key, path) = if let Some(cwd) = cwd {
+            let (result, key) = self
+                .git_review_snapshot(&cwd, &params.path, params.old_path.as_deref(), remote)
+                .await?;
+            check_review_snapshot(&params.snapshot, &result.snapshot)?;
+            let path = review::side_path(&result, params.side, params.start_line, params.end_line)
+                .ok_or_else(|| bad_request("Select complete lines on one side of a Git hunk"))?;
+            (key, path.to_owned())
+        } else {
+            let (file, key, path) = self
+                .workspace_file(
+                    WorkspaceFileParams {
+                        cwd: params.cwd,
+                        path: params.path,
+                    },
+                    remote,
+                )
+                .await?;
+            let file = file
+                .review
+                .ok_or_else(|| bad_request("Expected a text preview"))?;
+            check_review_snapshot(&params.snapshot, &file.snapshot)?;
+            if params.end_line > file.last_line {
+                return Err(bad_request("Select complete lines in the file preview"));
+            }
+            (key, path)
+        };
+        let note = ReviewNote {
+            id: params.id,
+            snapshot: params.snapshot,
+            side: params.side,
+            path,
+            start_line: params.start_line,
+            end_line: params.end_line,
+            text: text.to_owned(),
+        };
+        let core = self.clone();
+        tokio::task::spawn_blocking(move || core.home.save_review_note(&key, note))
+            .await
+            .map_err(internal)?
     }
 
     pub(crate) async fn rollback_thread(

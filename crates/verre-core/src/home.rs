@@ -12,7 +12,8 @@ use subtle::ConstantTimeEq;
 use verre_agent_api::{AgentError, Result};
 use verre_proto::{
     rpc::{
-        AgentOptionsResult, ErrorCode, NotificationMode, RemoteDevice, RemoteSetParams, Settings,
+        AgentOptionsResult, ErrorCode, NotificationMode, RemoteDevice, RemoteSetParams, ReviewNote,
+        Settings,
     },
     RateLimit, RawEntry,
 };
@@ -25,6 +26,7 @@ pub struct Home {
     settings: Mutex<Settings>,
     state: Mutex<State>,
     log_lock: Mutex<()>,
+    review_lock: Mutex<()>,
     _directory_lock: DirectoryLock,
 }
 
@@ -159,6 +161,7 @@ impl Home {
             settings: Mutex::new(settings),
             state: Mutex::new(state),
             log_lock: Mutex::new(()),
+            review_lock: Mutex::new(()),
             _directory_lock: directory_lock,
         })
     }
@@ -266,6 +269,32 @@ impl Home {
 
     pub(crate) fn read_state<T>(&self, action: impl FnOnce(&State) -> T) -> T {
         action(&self.state.lock().unwrap())
+    }
+
+    pub(crate) fn review_notes(&self, key: &str) -> Result<Vec<ReviewNote>> {
+        Ok(read(&self.root.join("reviews").join(format!("{key}.json")))?.unwrap_or_default())
+    }
+
+    pub(crate) fn save_review_note(&self, key: &str, note: ReviewNote) -> Result<ReviewNote> {
+        let _guard = self.review_lock.lock().unwrap();
+        let mut notes = self.review_notes(key)?;
+        if let Some(existing) = notes.iter().find(|existing| existing.id == note.id) {
+            return if existing == &note {
+                Ok(note)
+            } else {
+                Err(crate::bad_request("Review note ID has already been used"))
+            };
+        }
+        if notes.len() >= 200 {
+            return Err(crate::bad_request(
+                "This file has reached the 200-note limit",
+            ));
+        }
+        let folder = self.root.join("reviews");
+        fs::create_dir_all(&folder).map_err(internal)?;
+        notes.push(note.clone());
+        write(&folder.join(format!("{key}.json")), &notes)?;
+        Ok(note)
     }
 
     pub(crate) fn prefs(&self, device_id: &str) -> serde_json::Value {
@@ -549,6 +578,30 @@ fn atomic(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> Resul
     tmp.as_file().sync_all().map_err(internal)?;
     tmp.persist(path).map_err(internal)?;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn review_notes_reopen_from_the_data_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(".verre");
+    let note = ReviewNote {
+        id: "01".repeat(16),
+        snapshot: "snapshot".into(),
+        side: verre_proto::rpc::ReviewSide::New,
+        path: "new path.md".into(),
+        start_line: 4,
+        end_line: 7,
+        text: "Verify this change".into(),
+    };
+    {
+        let home = Home::open(path.clone(), temp.path().to_owned()).unwrap();
+        assert_eq!(home.save_review_note("file", note.clone()).unwrap(), note);
+        assert_eq!(home.save_review_note("file", note.clone()).unwrap(), note);
+    }
+    let home = Home::open(path, temp.path().to_owned()).unwrap();
+    assert_eq!(home.review_notes("file").unwrap(), vec![note]);
+    assert!(home.review_notes("other").unwrap().is_empty());
 }
 
 fn merge(target: &mut serde_json::Value, patch: serde_json::Value) {

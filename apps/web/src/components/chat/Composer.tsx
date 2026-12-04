@@ -8,6 +8,7 @@ import { getDesktopChrome, listenFileDrops, pickSystemFiles } from "~/lib/deskto
 import { cn } from "~/lib/utils";
 import { usePrefs } from "~/state/prefs";
 import { type DraftAttachment, actions, emptyDraft, nextAttachmentId, useStore } from "~/state/store";
+import { Button } from "../ui/button";
 import { errorMessage, toast } from "~/state/toast";
 import { Menu, MenuItem, MenuItemHint, MenuPopup, MenuTrigger, Popover, PopoverPopup, PopoverTrigger, Tip } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
@@ -153,7 +154,7 @@ export interface ComposerProps {
 
 export function Composer(props: ComposerProps) {
   const t = useT();
-  const { text: draft, attachments, mentioned } = useStore((s) => s.drafts[props.draftKey] ?? emptyDraft);
+  const { text: draft, attachments, mentioned, reviews } = useStore((s) => s.drafts[props.draftKey] ?? emptyDraft);
   const [trigger, setTrigger] = useState<Trigger | null>(null);
   const [highlightKey, setHighlightKey] = useState<string | null>(null);
   const [files, setFiles] = useState<{ cwd: string; paths: string[] }>({ cwd: "", paths: [] });
@@ -408,15 +409,21 @@ export function Composer(props: ComposerProps) {
     }
   };
 
-  const hasContent = draft.trim().length > 0 || attachments.length > 0;
+  const hasContent = draft.trim().length > 0 || attachments.length > 0 || reviews.length > 0;
   const canSend = hasContent && !props.readOnly && !props.sendBlocked && !sending;
   const unconfirmed = useStore((s) => !!s.unconfirmedDrafts[props.draftKey]);
 
+  const reviewLabel = (note: (typeof reviews)[number]) => {
+    const end = note.startLine === note.endLine ? "" : `–${note.endLine}`;
+    const side = note.side === "source" ? "" : ` · ${t(note.side === "old" ? "review.old" : "review.new")}`;
+    return `${note.path}:${note.startLine}${end}${side}`;
+  };
   const submit = async () => {
     if (!canSend) return;
     const text = draft;
     const content: ContentBlock[] = [];
-    if (text.trim()) content.push({ type: "text", text });
+    const message = [text, ...reviews.map((note) => `${reviewLabel(note)}\n${note.text}`)].filter((part) => part.trim()).join("\n\n");
+    if (message) content.push({ type: "text", text: message });
     for (const image of attachments) content.push({ type: "image", mimeType: image.mimeType, data: image.data, uri: null });
     for (const path of mentioned) if (text.includes(`@${path}`)) content.push({ type: "file", path, name: basename(path) });
     setSending(true);
@@ -424,11 +431,12 @@ export function Composer(props: ComposerProps) {
       await props.onSubmit(content);
       actions.updateDraft(props.draftKey, (current) => {
         const keptAttachments = current.attachments.filter((attachment) => !attachments.includes(attachment));
+        const keptReviews = current.reviews.filter((note) => !reviews.includes(note));
         if (current.text === text) {
           if (voiceCaretRef.current?.draftKey === props.draftKey) {
             voiceCaretRef.current = { draftKey: props.draftKey, start: 0, end: 0 };
           }
-          return { text: "", attachments: keptAttachments, mentioned: [] };
+          return { text: "", attachments: keptAttachments, mentioned: [], reviews: keptReviews };
         }
         if (text && current.text.startsWith(text)) {
           const remainder = current.text.slice(text.length).replace(/^\s+/, "");
@@ -438,9 +446,9 @@ export function Composer(props: ComposerProps) {
             const end = Math.max(start, voiceCaretRef.current.end - removed);
             voiceCaretRef.current = { draftKey: props.draftKey, start, end };
           }
-          return { text: remainder, attachments: keptAttachments, mentioned: [] };
+          return { text: remainder, attachments: keptAttachments, mentioned: [], reviews: keptReviews };
         }
-        return { text: current.text, attachments: keptAttachments, mentioned: current.mentioned };
+        return { ...current, attachments: keptAttachments, reviews: keptReviews };
       });
     } catch (error) {
       toast.error(errorMessage(error));
@@ -601,6 +609,22 @@ export function Composer(props: ComposerProps) {
               </div>
             ))}
           </div>
+        ) : null}
+        {reviews.length ? (
+          <ul data-composer-reviews className="mx-3 mt-2 max-h-32 space-y-1 overflow-auto">
+            {reviews.map((note) => (
+              <li key={note.id} className="flex items-start gap-2 rounded-md border bg-muted/40 px-2 py-1.5 text-xs">
+                <div className="min-w-0 flex-1">
+                  <div className="truncate font-mono text-info-foreground" title={reviewLabel(note)}>{reviewLabel(note)}</div>
+                  <div className="whitespace-pre-wrap break-words">{note.text}</div>
+                </div>
+                <Button type="button" size="icon-xs" variant="ghost" aria-label={t("composer.removeAttachment")}
+                  onClick={() => actions.updateDraft(props.draftKey, (current) => ({
+                    ...current, reviews: current.reviews.filter((entry) => entry.id !== note.id),
+                  }))}><XIcon /></Button>
+              </li>
+            ))}
+          </ul>
         ) : null}
         <textarea
           ref={textareaRef}

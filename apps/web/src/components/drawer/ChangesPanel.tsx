@@ -1,11 +1,10 @@
 import { ChevronRightIcon, FileDiffIcon, GitBranchIcon, RefreshCwIcon, XIcon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { client } from "~/api/client";
-import type { GitDiffResult, GitFileChange, Item, ToolContent } from "~/api/types";
+import type { Item, ToolContent } from "~/api/types";
 import { type MessageKey, useT } from "~/i18n";
 import { cn } from "~/lib/utils";
 import { actions, useStore } from "~/state/store";
-import { errorMessage } from "~/state/toast";
+import { basename } from "~/lib/format";
 import { ThreadCwdContext } from "../chat/threadContext";
 import { DiffBlock, diffStats } from "../chat/ToolDetails";
 import { OpenFileButton } from "../OpenFileButton";
@@ -13,6 +12,7 @@ import { Button } from "../ui/button";
 import { Tip } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
 import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
+import { GitReview } from "./GitReview";
 
 type DiffContent = Extract<ToolContent, { type: "diff" }>;
 
@@ -54,9 +54,52 @@ export function editedFiles(items: Item[]): EditedFile[] {
   return [...files.values()];
 }
 
-export function useEditedFiles(threadId: string) {
+export function useEditedFiles(threadId: string, turnId?: string) {
   const items = useStore((s) => s.open[threadId]?.items);
-  return useMemo(() => editedFiles(items ?? []), [items]);
+  return useMemo(() => editedFiles(turnId ? (items ?? []).filter((item) => item.turnId === turnId) : items ?? []), [items, turnId]);
+}
+
+export function editedFilesByTurn(items: Item[]) {
+  const byTurn = new Map<string, Item[]>();
+  for (const item of items) {
+    if (item.type !== "tool_call" || !item.turnId || !EDIT_KINDS.has(item.kind)) continue;
+    const turn = byTurn.get(item.turnId);
+    if (turn) turn.push(item);
+    else byTurn.set(item.turnId, [item]);
+  }
+  return new Map([...byTurn].map(([id, entries]) => [id, editedFiles(entries)]));
+}
+
+export function TurnChangesCard({ files, turnId, onUndo }: { files: EditedFile[]; turnId: string; onUndo?: () => void }) {
+  const t = useT();
+  const additions = files.reduce((count, file) => count + file.additions, 0);
+  const deletions = files.reduce((count, file) => count + file.deletions, 0);
+  return (
+    <div className="mt-2 overflow-hidden rounded-lg border bg-muted/35 text-xs">
+      <details className="group/turn-changes" open>
+        <summary className="flex min-h-8 cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 px-2 py-1 [&::-webkit-details-marker]:hidden">
+          <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground group-open/turn-changes:rotate-90" />
+          <span className="font-medium">{t("changes.pill", { n: files.length })}</span>
+          <Counts additions={additions} deletions={deletions} />
+          <span className="flex-1" />
+          {onUndo ? <Button size="xs" variant="ghost-muted" onClick={(event) => { event.preventDefault(); onUndo(); }}>{t("changes.undo")}</Button> : null}
+          <Button size="xs" variant="ghost-muted" onClick={(event) => { event.preventDefault(); actions.openChangesDrawer(turnId); }}>{t("changes.view")}</Button>
+        </summary>
+        <ul className="max-h-48 overflow-auto border-t p-1">
+          {files.map((file) => (
+            <li key={file.path}>
+              <button type="button" title={file.path} onClick={() => actions.openChangesDrawer(turnId, file.path)}
+                className="flex min-h-7 w-full min-w-0 items-center gap-2 rounded-md px-2 text-start hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring">
+                <FileDiffIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                <span className="min-w-0 flex-1 truncate font-mono"><span className="max-sm:hidden">{splitPath(file.path).dir}</span>{basename(file.path)}</span>
+                <Counts additions={file.additions} deletions={file.deletions} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      </details>
+    </div>
+  );
 }
 
 const STATUS_LETTER: Record<string, string> = { modified: "M", added: "A", deleted: "D", renamed: "R", untracked: "U" };
@@ -137,76 +180,34 @@ function FileRow({
   );
 }
 
-type DiffState = { loading: true } | { loading: false; result: GitDiffResult | null; error: string | null };
-
-function GitDiffView({ state, path }: { state: DiffState | undefined; path: string }) {
-  const t = useT();
-  if (!state || state.loading)
-    return (
-      <div className="flex justify-center py-3">
-        <Spinner className="size-3.5 text-muted-foreground" />
-      </div>
-    );
-  if (state.error) return <p className="px-3 py-2 text-xs text-destructive-foreground">{state.error}</p>;
-  const result = state.result;
-  if (!result) return null;
-  if (result.binary) return <p className="px-3 py-2 text-xs text-muted-foreground">{t("changes.binary")}</p>;
-  if (!result.diff && result.newText === null && result.oldText === null)
-    return <p className="px-3 py-2 text-xs text-muted-foreground">{t("changes.noText")}</p>;
-  const block: DiffContent = { type: "diff", path, oldText: result.oldText, newText: result.newText, unified: result.diff };
-  return (
-    <>
-      <DiffBlock block={block} bare />
-      {result.truncated ? <p className="border-t px-3 py-1.5 text-xs text-muted-foreground">{t("changes.truncated")}</p> : null}
-    </>
-  );
-}
-
 function Expanded({ children }: { children: React.ReactNode }) {
   return <div className="mx-2 mt-0.5 mb-2 overflow-hidden rounded-lg border bg-muted/60 dark:bg-white/[0.02]">{children}</div>;
 }
 
 /** Read-only view of what changed in the thread's folder: Git's working tree, or this thread's own
  * edits when the folder is not a repository. */
-export function ChangesPanel({ threadId }: { threadId: string }) {
+export function ChangesPanel({ threadId, turnId, path }: { threadId: string; turnId?: string; path?: string }) {
   const t = useT();
   const drag = useWindowDragProps();
   const chromeClass = useHeaderChromeClass("drawer");
   const cwd = useStore((s) => (s.threads[threadId] ?? s.open[threadId]?.summary)?.cwd ?? null);
   const status = useStore((s) => (cwd ? s.gitStatus[cwd] : undefined));
-  const edited = useEditedFiles(threadId);
+  const edited = useEditedFiles(threadId, turnId);
   const [refreshing, setRefreshing] = useState(false);
-  const [open, setOpen] = useState<Record<string, boolean>>({});
-  const [diffs, setDiffs] = useState<Record<string, DiffState>>({});
+  const [open, setOpen] = useState<Record<string, boolean>>(() => path ? { [`e:${path}`]: true } : {});
 
   const refresh = () => {
     if (!cwd) return;
     setRefreshing(true);
     setOpen({});
-    setDiffs({});
     void actions.refreshGitStatus(cwd).finally(() => setRefreshing(false));
   };
 
   useEffect(() => {
-    refresh();
-  }, [cwd]);
+    if (!turnId) refresh();
+  }, [cwd, turnId]);
 
-  const loadDiff = (file: GitFileChange) => {
-    if (!cwd) return;
-    setDiffs((current) => ({ ...current, [file.path]: { loading: true } }));
-    client()
-      .request("workspace.gitDiff", { cwd, path: file.path })
-      .then((result) => setDiffs((current) => ({ ...current, [file.path]: { loading: false, result, error: null } })))
-      .catch((error: unknown) => setDiffs((current) => ({ ...current, [file.path]: { loading: false, result: null, error: errorMessage(error) } })));
-  };
-
-  const toggleGit = (file: GitFileChange) => {
-    const next = !open[`g:${file.path}`];
-    setOpen((current) => ({ ...current, [`g:${file.path}`]: next }));
-    if (next && !diffs[file.path]) loadDiff(file);
-  };
-
-  const repo = status?.isRepo ? status : null;
+  const repo = !turnId && status?.isRepo ? status : null;
   const files = repo?.files ?? [];
   const showEdited = edited.length > 0 && files.length === 0;
   const openCwd = repo?.root ?? cwd;
@@ -215,7 +216,7 @@ export function ChangesPanel({ threadId }: { threadId: string }) {
     <>
       <div {...drag} className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b ps-4 pe-2", chromeClass)}>
         <FileDiffIcon className="size-4 shrink-0 text-muted-foreground" />
-        <span className="text-sm font-medium">{t("changes.title")}</span>
+        <span className="text-sm font-medium">{t(turnId ? "changes.turn" : "changes.title")}</span>
         {repo?.branch ? (
           <span className="inline-flex min-w-0 items-center gap-1 text-xs text-muted-foreground" title={repo.root ?? undefined}>
             <GitBranchIcon className="size-3 shrink-0" />
@@ -223,11 +224,11 @@ export function ChangesPanel({ threadId }: { threadId: string }) {
           </span>
         ) : null}
         <span className="flex-1" />
-        <Tip label={t("changes.refresh")}>
+        {!turnId ? <Tip label={t("changes.refresh")}>
           <Button size="icon-sm" variant="ghost" aria-label={t("changes.refresh")} disabled={!cwd || refreshing} onClick={refresh}>
             {refreshing ? <Spinner className="size-3.5" /> : <RefreshCwIcon />}
           </Button>
-        </Tip>
+        </Tip> : null}
         <Tip label={t("common.close")}>
           <Button size="icon-sm" variant="ghost" aria-label={t("common.close")} onClick={actions.closeDrawer}>
             <XIcon />
@@ -255,12 +256,12 @@ export function ChangesPanel({ threadId }: { threadId: string }) {
                     additions={file.additions}
                     deletions={file.deletions}
                     open={!!open[`g:${file.path}`]}
-                    onToggle={() => toggleGit(file)}
+                    onToggle={() => setOpen((current) => ({ ...current, [`g:${file.path}`]: !current[`g:${file.path}`] }))}
                     openCwd={openCwd}
                   />
-                  {open[`g:${file.path}`] ? (
+                  {open[`g:${file.path}`] && cwd ? (
                     <Expanded>
-                      <GitDiffView state={diffs[file.path]} path={file.path} />
+                      <GitReview cwd={cwd} file={file} />
                     </Expanded>
                   ) : null}
                 </div>
@@ -268,7 +269,7 @@ export function ChangesPanel({ threadId }: { threadId: string }) {
               {showEdited ? (
                 <>
                   <div className="mb-1 px-2 pt-1 pb-1.5 text-xs text-muted-foreground">
-                    {repo ? t("changes.cleanEdited") : t("changes.notRepo")}
+                    {turnId ? t("changes.pill", { n: edited.length }) : repo ? t("changes.cleanEdited") : t("changes.notRepo")}
                   </div>
                   {edited.map((file) => (
                     <div key={file.path}>

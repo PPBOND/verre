@@ -81,6 +81,44 @@ pub fn list(path: &Path) -> Result<FsListResult> {
     })
 }
 
+pub(crate) fn workspace_entries(root: &Path, raw: &str) -> Result<Vec<FsEntry>> {
+    let path = crate::workspace::review::tree_directory(root, raw)?;
+    let in_repository = root.ancestors().any(|dir| dir.join(".git").exists());
+    let mut entries = Vec::new();
+    for entry in WalkBuilder::new(&path)
+        .hidden(!in_repository)
+        .require_git(false)
+        .max_depth(Some(1))
+        .filter_entry(|entry| !entry.file_name().eq_ignore_ascii_case(".git"))
+        .build()
+    {
+        let entry = entry.map_err(internal)?;
+        if entry.depth() == 0 {
+            continue;
+        }
+        let Some(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_file() || kind.is_dir() {
+            entries.push(FsEntry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                path: display_separators(
+                    entry
+                        .path()
+                        .strip_prefix(root)
+                        .map_err(internal)?
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                is_dir: kind.is_dir(),
+            });
+        }
+    }
+    entries
+        .sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase(), entry.name.clone()));
+    Ok(entries)
+}
+
 /// Entries a search takes (unreadable ones included) before it answers with what it found, so a
 /// huge folder such as a home directory still answers quickly. Ignored and hidden folders are pruned
 /// without being walked; ignored files inside walked folders are not counted.
@@ -97,11 +135,15 @@ pub fn find(params: FsFindParams) -> Result<FsFindResult> {
     for entry in WalkBuilder::new(&root)
         .hidden(!in_repository)
         .require_git(false)
-        .filter_entry(|entry| entry.file_name() != ".git")
+        .filter_entry(|entry| !entry.file_name().eq_ignore_ascii_case(".git"))
         .build()
         .take(FIND_VISIT_LIMIT)
         .filter_map(std::result::Result::ok)
     {
+        if params.files_only == Some(true) && !entry.file_type().is_some_and(|kind| kind.is_file())
+        {
+            continue;
+        }
         let Ok(path) = entry.path().strip_prefix(&root) else {
             continue;
         };
@@ -122,13 +164,14 @@ pub fn find(params: FsFindParams) -> Result<FsFindResult> {
         };
         matches.push(((tier, offset, path.len()), path));
     }
+    let limit = page_limit(params.limit, 50, 500);
+    if matches.len() > limit {
+        matches.select_nth_unstable(limit);
+        matches.truncate(limit);
+    }
     matches.sort_unstable();
     Ok(FsFindResult {
-        paths: matches
-            .into_iter()
-            .take(page_limit(params.limit, 50, 500))
-            .map(|(_, path)| path)
-            .collect(),
+        paths: matches.into_iter().map(|(_, path)| path).collect(),
     })
 }
 
@@ -148,6 +191,7 @@ fn file_search_keeps_backslashes_inside_posix_file_names() {
         cwd: root.path().to_string_lossy().into_owned(),
         query: r"a\b".into(),
         limit: None,
+        files_only: None,
     })
     .unwrap();
     assert_eq!(result.paths, [r"a\b.txt"]);
@@ -174,6 +218,7 @@ fn file_search_ranks_names_first_and_lists_hidden_entries_in_repositories() {
             cwd: root.to_string_lossy().into_owned(),
             query: query.into(),
             limit: None,
+            files_only: None,
         })
         .unwrap()
         .paths

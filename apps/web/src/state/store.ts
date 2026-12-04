@@ -14,6 +14,7 @@ import type {
   QueuedMessage,
   RemoteStatus,
   RequestResolution,
+  ReviewNote,
   RewindFilesResult,
   ServerEvent,
   Settings,
@@ -67,6 +68,7 @@ interface Draft {
   text: string;
   attachments: DraftAttachment[];
   mentioned: string[];
+  reviews: ReviewNote[];
 }
 
 interface SendAttempt {
@@ -77,9 +79,10 @@ interface SendAttempt {
 
 interface StoredDraft extends Pick<Draft, "text" | "mentioned"> {
   pending?: SendAttempt;
+  reviews?: ReviewNote[];
 }
 
-export const emptyDraft: Draft = { text: "", attachments: [], mentioned: [] };
+export const emptyDraft: Draft = { text: "", attachments: [], mentioned: [], reviews: [] };
 
 let attachmentSeq = 0;
 export const nextAttachmentId = () => ++attachmentSeq;
@@ -98,10 +101,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = ["general", "thread
 
 export type RightDrawer =
   | { kind: "raw" }
-  | { kind: "changes" }
+  | { kind: "changes"; turnId?: string; path?: string }
   | { kind: "children"; parentId: string }
   | { kind: "child"; threadId: string; fromParentId?: string }
   | { kind: "preview"; cwd: string; path: string; line?: number }
+  | { kind: "files"; cwd: string; focus: number; file?: { path: string; line?: number } }
   | { kind: "side" };
 
 /** Find within the primary thread view. Opened by Ctrl+F or a search result. */
@@ -775,8 +779,9 @@ function routePatch(route: Route): Partial<State> {
 }
 
 function leavesChildDrawer(from: Route, to: Route) {
-  const kind = get().rightDrawer?.kind;
-  if (kind !== "child" && kind !== "children" && kind !== "side") return false;
+  const drawer = get().rightDrawer;
+  const kind = drawer?.kind;
+  if (kind !== "child" && kind !== "children" && kind !== "side" && kind !== "files" && kind !== "preview" && !(drawer?.kind === "changes" && drawer.turnId)) return false;
   return from.view !== to.view || (from.view === "thread" && to.view === "thread" && from.threadId !== to.threadId);
 }
 
@@ -856,11 +861,15 @@ function restorePairedDrafts() {
   try {
     const stored = JSON.parse(sessionStorage.getItem(draftStorageKey) ?? "{}") as Record<string, StoredDraft>;
     for (const [key, draft] of Object.entries(stored)) {
-      if (!draft || typeof draft.text !== "string" || !draft.text || drafts.has(key)) continue;
+      if (!draft || typeof draft.text !== "string" || drafts.has(key)) continue;
+      const reviews = Array.isArray(draft.reviews) ? draft.reviews.filter((note) =>
+        note && typeof note.id === "string" && typeof note.path === "string" && typeof note.text === "string" &&
+        Number.isInteger(note.startLine) && Number.isInteger(note.endLine)) : [];
+      if (!draft.text && !reviews.length) continue;
       const mentioned = Array.isArray(draft.mentioned)
         ? draft.mentioned.filter((path) => typeof path === "string")
         : [];
-      drafts.set(key, { text: draft.text, mentioned, attachments: [] });
+      drafts.set(key, { text: draft.text, mentioned, attachments: [], reviews });
       if (typeof draft.pending?.id === "string" && typeof draft.pending.target === "string") {
         sendAttempts.set(key, { ...draft.pending, restored: true });
       }
@@ -873,9 +882,9 @@ function restorePairedDrafts() {
 
 function persistPairedDrafts() {
   if (!draftStorageKey) return;
-  const stored = Object.entries(get().drafts).filter(([, draft]) => draft.text).map(([key, draft]) => [
+  const stored = Object.entries(get().drafts).filter(([, draft]) => draft.text || draft.reviews.length).map(([key, draft]) => [
     key,
-    { text: draft.text, mentioned: draft.mentioned, pending: sendAttempts.get(key) },
+    { text: draft.text, mentioned: draft.mentioned, reviews: draft.reviews, pending: sendAttempts.get(key) },
   ]);
   try {
     if (stored.length) sessionStorage.setItem(draftStorageKey, JSON.stringify(Object.fromEntries(stored)));
@@ -966,8 +975,8 @@ export const actions = {
     set({ rightDrawer: { kind: "raw" } });
   },
 
-  openChangesDrawer() {
-    set({ rightDrawer: { kind: "changes" } });
+  openChangesDrawer(turnId?: string, path?: string) {
+    set({ rightDrawer: { kind: "changes", turnId, path } });
   },
 
   toggleChangesDrawer() {
@@ -1323,7 +1332,22 @@ export const actions = {
   },
 
   openPreviewDrawer(cwd: string, path: string, line?: number) {
-    set({ rightDrawer: { kind: "preview", cwd, path, ...(line ? { line } : {}) } });
+    if (cwd) {
+      const drawer = get().rightDrawer;
+      const focus = drawer?.kind === "files" && drawer.cwd === cwd ? drawer.focus : 0;
+      set({ rightDrawer: { kind: "files", cwd, focus, file: { path, line } } });
+    } else {
+      set({ rightDrawer: { kind: "preview", cwd, path, ...(line ? { line } : {}) } });
+    }
+  },
+  openFilesDrawer(cwd: string) {
+    const drawer = get().rightDrawer;
+    const current = drawer?.kind === "files" && drawer.cwd === cwd ? drawer : null;
+    set({ rightDrawer: { kind: "files", cwd, focus: (current?.focus ?? 0) + 1, file: current?.file } });
+  },
+  closeWorkspaceFile() {
+    const drawer = get().rightDrawer;
+    if (drawer?.kind === "files") set({ rightDrawer: { ...drawer, file: undefined, focus: drawer.focus + 1 } });
   },
 
   async openExternal(cwd: string, target: OpenTarget, path?: string, line?: number) {
@@ -1455,11 +1479,11 @@ export const actions = {
     const drafts = { ...get().drafts };
     const previous = drafts[key] ?? emptyDraft;
     const draft = update(previous);
-    const changed = draft.text !== previous.text || draft.attachments !== previous.attachments || draft.mentioned !== previous.mentioned;
+    const changed = draft.text !== previous.text || draft.attachments !== previous.attachments || draft.mentioned !== previous.mentioned || draft.reviews !== previous.reviews;
     if (changed) {
       sendAttempts.delete(key);
     }
-    if (draft.text || draft.attachments.length || draft.mentioned.length) drafts[key] = draft;
+    if (draft.text || draft.attachments.length || draft.mentioned.length || draft.reviews.length) drafts[key] = draft;
     else delete drafts[key];
     if (changed && get().unconfirmedDrafts[key]) {
       const unconfirmedDrafts = { ...get().unconfirmedDrafts };
@@ -1469,6 +1493,12 @@ export const actions = {
       set({ drafts });
     }
     persistPairedDrafts();
+  },
+  stageReview(key: string, note: ReviewNote) {
+    actions.updateDraft(key, (draft) => {
+      if (draft.reviews.some((existing) => existing.id === note.id)) return draft;
+      return { ...draft, reviews: [...draft.reviews, note] };
+    });
   },
 
   /** Puts a sent message back in the composer, above whatever is already there. Returns false when
@@ -1481,6 +1511,7 @@ export const actions = {
       data ? [{ id: nextAttachmentId(), mimeType, data, url: `data:${mimeType};base64,${data}` }] : [],
     );
     actions.updateDraft(key, (current) => ({
+      ...current,
       text: [text, current.text].filter((part) => part.trim()).join("\n\n"),
       attachments: [...attachments, ...current.attachments],
       mentioned: [...new Set([...mentioned, ...current.mentioned])],
