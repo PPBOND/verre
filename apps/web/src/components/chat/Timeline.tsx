@@ -7,6 +7,7 @@ import { cn } from "~/lib/utils";
 import { actions, isCatalogStub, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { useNow } from "../hooks";
+import { editedFilesByTurn, TurnChangesCard } from "../drawer/ChangesPanel";
 import { Button } from "../ui/button";
 import { Dialog, DialogDescription, DialogPopup, DialogTitle } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
@@ -28,6 +29,7 @@ import {
 } from "./timelineScroll";
 import { type FindOccurrence, FindRevealContext, ThreadFindBar, collectFindRanges, useFindHighlights, useFindReveal } from "./threadFind";
 import { WorkLogRow } from "./WorkLog";
+import { TimelineRail, timelineMarkers, type TimelineMarker } from "./TimelineRail";
 
 /** The window counts rendered rows, not items: a long run of tool calls folds into one row. */
 const INITIAL_ROWS = 60;
@@ -249,6 +251,7 @@ interface RowModel {
   segments: Segment[];
   answers: ReturnType<typeof answersByTurn>;
   lastTurnEndId: string | null;
+  changedFiles: ReturnType<typeof editedFilesByTurn>;
 }
 
 /** Folds every loaded item into rows once, so a row never depends on where the window starts. */
@@ -269,7 +272,7 @@ function buildRows(items: Item[], running: boolean, dockRequests: boolean): RowM
       break;
     }
   }
-  return { segments, answers: answersByTurn(items, running, preambles), lastTurnEndId };
+  return { segments, answers: answersByTurn(items, running, preambles), lastTurnEndId, changedFiles: editedFilesByTurn(items) };
 }
 
 function rowContaining(segments: Segment[], itemId: string) {
@@ -510,7 +513,9 @@ function TimelineRows({ rows, model, items, threadId }: { rows: Segment[]; model
   const editable = useMemo(() => (canEdit ? turnOpeners(loaded, hasMore) : new Set<string>()), [canEdit, loaded, hasMore]);
   const lastUserMessageId = loaded.findLast((item) => item.type === "user_message")?.id;
   const observed = useStore((s) => !!(s.threads[threadId] ?? s.open[threadId]?.summary)?.live) || running;
-  const { answers, lastTurnEndId } = model;
+  const { answers, lastTurnEndId, changedFiles } = model;
+  const latestUser = loaded.findLast((item) => item.type === "user_message");
+  const latestTurnStart = latestUser?.turnId && loaded.find((item) => item.type === "user_message" && item.turnId === latestUser.turnId);
   const segments = rows;
 
   const forkFor = (item: Item, isLastTurn: boolean): { onFork?: () => void; forkLabel?: string } => {
@@ -566,6 +571,8 @@ function TimelineRows({ rows, model, items, threadId }: { rows: Segment[]; model
           const item = current.item;
           const { turnId } = item;
           const isUser = item.type === "user_message";
+          const files = item.type === "turn_end" && turnId ? changedFiles.get(turnId) : undefined;
+          const undoId = isLastTurn && canRewind && !running && latestTurnStart && latestTurnStart.turnId === turnId ? latestTurnStart.id : null;
           return (
             <div key={item.id} data-item-id={item.id} data-row-id={item.id} className={spacing(segments[index - 1], current)}>
               <ItemView
@@ -580,6 +587,10 @@ function TimelineRows({ rows, model, items, threadId }: { rows: Segment[]; model
                   : undefined}
                 onRewindFiles={isUser && canRewind ? () => setHistoryEdit({ kind: "rewind", userMessageId: item.id }) : undefined}
               />
+              {turnId && files?.length ? (
+                <TurnChangesCard files={files} turnId={turnId}
+                  onUndo={undoId ? () => setHistoryEdit({ kind: "rewind", userMessageId: undoId }) : undefined} />
+              ) : null}
               {item.type === "agent_message" && answers.fallbacks.has(item.id) ? (
                 <div className="mt-1.5">
                   <AnswerFooter answerText={answers.fallbacks.get(item.id)!} />
@@ -865,6 +876,7 @@ function ScrollingTimeline({
   const effectiveStartRef = useRef(effectiveStart);
   effectiveStartRef.current = effectiveStart;
   const rows = useMemo(() => segments.slice(firstRow), [segments, firstRow]);
+  const markers = useMemo(() => isPrimary ? timelineMarkers(items) : [], [isPrimary, items]);
   const canLoadMore = firstRow > 0 || !!thread?.hasMore;
 
   useEffect(() => {
@@ -1014,6 +1026,7 @@ function ScrollingTimeline({
   const findQueryRef = useRef(findQuery);
   findQueryRef.current = findQuery;
   const [findTarget, setFindTarget] = useState<(FindOccurrence & { nonce: number }) | null>(null);
+  const [railTarget, setRailTarget] = useState<{ itemId: string; nonce: number } | null>(null);
   const findActive = findOpen ? findTarget : null;
   const revealSeqRef = useRef(0);
   const [content, setContent] = useState<HTMLDivElement | null>(null);
@@ -1022,7 +1035,7 @@ function ScrollingTimeline({
     setContent(element);
   }, []);
   useFindHighlights(findOpen ? content : null, findQuery, findActive);
-  const revealContext = useMemo(() => (findActive ? { itemId: findActive.itemId, nonce: findActive.nonce } : null), [findActive]);
+  const revealContext = useMemo(() => (findActive ? { itemId: findActive.itemId, nonce: findActive.nonce } : railTarget), [findActive, railTarget]);
 
   useEffect(() => {
     if (findOpen) return;
@@ -1041,6 +1054,7 @@ function ScrollingTimeline({
    * window to its row, and lets folds that hide it open before scrolling it to the middle. */
   const revealFind = useCallback(
     (occurrence: FindOccurrence | null) => {
+      setRailTarget(null);
       const seq = ++revealSeqRef.current;
       if (!occurrence) {
         setFindTarget(null);
@@ -1066,6 +1080,40 @@ function ScrollingTimeline({
     },
     [threadId, dockRequests, commitRelease],
   );
+
+  const revealMarker = (marker: TimelineMarker) => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    const row = rowContaining(segments, marker.id);
+    if (row < 0) {
+      const docked = document.querySelector<HTMLElement>(`[data-docked-request][data-item-id="${CSS.escape(marker.id)}"]`);
+      docked?.scrollIntoView({ block: "nearest" });
+      docked?.focus({ preventScroll: true });
+      return;
+    }
+    if (followRef.current === "following") commitRelease(scroller);
+    const start = first(segments[row]!).ordinal;
+    if (start < effectiveStartRef.current) setStartOrdinal(start);
+    setFindTarget(null);
+    setRailTarget({ itemId: marker.id, nonce: ++revealSeqRef.current });
+  };
+
+  useLayoutEffect(() => {
+    if (!railTarget) return;
+    const frame = requestAnimationFrame(() => {
+      const scroller = scrollerRef.current;
+      if (!scroller) return;
+      const element = contentRef.current?.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(railTarget.itemId)}"]`)
+        ?? findRowByItemId(scroller, railTarget.itemId);
+      if (!element) return;
+      followRef.current = "released";
+      const offset = element.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+      writeScrollTop(scroller, scroller.scrollTop + offset - 16);
+      syncAtBottom(scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < BOTTOM_SLACK);
+      persistMemory(scroller, false);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [railTarget, persistMemory, syncAtBottom, writeScrollTop]);
 
   useLayoutEffect(() => {
     if (!findActive) return;
@@ -1515,8 +1563,9 @@ function ScrollingTimeline({
           {footer}
         </div>
       </div>
+      {isPrimary && !findOpen ? <TimelineRail markers={markers} onJump={revealMarker} /> : null}
       {loaded && !atBottom ? (
-        <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
+        <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center">
           <Button
             size="xs"
             variant="outline"

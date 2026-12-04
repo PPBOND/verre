@@ -684,6 +684,7 @@ export function resolveSavedAgentOptions(
   }
 
   const projectKey = normCwd(cwd);
+  const dangerSource = scope === "global" ? memory.danger : projectKey ? memory.dangerByProject?.[projectKey] : undefined;
   for (const option of options) {
     if (option.category === "model") continue;
     let candidate: string | undefined;
@@ -691,12 +692,11 @@ export function resolveSavedAgentOptions(
       candidate = memory.byModel?.[activeModel]?.[option.id];
     }
     if (!candidate) {
-      const dangerSource = scope === "global" ? memory.danger : projectKey ? memory.dangerByProject?.[projectKey] : undefined;
       candidate = dangerSource?.[option.id] ?? memory.options?.[option.id];
     }
     if (!valid(option, candidate) || candidate === option.currentValue) continue;
     const choice = option.choices.find((entry) => entry.value === candidate);
-    if (choice?.danger && scope === "project" && !projectKey) continue;
+    if (choice?.danger && dangerSource?.[option.id] !== candidate) continue;
     out[option.id] = candidate!;
   }
   return out;
@@ -721,7 +721,7 @@ export function rememberAgentOption(
     danger: { ...(prev.danger ?? {}) },
     dangerByProject: { ...(prev.dangerByProject ?? {}) },
   };
-  const isDefault = value === defaultValue;
+  const isDefault = option.category !== "mode" && value === defaultValue;
   if (option.category === "model") next.model = isDefault ? undefined : value;
   const choice = option.choices.find((entry) => entry.value === value);
   const projectKey = normCwd(cwd);

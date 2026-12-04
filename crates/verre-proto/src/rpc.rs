@@ -673,6 +673,7 @@ pub struct FsFindParams {
     /// Fuzzy file-name query. Honors `.gitignore`.
     pub query: String,
     pub limit: Option<u32>,
+    pub files_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -731,6 +732,54 @@ pub struct WorkspaceFileResult {
     #[ts(type = "number")]
     pub size_bytes: u64,
     pub content: FilePreviewContent,
+    #[serde(default)]
+    pub review: Option<FileReview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct FileReview {
+    pub snapshot: String,
+    pub last_line: u32,
+    pub notes: Vec<ReviewNote>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ReviewSide {
+    Source,
+    Old,
+    New,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ReviewNote {
+    pub id: String,
+    pub snapshot: String,
+    pub side: ReviewSide,
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct ReviewSaveParams {
+    pub cwd: String,
+    pub path: String,
+    pub old_path: Option<String>,
+    pub id: String,
+    pub snapshot: String,
+    pub side: ReviewSide,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -764,6 +813,8 @@ pub struct GitFileChange {
     pub status: String,
     pub additions: Option<u32>,
     pub deletions: Option<u32>,
+    #[serde(default)]
+    pub old_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -797,6 +848,49 @@ pub struct GitDiffResult {
     pub diff: Option<String>,
     pub binary: bool,
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct GitReviewParams {
+    pub cwd: String,
+    pub path: String,
+    pub old_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum GitReviewRowKind {
+    Hunk,
+    Context,
+    Added,
+    Removed,
+    Meta,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GitReviewRow {
+    pub kind: GitReviewRowKind,
+    pub text: String,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GitReviewResult {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub snapshot: String,
+    pub rows: Vec<GitReviewRow>,
+    pub binary: bool,
+    pub truncated: bool,
+    pub notes: Vec<ReviewNote>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

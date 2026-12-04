@@ -4,4 +4,4 @@ export type FsFindParams = { cwd: string,
 /**
  * Fuzzy file-name query. Honors `.gitignore`.
  */
-query: string, limit?: number, };
+query: string, limit?: number, filesOnly?: boolean, };

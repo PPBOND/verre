@@ -7,6 +7,7 @@ import {
   CornerDownRightIcon,
   CornerLeftUpIcon,
   FileDiffIcon,
+  FileSearchIcon,
   FolderGit2Icon,
   FolderOpenIcon,
   GitBranchIcon,
@@ -149,7 +150,7 @@ function DockedRequests({ thread }: { thread: OpenThread }) {
   return (
     <div className="mx-auto mb-2 flex max-h-[45vh] w-full max-w-(--chat-content-max-width) flex-col gap-2 overflow-y-auto">
       {pending.map((item, index) => (
-        <div key={item.id} data-item-id={item.id} data-docked-request>
+        <div key={item.id} data-item-id={item.id} data-docked-request tabIndex={-1} className="rounded-xl focus-visible:outline-2 focus-visible:outline-ring">
           <RequestItem item={item} threadId={threadId} shortcuts={index === 0} />
         </div>
       ))}
@@ -417,6 +418,13 @@ function ThreadHeader({ thread, threadId }: { thread: OpenThread | undefined; th
         {summary.archived ? <Badge variant="secondary">{t("sidebar.archived")}</Badge> : null}
         <SubSessionsPill summary={summary} />
         <ChangesPill threadId={threadId} cwd={cwd} />
+        {cwd ? (
+          <Tip label={t("files.open")}>
+            <Button size="icon-sm" variant="ghost" aria-label={t("files.open")} onClick={() => actions.openFilesDrawer(cwd)}>
+              <FileSearchIcon />
+            </Button>
+          </Tip>
+        ) : null}
         {local && cwd ? <OpenMenu cwd={cwd} /> : null}
         <Menu>
           <MenuTrigger render={<Button size="icon-sm" variant="ghost" aria-label={t("thread.more")} />}>
@@ -536,7 +544,7 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
       onOptionChange={(optionId, value) => {
         const option = thread.options.find((entry) => entry.id === optionId);
         void actions.setOption(summary.id, optionId, value).then((applied) => {
-          if (!option || !applied) return;
+          if (!option || !applied || option.category === "mode") return;
           const activeModel =
             option.category === "model" ? value : thread.options.find((entry) => entry.category === "model")?.currentValue;
           rememberAgentOption(summary.agentId, realProjectCwd, option, value, undefined, activeModel, bypassMemoryScope);

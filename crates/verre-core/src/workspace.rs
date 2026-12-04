@@ -17,6 +17,8 @@ use verre_proto::rpc::{
 
 use crate::{bad_request, files, internal};
 
+pub(crate) mod review;
+
 #[cfg(target_os = "linux")]
 mod system_open;
 #[cfg(not(target_os = "linux"))]
@@ -449,15 +451,17 @@ pub(crate) fn read_file(
         ),
         _ => (raw.into(), resolved.to_string_lossy().into_owned()),
     };
+    let review = review::file_snapshot(&content);
     Ok(WorkspaceFileResult {
         path,
         resolved_path,
         size_bytes,
         content,
+        review,
     })
 }
 
-fn preview_relative(path: &Path) -> String {
+pub(crate) fn preview_relative(path: &Path) -> String {
     path.iter()
         .map(|part| part.to_string_lossy())
         .collect::<Vec<_>>()
@@ -706,10 +710,14 @@ fn status_files(data: &[u8]) -> Vec<GitFileChange> {
     let mut files = Vec::new();
     while let Some(record) = records.next().filter(|record| record.len() > 3) {
         let code = &record[..2];
+        let mut old_path = None;
         let status = if code == b"??" {
             "untracked"
         } else if code.contains(&b'R') || code.contains(&b'C') {
-            records.next();
+            old_path = records
+                .next()
+                .filter(|path| !path.is_empty())
+                .map(|path| String::from_utf8_lossy(path).into_owned());
             "renamed"
         } else if code.contains(&b'D') {
             "deleted"
@@ -722,6 +730,7 @@ fn status_files(data: &[u8]) -> Vec<GitFileChange> {
         };
         files.push(GitFileChange {
             path: String::from_utf8_lossy(&record[3..]).into_owned(),
+            old_path,
             status: status.into(),
             additions: None,
             deletions: None,
@@ -1136,6 +1145,99 @@ mod tests {
             output.status.success(),
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn reviews_a_staged_rename_with_unstaged_edits_and_untracked_files() {
+        use verre_proto::rpc::{GitReviewRowKind, ReviewSide};
+
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = files::normalize(temp.path());
+        let before = (1..=50)
+            .map(|index| format!("before {index:02}\n"))
+            .collect::<String>();
+        git(&cwd, &["init", "-q"]);
+        fs::write(cwd.join("old name.txt"), &before).unwrap();
+        fs::write(cwd.join("deleted.txt"), "deleted without a newline").unwrap();
+        git(&cwd, &["add", "."]);
+        git(
+            &cwd,
+            &[
+                "-c",
+                "user.email=fixture@example.test",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "-qm",
+                "Start",
+            ],
+        );
+        git(&cwd, &["mv", "old name.txt", "new name.txt"]);
+        let after = format!("new first\n{}", before.replace("before 25", "new middle"));
+        fs::write(cwd.join("new name.txt"), after).unwrap();
+        fs::remove_file(cwd.join("deleted.txt")).unwrap();
+        fs::write(cwd.join("新文件.txt"), "first\r\nlast").unwrap();
+
+        let status = git_status(&cwd).await.unwrap();
+        let rename = status
+            .files
+            .iter()
+            .find(|file| file.path == "new name.txt")
+            .unwrap();
+        assert_eq!(rename.old_path.as_deref(), Some("old name.txt"));
+        let repo = Repository::discover(&cwd).await.unwrap().unwrap();
+        let diff = repo
+            .review(&rename.path, rename.old_path.as_deref())
+            .await
+            .unwrap();
+        let old = diff
+            .rows
+            .iter()
+            .find(|row| row.text == "before 25")
+            .unwrap();
+        let new = diff
+            .rows
+            .iter()
+            .find(|row| row.text == "new middle")
+            .unwrap();
+        assert_eq!((old.old_line, old.new_line), (Some(25), None));
+        assert_eq!((new.old_line, new.new_line), (None, Some(26)));
+        assert_eq!(
+            review::side_path(&diff, ReviewSide::Old, 24, 26),
+            Some("old name.txt")
+        );
+        assert_eq!(
+            review::side_path(&diff, ReviewSide::New, 25, 27),
+            Some("new name.txt")
+        );
+
+        let repo = Repository::discover(&cwd).await.unwrap().unwrap();
+        let deleted = repo.review("deleted.txt", None).await.unwrap();
+        assert!(deleted
+            .rows
+            .iter()
+            .any(|row| row.kind == GitReviewRowKind::Meta));
+        assert_eq!(
+            review::side_path(&deleted, ReviewSide::Old, 1, 1),
+            Some("deleted.txt")
+        );
+        assert_eq!(review::side_path(&deleted, ReviewSide::New, 1, 1), None);
+
+        let repo = Repository::discover(&cwd).await.unwrap().unwrap();
+        let untracked = repo.review("新文件.txt", None).await.unwrap();
+        assert_eq!(untracked.old_path, None);
+        assert_eq!(
+            untracked
+                .rows
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "last"]
+        );
+        assert_eq!(
+            review::side_path(&untracked, ReviewSide::New, 1, 2),
+            Some("新文件.txt")
         );
     }
 

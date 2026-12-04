@@ -190,6 +190,14 @@ export function Shell() {
           actions.openFind(state.route.threadId, selected && selected.length <= 200 && !/[\r\n]/.test(selected) ? selected : undefined);
           return;
         }
+        if (!event.shiftKey && key === "p" && state.route.view === "thread" && !state.paletteOpen && !overlayOpen()) {
+          const cwd = (state.threads[state.route.threadId] ?? state.open[state.route.threadId]?.summary)?.cwd?.trim();
+          if (cwd) {
+            event.preventDefault();
+            actions.openFilesDrawer(cwd);
+            return;
+          }
+        }
         if (!event.shiftKey && key === "b") {
           event.preventDefault();
           actions.toggleSidebar();

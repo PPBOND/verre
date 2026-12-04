@@ -89,6 +89,7 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
   );
   const optionContext = JSON.stringify([agent?.id, agent?.version, effectiveCwd]);
   const realProjectCwd = effectiveCwd && !isScratchOrTempPath(effectiveCwd) && !isQuickChatFolder(effectiveCwd, projects, app) ? effectiveCwd : null;
+  const permissionCwd = effectiveCwd ?? (app?.dataDir ? `${app.dataDir}/scratch` : null);
   const worktreeCwd = effectiveCwd && !missingFolder && !isQuickChatFolder(effectiveCwd, projects, app) ? effectiveCwd : null;
   const worktrees = useStore((s) => {
     if (!worktreeCwd) return undefined;
@@ -104,7 +105,7 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
   const hydrateLoadedOptions = (
     targetAgentId: string,
     targetCwd: string | null,
-    targetRealCwd: string | null,
+    targetPermissionCwd: string | null,
     result: { options: ConfigOption[]; commands: SlashCommand[]; needsSession?: boolean },
     seq: number,
     prepareModel = false,
@@ -114,7 +115,7 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
     setDefaults(baseDefaults);
     setCommands(result.commands);
     setNeedsSession(!!result.needsSession);
-    const saved = resolveSavedAgentOptions(targetAgentId, targetRealCwd, result.options, bypassMemoryScope);
+    const saved = resolveSavedAgentOptions(targetAgentId, targetPermissionCwd, result.options, bypassMemoryScope);
     setOverrides(saved);
 
     const modelOption = result.options.find((option) => option.category === "model");
@@ -145,7 +146,7 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
         if (selectedModel?.currentValue !== savedModel) {
           setBaseOptions(modelResult.options);
           setDefaults(Object.fromEntries(modelResult.options.map((option) => [option.id, option.currentValue])));
-          const available = resolveSavedAgentOptions(targetAgentId, targetRealCwd, modelResult.options, bypassMemoryScope);
+          const available = resolveSavedAgentOptions(targetAgentId, targetPermissionCwd, modelResult.options, bypassMemoryScope);
           if (selectedModel) delete available[selectedModel.id];
           for (const option of modelResult.options) {
             if (option.category === "thought_level") delete available[option.id];
@@ -161,7 +162,7 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
           }
           return nextDefaults;
         });
-        const mergedSaved = resolveSavedAgentOptions(targetAgentId, targetRealCwd, modelResult.options, bypassMemoryScope);
+        const mergedSaved = resolveSavedAgentOptions(targetAgentId, targetPermissionCwd, modelResult.options, bypassMemoryScope);
         setOverrides((current) => {
           const updated = { ...current };
           for (const option of modelResult.options.filter((option) => option.category === "thought_level")) {
@@ -200,7 +201,7 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
       .request("agents.options", { agentId: agent.id, ...(effectiveCwd ? { cwd: effectiveCwd } : {}) })
       .then((result) => {
         if (reqSeqRef.current !== seq) return;
-        return hydrateLoadedOptions(agent.id, effectiveCwd, realProjectCwd, result, seq);
+        return hydrateLoadedOptions(agent.id, effectiveCwd, permissionCwd, result, seq);
       })
       .catch(() => {
         if (reqSeqRef.current === seq) setNeedsSession(true);
@@ -211,7 +212,7 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
           setLoadingOptions(false);
         }
       });
-  }, [agent?.id, agent?.auth.state, agent?.version, effectiveCwd, realProjectCwd, bypassMemoryScope, missingFolder]);
+  }, [agent?.id, agent?.auth.state, agent?.version, effectiveCwd, permissionCwd, bypassMemoryScope, missingFolder]);
 
   const options = useMemo(
     () =>
@@ -234,7 +235,7 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
       .request("agents.options", { agentId: agent.id, ...(effectiveCwd ? { cwd: effectiveCwd } : {}), prepare: true })
       .then((result) => {
         if (reqSeqRef.current !== seq) return;
-        return hydrateLoadedOptions(agent.id, effectiveCwd, realProjectCwd, result, seq, true);
+        return hydrateLoadedOptions(agent.id, effectiveCwd, permissionCwd, result, seq, true);
       })
       .catch((error) => toast.error(errorMessage(error)))
       .finally(() => {
@@ -247,7 +248,7 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
     if (!agent || !changed) return;
     if (changed.category !== "model") {
       setOverrides((current) => ({ ...current, [optionId]: value }));
-      rememberAgentOption(agent.id, realProjectCwd, changed, value, defaults[optionId], model?.currentValue, bypassMemoryScope);
+      rememberAgentOption(agent.id, permissionCwd, changed, value, defaults[optionId], model?.currentValue, bypassMemoryScope);
       return;
     }
     const seq = ++reqSeqRef.current;
@@ -264,7 +265,7 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
         const applied = result.options.find((option) => option.id === optionId);
         if (result.needsSession || applied?.currentValue !== value) throw new Error(t("composer.modelUnavailable"));
         setDefaultModelAcceptedFor(null);
-        rememberAgentOption(agent.id, realProjectCwd, changed, value, defaults[optionId], value, bypassMemoryScope);
+        rememberAgentOption(agent.id, permissionCwd, changed, value, defaults[optionId], value, bypassMemoryScope);
         setBaseOptions(result.options);
         setCommands(result.commands);
         setNeedsSession(false);
@@ -275,7 +276,7 @@ export function NewThread({ projectPath, agentId: routeAgent }: { projectPath: s
           }
           return nextDefaults;
         });
-        const rememberedForModel = resolveSavedAgentOptions(agent.id, realProjectCwd, result.options, bypassMemoryScope);
+        const rememberedForModel = resolveSavedAgentOptions(agent.id, permissionCwd, result.options, bypassMemoryScope);
         setOverrides((current) => {
           const kept: Record<string, string> = {};
           for (const [id, chosen] of Object.entries(current)) {

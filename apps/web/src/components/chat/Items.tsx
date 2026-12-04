@@ -11,6 +11,7 @@ import {
   FilePenIcon,
   FileTextIcon,
   FolderInputIcon,
+  GaugeIcon,
   GitForkIcon,
   GlobeIcon,
   HistoryIcon,
@@ -644,12 +645,18 @@ export const TurnEnd = memo(function TurnEnd({
 }) {
   const t = useT();
   const forkText = forkLabel ?? t("item.forkFromHere");
+  const lang = useLang();
   const stopLabel = item.stopReason !== "end_turn" ? t(`item.stop.${item.stopReason}`) : null;
   const duration = item.durationMs != null ? t("item.turnEnd", { duration: formatDuration(item.durationMs) }) : null;
   const tokens =
     item.usage && (item.usage.input != null || item.usage.output != null)
       ? t("item.turnTokens", { input: formatTokens(item.usage.input), output: formatTokens(item.usage.output) })
       : null;
+  const output = item.usage?.output ?? 0;
+  const elapsed = item.durationMs ?? 0;
+  const speed = output >= 50 && elapsed >= 500
+    ? `≈${(output * 1000 / elapsed).toLocaleString(htmlLangTag(lang), { maximumFractionDigits: 1 })} tok/s`
+    : null;
   const hasCopy = !!answerText?.trim();
   if (!stopLabel && !duration && !tokens && !hasCopy && !onFork) return null;
 
@@ -686,6 +693,14 @@ export const TurnEnd = memo(function TurnEnd({
         ) : (
           <span className="select-none">{meta}</span>
         )
+      ) : null}
+      {speed ? (
+        <Tip label={t("item.turnSpeed")}>
+          <span className="inline-flex shrink-0 cursor-default select-none items-center gap-1">
+            <GaugeIcon className="size-3.5" aria-hidden />
+            {speed}
+          </span>
+        </Tip>
       ) : null}
     </div>
   );

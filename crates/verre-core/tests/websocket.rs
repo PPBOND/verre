@@ -75,12 +75,20 @@ fn main() {
         fs::create_dir(path.join(agent_dir)).unwrap();
         fs::write(path.join(agent_dir).join("sentinel"), agent_dir).unwrap();
     }
-    let browser = std::env::args().nth(1).as_deref() == Some("--browser-fixture");
+    let review_browser = std::env::args().nth(1).as_deref() == Some("--workspace-review-fixture");
+    let browser = review_browser || std::env::args().nth(1).as_deref() == Some("--browser-fixture");
+    if review_browser {
+        workspace_review_fixture(&cwd);
+    }
     // The browser smoke scrolls a history longer than one page back to its first item.
     let transcript = if browser {
-        (1..=450)
+        let mut transcript = (1..=450)
             .map(|line| format!("History line {line}\n"))
-            .collect()
+            .collect::<String>();
+        if review_browser {
+            transcript.push_str("[Open review source](nested/notes.txt#L3)\n");
+        }
+        transcript
     } else {
         "\n\n".to_owned()
     };
@@ -126,6 +134,65 @@ fn main() {
     assert!(path.join(".verre/state.json").exists());
     assert!(path.join(".verre/raw").is_dir());
     assert!(path.join(".verre/index.db").is_file());
+}
+
+fn workspace_review_fixture(cwd: &Path) {
+    let git = |args: &[&str]| {
+        let result = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(["-c", "core.autocrlf=false", "-c", "core.fsmonitor=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    let syntax = (1..=650)
+        .map(|line| format!("pub fn sample_{line:04}() -> u32 {{ 42 }}\n"))
+        .collect::<String>();
+    fs::write(cwd.join("file.rs"), syntax).unwrap();
+    fs::create_dir(cwd.join("nested")).unwrap();
+    fs::write(cwd.join("nested/notes.txt"), "one\r\ntwo\r\nthree\r\nfour").unwrap();
+    fs::write(cwd.join("README.md"), "# Heading\r\n\r\nFirst paragraph\r\n\r\n- Alpha\r\n- Beta\r\n\r\n```txt\r\nFenced block\r\n```").unwrap();
+    let baseline = (1..=20_000)
+        .map(|line| format!("original {line:05}\n"))
+        .collect::<String>();
+    fs::write(cwd.join("large.txt"), &baseline).unwrap();
+    fs::write(
+        cwd.join("rename-old.txt"),
+        (1..=50)
+            .map(|line| format!("previous {line:02}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.email=review@example.test",
+        "-c",
+        "user.name=Review fixture",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "Review fixture",
+    ]);
+    git(&["mv", "rename-old.txt", "rename-new.txt"]);
+    let rename = fs::read_to_string(cwd.join("rename-new.txt")).unwrap();
+    fs::write(
+        cwd.join("rename-new.txt"),
+        format!("inserted\n{}", rename.replace("previous 25", "changed 25")),
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("large.txt"),
+        baseline.replace("original", "modified"),
+    )
+    .unwrap();
 }
 
 async fn browser_fixture(path: &Path, cwd: &Path) {
@@ -538,6 +605,16 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
             "workspace.gitDiff",
             json!({"cwd": path, "path": "sentinel"}),
         ),
+        ("workspace.listFiles", json!({"cwd": path, "path": ""})),
+        (
+            "workspace.gitReview",
+            json!({"cwd": path, "path": "sentinel"}),
+        ),
+        (
+            "workspace.saveReview",
+            json!({"cwd": path, "path": "sentinel", "side": "source", "startLine": 1, "endLine": 1,
+                "id": "00000000000000000000000000000001", "snapshot": "unknown", "text": "review"}),
+        ),
         (
             "workspace.openExternal",
             json!({"cwd": cwd, "target": "folder"}),
@@ -557,12 +634,56 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
         );
     }
     assert!(remote.call("fs.list", json!({"path": cwd})).await["parent"].is_null());
+    let file = remote
+        .call("workspace.readFile", json!({"cwd": cwd, "path": "file.rs"}))
+        .await;
+    let mut legacy = file.clone();
+    legacy.as_object_mut().unwrap().remove("review");
     assert_eq!(
-        remote
-            .call("workspace.readFile", json!({"cwd": cwd, "path": "file.rs"}))
-            .await,
+        legacy,
         json!({"path": "file.rs", "resolvedPath": "file.rs", "sizeBytes": 8,
             "content": {"kind": "text", "text": "sentinel", "language": "rust", "truncated": false}})
+    );
+    assert_eq!(file["review"]["lastLine"], 1);
+    let folder = remote
+        .call("workspace.listFiles", json!({"cwd": cwd, "path": ""}))
+        .await;
+    assert!(folder
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["path"] == "file.rs"));
+    assert_eq!(
+        remote
+            .request("workspace.listFiles", json!({"cwd": cwd, "path": ".."}))
+            .await["error"]["code"],
+        "bad_request"
+    );
+    let save = json!({"cwd": cwd, "path": "./file.rs", "side": "source", "startLine": 1, "endLine": 1,
+        "snapshot": file["review"]["snapshot"], "id": "00000000000000000000000000000001", "text": "Check this line"});
+    let note = remote.call("workspace.saveReview", save.clone()).await;
+    assert_eq!(note["path"], "file.rs");
+    assert_eq!(
+        remote.call("workspace.saveReview", save.clone()).await,
+        note
+    );
+    assert_eq!(
+        first
+            .call("workspace.readFile", json!({"cwd": cwd, "path": "file.rs"}))
+            .await["review"]["notes"],
+        json!([note])
+    );
+    let mut stale = save.clone();
+    stale["snapshot"] = json!("old snapshot");
+    assert_eq!(
+        remote.request("workspace.saveReview", stale).await["error"]["code"],
+        "bad_request"
+    );
+    let mut invalid_range = save;
+    invalid_range["endLine"] = json!(2);
+    assert_eq!(
+        remote.request("workspace.saveReview", invalid_range).await["error"]["code"],
+        "bad_request"
     );
     assert_eq!(
         remote

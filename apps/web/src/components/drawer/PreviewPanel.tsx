@@ -1,5 +1,5 @@
-import { CodeIcon, CopyIcon, FileIcon, FolderOpenIcon, RefreshCwIcon, XIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeftIcon, CodeIcon, CopyIcon, FileIcon, FolderOpenIcon, MessageSquareIcon, RefreshCwIcon, XIcon } from "lucide-react";
+import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import { client } from "~/api/client";
 import type { WorkspaceFileResult } from "~/api/types";
 import { useT } from "~/i18n";
@@ -14,9 +14,11 @@ import { Tip } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
 import { Segmented } from "../ui/segmented";
 import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
+import { overlaps, ReviewCode, ReviewControls, ReviewGutter, ReviewLines, REVIEW_WINDOW_THRESHOLD, useReview } from "./Review";
 
 const EXECUTABLE = /\.(?:exe|msi|dll|dmg|appimage|so|dylib|pkg|deb|rpm|iso)$/i;
-const PER_LINE_LIMIT = 4000;
+const HIGHLIGHT_LIMIT = 64 * 1024;
+const MARKDOWN_PAGE = 120;
 
 type LoadState = { loading: true } | { loading: false; result: WorkspaceFileResult; error: null } | { loading: false; result: null; error: string };
 
@@ -49,56 +51,130 @@ function dropTrailingEmpty(lines: string[]) {
   return lines.length > 1 && lines.at(-1) === "" ? lines.slice(0, -1) : lines;
 }
 
-function SourceView({ text, language, line }: { text: string; language: string | undefined; line?: number }) {
+function SourceView({ text, language, line, jump, area, lastLine, review }: {
+  text: string; language: string | undefined; line?: number;
+  jump?: { index: number; request: number }; area: RefObject<HTMLDivElement | null>;
+  lastLine: number; review: ReturnType<typeof useReview>;
+}) {
   const highlight = useHighlighter();
-  const targetRef = useRef<HTMLDivElement>(null);
-  const plain = useMemo(() => dropTrailingEmpty(text.split("\n")), [text]);
+  const plain = useMemo(() => dropTrailingEmpty(text.split(/\r?\n/)), [text]);
   const html = useMemo(() => {
-    if (!highlight || !language) return null;
-    const whole = highlight(text, language);
-    if (whole !== null) {
-      const lines = dropTrailingEmpty(splitHighlighted(whole));
-      if (lines.length === plain.length) return lines;
-    }
-    if (plain.length > PER_LINE_LIMIT) return null;
-    const perLine = plain.map((source) => highlight(source, language));
-    return perLine.every((entry) => entry !== null) ? (perLine as string[]) : null;
+    if (!highlight || !language || text.length > HIGHLIGHT_LIMIT || plain.length > REVIEW_WINDOW_THRESHOLD) return null;
+    const whole = highlight(text.replace(/\r\n/g, "\n"), language);
+    const lines = whole === null ? null : dropTrailingEmpty(splitHighlighted(whole));
+    return lines?.length === plain.length ? lines : null;
   }, [highlight, text, language, plain]);
-
-  useEffect(() => {
-    if (line) targetRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
-  }, [line, text]);
 
   const gutter = `${String(plain.length).length + 1}ch`;
   return (
-    <div className="code-wrap-block min-w-max py-2 font-mono text-xs leading-5">
-      {plain.map((source, index) => {
+    <ReviewLines
+      area={area}
+      count={plain.length}
+      jump={jump}
+      className="flex-1"
+      renderRow={(index, fixed) => {
         const number = index + 1;
-        const target = number === line;
-        const lineHtml = html?.[index];
+        const target = number === line || overlaps(review.active, "source", number);
         return (
-          <div
-            key={index}
-            ref={target ? targetRef : undefined}
-            className={cn("flex border-l-2 border-transparent", target && "border-info bg-info/15")}
-          >
-            <span style={{ width: gutter }} className="shrink-0 select-none ps-2 pe-3 text-right tabular-nums text-muted-foreground/60 box-content">
-              {number}
-            </span>
-            {lineHtml !== undefined ? (
-              <span className="code-wrap-line min-w-0 whitespace-pre pe-4" dangerouslySetInnerHTML={{ __html: lineHtml || " " }} />
-            ) : (
-              <span className="code-wrap-line min-w-0 whitespace-pre pe-4">{source || " "}</span>
+          <div className={cn("flex border-l-2 border-transparent", target && "border-info bg-info/15")}>
+            {number <= lastLine ? <ReviewGutter review={review} side="source" line={number} width={gutter} /> : (
+              <span style={{ width: gutter }} className="box-content shrink-0 select-none px-2 text-end text-muted-foreground/60">{number}</span>
             )}
+            <ReviewCode text={plain[index] ?? ""} html={html?.[index]} highlight={highlight} language={language} fixed={fixed} />
           </div>
         );
-      })}
-    </div>
+      }}
+    />
+  );
+}
+
+function WorkspaceText({ result, cwd, path, line, language, mode, toSource }: {
+  result: WorkspaceFileResult & { content: Extract<WorkspaceFileResult["content"], { kind: "text" }> };
+  cwd: string; path: string; line?: number; language?: string; mode: "preview" | "source"; toSource: () => void;
+}) {
+  const t = useT();
+  const { content, review: info } = result;
+  const review = useReview({ cwd, path, snapshot: info?.snapshot ?? "", notes: info?.notes ?? [] });
+  const [noteJump, setNoteJump] = useState<{ index: number; request: number }>();
+  const [page, setPage] = useState(0);
+  const markdownArea = useRef<HTMLDivElement>(null);
+  const lineJump = useMemo(() => line ? { index: line - 1, request: 0 } : undefined, [line]);
+  useEffect(() => { setNoteJump(undefined); }, [line]);
+  const markdown = mode === "preview" && content.language === "markdown";
+
+  function selectRenderedLines() {
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed || !selection.toString().trim()) return;
+    const block = (node: Node | null) => {
+      const element = node instanceof Element ? node : node?.parentElement;
+      const found = element?.closest<HTMLElement>("[data-review-start]");
+      return found && markdownArea.current?.contains(found) ? found : null;
+    };
+    const a = block(selection.anchorNode);
+    const b = block(selection.focusNode);
+    if (!a || !b) return;
+    const startLine = Math.min(Number(a.dataset.reviewStart), Number(b.dataset.reviewStart));
+    const endLine = Math.max(Number(a.dataset.reviewEnd), Number(b.dataset.reviewEnd));
+    review.edit({ side: "source", startLine, endLine }, b);
+  }
+
+  return (
+    <>
+      <ReviewControls review={review} onJump={(note) => {
+        toSource();
+        setNoteJump((previous) => ({ index: note.startLine - 1, request: (previous?.request ?? 0) + 1 }));
+      }} />
+      {markdown ? (
+        <div ref={markdownArea} className="min-h-0 flex-1 overflow-auto px-5 py-4 text-sm leading-relaxed" onMouseUp={selectRenderedLines}>
+          <Markdown text={content.text} review={{
+            page,
+            size: MARKDOWN_PAGE,
+            wrap: (block, start, end, key) => {
+              if (!info || !start || end > info.lastLine) return <div key={key}>{block}</div>;
+              const active = overlaps(review.active, "source", start, end);
+              const marked = review.saved.some((note) => note.snapshot === review.snapshot && overlaps(note, "source", start, end));
+              return (
+                <div key={key} data-review-start={start} data-review-end={end}
+                  className={cn("group/markdown-block relative rounded-sm border-s-2 border-transparent ps-2", active && "border-info bg-info/15", marked && !active && "border-info/60")}>
+                  <Button
+                    variant="ghost" size="icon-xs"
+                    className={cn("absolute end-0 top-0 z-1 opacity-0 group-hover/markdown-block:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100", marked && "opacity-100")}
+                    aria-label={t("review.add") + " · " + t("review.lines", { lines: start === end ? String(start) : `${start}–${end}` })}
+                    onClick={(event) => review.edit({ side: "source", startLine: start, endLine: end }, event.currentTarget)}
+                  >
+                    <MessageSquareIcon />
+                  </Button>
+                  <div className="pe-5">{block}</div>
+                </div>
+              );
+            },
+            footer: (total) => {
+              const pages = Math.ceil(total / MARKDOWN_PAGE);
+              if (pages < 2) return null;
+              const go = (next: number) => { setPage(next); markdownArea.current?.scrollTo(0, 0); };
+              return (
+                <div className="mt-4 flex items-center justify-between gap-2 border-t pt-2 text-xs text-muted-foreground">
+                  <Button variant="ghost" size="xs" disabled={page === 0} onClick={() => go(page - 1)}>{t("files.previous")}</Button>
+                  <span>{page + 1} / {pages}</span>
+                  <Button variant="ghost" size="xs" disabled={page + 1 >= pages} onClick={() => go(page + 1)}>{t("files.next")}</Button>
+                </div>
+              );
+            },
+          }} />
+        </div>
+      ) : (
+        <SourceView text={content.text} language={language} line={noteJump ? noteJump.index + 1 : line}
+          jump={noteJump ?? lineJump} area={review.area} lastLine={info?.lastLine ?? 0} review={review} />
+      )}
+      {content.truncated ? (
+        <p className="shrink-0 border-t bg-background/95 px-4 py-1.5 text-xs text-muted-foreground">{t("preview.truncated")}</p>
+      ) : null}
+    </>
   );
 }
 
 /** Read-only preview of one workspace file: source with line numbers, rendered Markdown or an image. */
-export function PreviewPanel({ cwd, path, line }: { cwd: string; path: string; line?: number }) {
+export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: string; line?: number; onBack?: () => void }) {
   const t = useT();
   const drag = useWindowDragProps();
   const chromeClass = useHeaderChromeClass("drawer");
@@ -125,6 +201,7 @@ export function PreviewPanel({ cwd, path, line }: { cwd: string; path: string; l
   const name = basename(path) || path;
   const copyPath = () => void copyText(result?.resolvedPath ?? path).then((ok) => ok && toast.success(t("common.copied")));
   const language = content?.kind === "text" ? (content.language ?? path.split(".").at(-1)) : undefined;
+  const wideAction = onBack ? "@max-[420px]:hidden" : undefined;
 
   useEffect(() => {
     if (isMarkdown && line) setMode("source");
@@ -133,11 +210,15 @@ export function PreviewPanel({ cwd, path, line }: { cwd: string; path: string; l
   return (
     <>
       <div {...drag} className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b ps-4 pe-2", chromeClass)}>
-        <FileIcon className="size-4 shrink-0 text-muted-foreground" />
+        {onBack ? (
+          <Tip label={t("files.back")}>
+            <Button size="icon-sm" variant="ghost" aria-label={t("files.back")} onClick={onBack}><ArrowLeftIcon /></Button>
+          </Tip>
+        ) : <FileIcon className="size-4 shrink-0 text-muted-foreground" />}
         <span className="min-w-0 truncate text-sm font-medium" title={result?.resolvedPath ?? path}>
           {name}
         </span>
-        {result ? <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-2xs tabular-nums text-muted-foreground">{formatBytes(result.sizeBytes)}</span> : null}
+        {result ? <span className={cn("shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-2xs tabular-nums text-muted-foreground max-sm:hidden", wideAction)}>{formatBytes(result.sizeBytes)}</span> : null}
         <span className="flex-1" />
         {isMarkdown ? (
           <Segmented
@@ -153,14 +234,14 @@ export function PreviewPanel({ cwd, path, line }: { cwd: string; path: string; l
         ) : null}
         {local ? (
           <Tip label={t("open.reveal")}>
-            <Button size="icon-sm" variant="ghost" aria-label={t("open.reveal")} onClick={() => void actions.openExternal(cwd, "folder", path)}>
+            <Button size="icon-sm" variant="ghost" className={wideAction} aria-label={t("open.reveal")} onClick={() => void actions.openExternal(cwd, "folder", path)}>
               <FolderOpenIcon />
             </Button>
           </Tip>
         ) : null}
         {local && !EXECUTABLE.test(path) ? (
           <Tip label={t("open.editor")}>
-            <Button size="icon-sm" variant="ghost" aria-label={t("open.editor")} onClick={() => void actions.openExternal(cwd, "editor", path, line)}>
+            <Button size="icon-sm" variant="ghost" className={wideAction} aria-label={t("open.editor")} onClick={() => void actions.openExternal(cwd, "editor", path, line)}>
               <CodeIcon />
             </Button>
           </Tip>
@@ -176,7 +257,7 @@ export function PreviewPanel({ cwd, path, line }: { cwd: string; path: string; l
           </Button>
         </Tip>
       </div>
-      <div className="min-h-0 flex-1 overflow-auto">
+      <div className={cn("min-h-0 flex-1", content?.kind === "text" ? "flex flex-col" : "overflow-auto")}>
         {state.loading ? (
           <div className="flex justify-center py-10">
             <Spinner className="text-muted-foreground" />
@@ -190,19 +271,9 @@ export function PreviewPanel({ cwd, path, line }: { cwd: string; path: string; l
               {t("common.retry")}
             </Button>
           </div>
-        ) : content?.kind === "text" ? (
-          <>
-            {isMarkdown && mode === "preview" ? (
-              <div className="px-5 py-4 text-sm leading-relaxed">
-                <Markdown text={content.text} />
-              </div>
-            ) : (
-              <SourceView text={content.text} language={language} line={line} />
-            )}
-            {content.truncated ? (
-              <p className="sticky bottom-0 border-t bg-background/95 px-4 py-1.5 text-xs text-muted-foreground">{t("preview.truncated")}</p>
-            ) : null}
-          </>
+        ) : result && content?.kind === "text" ? (
+          <WorkspaceText key={content.kind + (result.review?.snapshot ?? "")} result={{ ...result, content }} cwd={cwd} path={path}
+            line={line} language={language} mode={isMarkdown ? mode : "source"} toSource={() => setMode("source")} />
         ) : content?.kind === "image" ? (
           <div className="flex min-h-full items-center justify-center p-4">
             <img

@@ -399,6 +399,7 @@ function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = ""
     const key = `${keyPrefix}${index}`;
     switch (token.type) {
       case "space":
+      case "def":
         return null;
       case "paragraph":
         return <p key={key}>{inline((token as Tokens.Paragraph).tokens, renderMath, `${key}.`)}</p>;
@@ -498,13 +499,54 @@ function listItemInline(tokens: Token[], renderMath: MathRenderFn | null, keyPre
   });
 }
 
-export const Markdown = memo(function Markdown({ text, className, fileRefs = true }: { text: string; className?: string; fileRefs?: boolean }) {
+type MarkdownBlock = { token: Token; start: number; end: number };
+
+function reviewBlocks(tokens: Token[], text: string): MarkdownBlock[] {
+  const source = text.replace(/\r\n/g, "\n");
+  const normalized = source.replace(/\r/g, "\n");
+  let offset = 0;
+  let line = 1;
+  let mapped = true;
+  return tokens.flatMap((token) => {
+    mapped &&= normalized.startsWith(token.raw, offset);
+    const endOffset = offset + token.raw.length;
+    const start = line;
+    const visibleEnd = offset + token.raw.trimEnd().length;
+    let end = start;
+    if (mapped) {
+      for (let index = offset; index < endOffset; index++) {
+        if (source[index] !== "\n") continue;
+        line++;
+        if (index < visibleEnd) end++;
+      }
+    }
+    offset = endOffset;
+    return token.type === "space" || token.type === "def" ? [] : [{ token, start: mapped ? start : 0, end: mapped ? end : 0 }];
+  });
+}
+
+type BlockReview = {
+  page: number;
+  size: number;
+  wrap: (block: ReactNode, start: number, end: number, key: number) => ReactNode;
+  footer: (total: number) => ReactNode;
+};
+
+export const Markdown = memo(function Markdown({ text, className, fileRefs = true, review }: {
+  text: string; className?: string; fileRefs?: boolean; review?: BlockReview;
+}) {
   const tokens = useMemo(() => lexMarkdown(text), [text]);
+  const mapped = useMemo(() => review ? reviewBlocks(tokens, text) : null, [tokens, text, !!review]);
   const hasMath = useMemo(() => tokensContainMath(tokens), [tokens]);
   const renderMath = useMathRenderer(hasMath);
   return (
     <FileRefsContext value={fileRefs}>
-      <div className={cn("chat-markdown", className)}>{blocks(tokens, renderMath)}</div>
+      <div className={cn("chat-markdown", className)}>
+        {review && mapped ? mapped.slice(review.page * review.size, (review.page + 1) * review.size).map(({ token, start, end }, index) =>
+          review.wrap(blocks([token], renderMath), start, end, review.page * review.size + index),
+        ) : blocks(tokens, renderMath)}
+      </div>
+      {review && mapped ? review.footer(mapped.length) : null}
     </FileRefsContext>
   );
 });

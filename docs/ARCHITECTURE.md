@@ -30,6 +30,7 @@ Everything Verre writes is under `~/.verre` (`VERRE_HOME` overrides):
 - `index.db`: thread index and full-text search. Disposable; rebuilt from the agents' stores.
 - `raw/<sha256(thread-id)>.jsonl`: wire log of each session attached in Verre (4 MiB per-session ring cap preserving the launch/handshake prefix; `spawn` env values and Codex `config/read` replies redacted).
 - `logs/core.log`: Verre's own diagnostic log (256 KiB rolling window).
+- `reviews/`: workspace review notes. The core keys the atomic JSON files by canonical workspace or Git worktree, path, and view type. Each note retains its snapshot fingerprint and source range.
 
 Verre also reads one optional file it never writes: `rate-limits.json`, a rate-limit feed that a separate local tool may keep up to date. Verre watches it and parses at most 512 KiB of it. Missing or malformed files are ignored, and entries for unknown agents are dropped.
 
