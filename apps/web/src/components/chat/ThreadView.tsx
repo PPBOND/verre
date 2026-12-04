@@ -33,6 +33,7 @@ import { rememberAgentOption, usePrefs } from "~/state/prefs";
 import { toast } from "~/state/toast";
 import { AgentIcon } from "../AgentIcon";
 import { useEditedFiles } from "../drawer/ChangesPanel";
+import { GitChangesWorkspace } from "../drawer/GitChangesWorkspace";
 import { RightDrawer } from "../RightDrawer";
 import { MobileSidebarButton } from "../Shell";
 import { isQuickChatFolder, isScratchOrTempPath } from "../sidebar/Sidebar";
@@ -54,6 +55,12 @@ export function ThreadView({ threadId }: { threadId: string }) {
   const t = useT();
   const thread = useStore((s) => s.open[threadId]);
   const summary = useStore((s) => s.threads[threadId] ?? s.open[threadId]?.summary);
+  const drawer = useStore((s) => s.rightDrawer);
+  const cwd = summary?.cwd;
+  const repo = useStore((s) => cwd ? s.gitStatus[cwd]?.isRepo : undefined);
+  const gitOpen = !!cwd && repo !== false && drawer?.kind === "changes" && !drawer.turnId;
+  const [gitMounted, setGitMounted] = useState(false);
+  useEffect(() => { if (gitOpen) setGitMounted(true); }, [gitOpen]);
   const [failure, setFailure] = useState<unknown>(null);
   const [attempt, setAttempt] = useState(0);
   const agent = useStore((s) => s.agents.find((a) => a.id === (summary?.agentId ?? threadId.split(":")[0])));
@@ -77,8 +84,8 @@ export function ThreadView({ threadId }: { threadId: string }) {
   }, [firstChild]);
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1">
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+    <div className="relative flex min-h-0 min-w-0 flex-1">
+      <div inert={gitOpen} className="flex min-h-0 min-w-0 flex-1 flex-col">
         {summary ? <ThreadHeader thread={thread} threadId={threadId} /> : <BareHeader />}
         {failure && !thread ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-3 px-(--workspace-gutter) text-sm text-muted-foreground">
@@ -108,7 +115,10 @@ export function ThreadView({ threadId }: { threadId: string }) {
           </>
         )}
       </div>
-      <RightDrawer threadId={threadId} />
+      {!gitOpen ? <RightDrawer threadId={threadId} /> : null}
+      {cwd && (gitMounted || gitOpen) ? (
+        <GitChangesWorkspace key={threadId} cwd={cwd} active={gitOpen} initialPath={drawer?.kind === "changes" ? drawer.path : undefined} />
+      ) : null}
     </div>
   );
 }

@@ -455,6 +455,14 @@ async fn call(
             let cwd = workspace_cwd(state, client, &params.cwd)?;
             output(core.git_review(&cwd, &params, client.remote()).await?)
         }
+        "workspace.gitReviewContext" => {
+            let params: GitReviewContextParams = parse(params)?;
+            let cwd = workspace_cwd(state, client, &params.cwd)?;
+            output(
+                core.git_review_context(&cwd, &params, client.remote())
+                    .await?,
+            )
+        }
         "workspace.listFiles" => {
             let params: WorkspaceFileParams = parse(params)?;
             let cwd = workspace_cwd(state, client, &params.cwd)?;

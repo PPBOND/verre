@@ -87,6 +87,16 @@ fn main() {
             .collect::<String>();
         if review_browser {
             transcript.push_str("[Open review source](nested/notes.txt#L3)\n");
+            let absolute = cwd
+                .join("sub/café.md")
+                .to_string_lossy()
+                .replace('\\', "/")
+                .replace(' ', "%20")
+                .replace('é', "%C3%A9");
+            let slash = if absolute.starts_with('/') { "" } else { "/" };
+            transcript.push_str(&format!(
+                "[Open absolute Markdown](file://{slash}{absolute}#L1)\n"
+            ));
         }
         transcript
     } else {
@@ -158,6 +168,42 @@ fn workspace_review_fixture(cwd: &Path) {
     fs::create_dir(cwd.join("nested")).unwrap();
     fs::write(cwd.join("nested/notes.txt"), "one\r\ntwo\r\nthree\r\nfour").unwrap();
     fs::write(cwd.join("README.md"), "# Heading\r\n\r\nFirst paragraph\r\n\r\n- Alpha\r\n- Beta\r\n\r\n```txt\r\nFenced block\r\n```").unwrap();
+    fs::create_dir_all(cwd.join("sub/deep")).unwrap();
+    fs::write(cwd.join("sub/café.md"), "# Café\r\nSecond line").unwrap();
+    fs::write(cwd.join("sub/deep/changed.rs"), "fn old() {}\n").unwrap();
+    let context = (1..=1000)
+        .map(|line| format!("context row {line:04}\n"))
+        .collect::<String>();
+    fs::write(cwd.join("sub/deep/context.txt"), &context).unwrap();
+    fs::write(cwd.join("gone.txt"), "deleted\n").unwrap();
+    fs::write(cwd.join("replace.txt"), "before\nold last").unwrap();
+    fs::write(
+        cwd.join("big-list.md"),
+        (1..=20_000)
+            .map(|line| format!("- item{line:05}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("big-fence.md"),
+        format!(
+            "```rust\n{}```",
+            (1..=12_000)
+                .map(|line| format!("let n = {line:05};\n"))
+                .collect::<String>()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("big-table.md"),
+        format!(
+            "| Name | Size |\n| --- | --- |\n{}",
+            (1..=5000)
+                .map(|line| format!("| row{line:05} | {line} |\n"))
+                .collect::<String>()
+        ),
+    )
+    .unwrap();
     let baseline = (1..=20_000)
         .map(|line| format!("original {line:05}\n"))
         .collect::<String>();
@@ -182,6 +228,18 @@ fn workspace_review_fixture(cwd: &Path) {
         "Review fixture",
     ]);
     git(&["mv", "rename-old.txt", "rename-new.txt"]);
+    git(&["rm", "-q", "replace.txt"]);
+    fs::write(cwd.join("replace.txt"), "after\nnew last").unwrap();
+    fs::remove_file(cwd.join("gone.txt")).unwrap();
+    fs::write(cwd.join("brand-new.txt"), "untracked").unwrap();
+    fs::write(cwd.join("sub/deep/changed.rs"), "fn new() {}\n").unwrap();
+    fs::write(
+        cwd.join("sub/deep/context.txt"),
+        context
+            .replace("context row 0170", "first change")
+            .replace("context row 0600", "second change"),
+    )
+    .unwrap();
     let rename = fs::read_to_string(cwd.join("rename-new.txt")).unwrap();
     fs::write(
         cwd.join("rename-new.txt"),

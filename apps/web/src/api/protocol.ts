@@ -16,6 +16,8 @@ import type { FsListResult } from "./bindings/FsListResult";
 import type { GitDiffParams } from "./bindings/GitDiffParams";
 import type { GitDiffResult } from "./bindings/GitDiffResult";
 import type { GitReviewParams } from "./bindings/GitReviewParams";
+import type { GitReviewContextParams } from "./bindings/GitReviewContextParams";
+import type { GitReviewRow } from "./bindings/GitReviewRow";
 import type { GitReviewResult } from "./bindings/GitReviewResult";
 import type { GitStatusResult } from "./bindings/GitStatusResult";
 import type { HelloParams } from "./bindings/HelloParams";
@@ -120,6 +122,7 @@ export interface Methods {
   "workspace.gitStatus": [WorkspacePathParams, GitStatusResult];
   "workspace.gitDiff": [GitDiffParams, GitDiffResult];
   "workspace.gitReview": [GitReviewParams, GitReviewResult];
+  "workspace.gitReviewContext": [GitReviewContextParams, GitReviewRow[]];
   "workspace.listFiles": [WorkspaceFileParams, FsEntry[]];
   "workspace.saveReview": [ReviewSaveParams, ReviewNote];
   "workspace.readFile": [WorkspaceFileParams, WorkspaceFileResult];

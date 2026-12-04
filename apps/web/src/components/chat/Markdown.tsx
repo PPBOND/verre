@@ -1,20 +1,23 @@
 import { CheckIcon, CodeIcon, CopyIcon, ExternalLinkIcon, EyeIcon, FolderOpenIcon } from "lucide-react";
 import { type Token, type Tokens } from "marked";
-import { createContext, Fragment, memo, type MouseEvent, type ReactNode, use, useMemo, useState } from "react";
+import { createContext, Fragment, memo, type MouseEvent, type ReactNode, use, useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "~/i18n";
 import { cn, copyText } from "~/lib/utils";
+import { normalizePathKey } from "~/lib/format";
 import { actions, useIsLocalDesktop, useStore } from "~/state/store";
 import { toast } from "~/state/toast";
 import { ContextMenu, MenuItem, MenuSeparator } from "../ui/overlay";
 import { useHighlighter } from "./highlight";
 import { type FileRefToken, isClosedFence, isMathCodeLang, lexMarkdown, type MathRenderFn, type MathToken, tokensContainMath, useMathRenderer } from "./math";
 import { useThreadCwd } from "./threadContext";
+import { Spinner } from "../ui/primitives";
+import type { ReviewPage } from "./markdownReviewPages";
 
-function CodeBlock({ code, lang }: { code: string; lang?: string }) {
+function CodeBlock({ code, lang, plain = false }: { code: string; lang?: string; plain?: boolean }) {
   const t = useT();
   const [copied, setCopied] = useState(false);
   const highlight = useHighlighter();
-  const html = useMemo(() => highlight?.(code, lang) ?? null, [highlight, code, lang]);
+  const html = useMemo(() => plain ? null : highlight?.(code, lang) ?? null, [highlight, code, lang, plain]);
   return (
     <div className="chat-markdown-codeblock group/code relative">
       <div className="flex h-8 items-center justify-between border-b ps-3 pe-1 text-muted-foreground text-xs">
@@ -190,7 +193,19 @@ function ActiveFileRef({ target, variant, children }: { target: FileTarget; vari
   /** A network path is only touched from the menu, where its full address is shown. */
   const network = /^[\\/]{2}/.test(path);
   const name = target.path.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) ?? "";
-  const preview = () => actions.openPreviewDrawer(openCwd, path, target.line);
+  const preview = () => {
+    const root = normalizePathKey(cwd);
+    const prefix = root.endsWith("/") ? root : `${root}/`;
+    const absolute = normalizePathKey(path);
+    if (cwd && isAbsolutePath(path) && absolute.startsWith(prefix)) {
+      const suffix = absolute.slice(prefix.length);
+      const parts = WINDOWS_ABSOLUTE.test(path) || UNC_PATH.test(path) ? path.split(/[\\/]/) : path.split("/");
+      const relative = parts.slice(-suffix.split("/").length).join("/");
+      actions.openPreviewDrawer(cwd, relative, target.line);
+    } else {
+      actions.openPreviewDrawer(openCwd, path, target.line);
+    }
+  };
   const reveal = () => void actions.openExternal(openCwd, "folder", path);
   const edit = () => void actions.openExternal(openCwd, "editor", path, target.line);
   const open = (event: MouseEvent) => {
@@ -417,7 +432,7 @@ function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = ""
         );
       }
       case "code": {
-        const code = token as Tokens.Code;
+        const code = token as Tokens.Code & { reviewPlain?: true };
         const lang = code.lang?.trim().split(/\s/)[0];
         if (isMathCodeLang(code.lang) && isClosedFence(token.raw)) {
           return (
@@ -426,7 +441,7 @@ function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = ""
             </div>
           );
         }
-        return <CodeBlock key={key} code={code.text} lang={lang} />;
+        return <CodeBlock key={key} code={code.text} lang={lang} plain={code.reviewPlain} />;
       }
       case "blockquote":
         return <blockquote key={key}>{blocks((token as Tokens.Blockquote).tokens, renderMath, `${key}.`)}</blockquote>;
@@ -499,54 +514,60 @@ function listItemInline(tokens: Token[], renderMath: MathRenderFn | null, keyPre
   });
 }
 
-type MarkdownBlock = { token: Token; start: number; end: number };
-
-function reviewBlocks(tokens: Token[], text: string): MarkdownBlock[] {
-  const source = text.replace(/\r\n/g, "\n");
-  const normalized = source.replace(/\r/g, "\n");
-  let offset = 0;
-  let line = 1;
-  let mapped = true;
-  return tokens.flatMap((token) => {
-    mapped &&= normalized.startsWith(token.raw, offset);
-    const endOffset = offset + token.raw.length;
-    const start = line;
-    const visibleEnd = offset + token.raw.trimEnd().length;
-    let end = start;
-    if (mapped) {
-      for (let index = offset; index < endOffset; index++) {
-        if (source[index] !== "\n") continue;
-        line++;
-        if (index < visibleEnd) end++;
-      }
-    }
-    offset = endOffset;
-    return token.type === "space" || token.type === "def" ? [] : [{ token, start: mapped ? start : 0, end: mapped ? end : 0 }];
-  });
-}
-
 type BlockReview = {
   page: number;
-  size: number;
   wrap: (block: ReactNode, start: number, end: number, key: number) => ReactNode;
-  footer: (total: number) => ReactNode;
+  footer: (pages: number) => ReactNode;
 };
 
-export const Markdown = memo(function Markdown({ text, className, fileRefs = true, review }: {
-  text: string; className?: string; fileRefs?: boolean; review?: BlockReview;
+export function ReviewMarkdown({ text, review }: { text: string; review: BlockReview }) {
+  const t = useT();
+  const [result, setResult] = useState<ReviewPage>();
+  const [failed, setFailed] = useState(false);
+  const worker = useRef<Worker | null>(null);
+  const requested = useRef(review.page);
+  requested.current = review.page;
+  useEffect(() => {
+    setResult(undefined);
+    setFailed(false);
+    const parser = new Worker(new URL("./markdownReview.worker.ts", import.meta.url), { type: "module" });
+    worker.current = parser;
+    parser.onmessage = ({ data }: MessageEvent<ReviewPage>) => {
+      if (data.page === requested.current) setResult(data);
+    };
+    parser.onerror = () => setFailed(true);
+    parser.postMessage({ text, page: requested.current });
+    return () => {
+      worker.current = null;
+      parser.terminate();
+    };
+  }, [text]);
+  useEffect(() => {
+    worker.current?.postMessage({ page: review.page });
+  }, [review.page]);
+  const hasMath = useMemo(() => result?.blocks.some(({ token }) => tokensContainMath([token])) ?? false, [result]);
+  const renderMath = useMathRenderer(hasMath);
+  if (failed) return <p role="alert" className="text-sm text-destructive-foreground">{t("preview.loadFailed")}</p>;
+  if (!result || result.page !== review.page) return <Spinner className="mx-auto my-6 text-muted-foreground" />;
+  return (
+    <>
+      <div className="chat-markdown" data-markdown-page={result.page}>
+        {result.blocks.map(({ token, start, end }, index) => review.wrap(blocks([token], renderMath), start, end, index))}
+      </div>
+      {review.footer(result.total)}
+    </>
+  );
+}
+
+export const Markdown = memo(function Markdown({ text, className, fileRefs = true }: {
+  text: string; className?: string; fileRefs?: boolean;
 }) {
   const tokens = useMemo(() => lexMarkdown(text), [text]);
-  const mapped = useMemo(() => review ? reviewBlocks(tokens, text) : null, [tokens, text, !!review]);
   const hasMath = useMemo(() => tokensContainMath(tokens), [tokens]);
   const renderMath = useMathRenderer(hasMath);
   return (
     <FileRefsContext value={fileRefs}>
-      <div className={cn("chat-markdown", className)}>
-        {review && mapped ? mapped.slice(review.page * review.size, (review.page + 1) * review.size).map(({ token, start, end }, index) =>
-          review.wrap(blocks([token], renderMath), start, end, review.page * review.size + index),
-        ) : blocks(tokens, renderMath)}
-      </div>
-      {review && mapped ? review.footer(mapped.length) : null}
+      <div className={cn("chat-markdown", className)}>{blocks(tokens, renderMath)}</div>
     </FileRefsContext>
   );
 });

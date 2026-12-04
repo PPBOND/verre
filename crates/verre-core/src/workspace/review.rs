@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use verre_agent_api::Result;
 use verre_proto::rpc::{
-    FilePreviewContent, FileReview, GitReviewResult, GitReviewRow, GitReviewRowKind as Kind,
-    ReviewSide,
+    FilePreviewContent, FileReview, GitReviewContextParams, GitReviewGap, GitReviewResult,
+    GitReviewRow, GitReviewRowKind as Kind, ReviewSide,
 };
 
 use super::{
@@ -70,7 +70,7 @@ fn checked_path(root: &Path, raw: &str) -> Result<(String, PathBuf)> {
 
 impl Repository {
     pub(crate) async fn review(mut self, raw: &str, old: Option<&str>) -> Result<GitReviewResult> {
-        let (path, _) = checked_path(self.root(), raw)?;
+        let (path, absolute) = checked_path(self.root(), raw)?;
         let old = old
             .map(|raw| checked_path(self.root(), raw).map(|(path, _)| path))
             .transpose()?;
@@ -149,11 +149,38 @@ impl Repository {
             path,
             snapshot,
             rows: Vec::new(),
+            gaps: Vec::new(),
             binary: false,
             truncated: output.truncated,
             notes: Vec::new(),
         };
-        if output.data.is_empty() {
+        let patch_text = String::from_utf8_lossy(&output.data);
+        let patch = if output.truncated && !patch_text.ends_with('\n') {
+            patch_text
+                .rsplit_once('\n')
+                .map_or("", |(complete, _)| complete)
+        } else {
+            &patch_text
+        };
+        let replaced = patch
+            .lines()
+            .take(3)
+            .any(|line| line.starts_with("deleted file mode "))
+            && absolute.is_file();
+        if patch
+            .lines()
+            .take(3)
+            .any(|line| line.starts_with("new file mode "))
+        {
+            result.old_path = None;
+        }
+        result.binary = patch
+            .lines()
+            .any(|line| line.starts_with("Binary files ") || line == "GIT binary patch");
+        if !result.binary {
+            result.rows = patch_rows(patch, &mut result.truncated);
+        }
+        if output.data.is_empty() || replaced {
             let untracked = self
                 .run(
                     &[
@@ -176,7 +203,9 @@ impl Repository {
                     tokio::task::spawn_blocking(move || read_file(Some(&root), &path, false))
                         .await
                         .map_err(crate::internal)??;
-                result.old_path = None;
+                if !replaced {
+                    result.old_path = None;
+                }
                 if let (
                     FilePreviewContent::Text {
                         text, truncated, ..
@@ -184,35 +213,140 @@ impl Repository {
                     Some(review),
                 ) = (file.content, file.review)
                 {
+                    result.binary = false;
                     result.snapshot =
                         fingerprint(&[result.snapshot.as_bytes(), review.snapshot.as_bytes()]);
-                    result.truncated = truncated || review.last_line as usize > ROW_LIMIT;
-                    result.rows = text
-                        .lines()
-                        .take((review.last_line as usize).min(ROW_LIMIT))
-                        .enumerate()
-                        .map(|(index, line)| row(Kind::Added, line, None, Some(index as u32 + 1)))
-                        .collect();
+                    let limit = if replaced && !result.rows.is_empty() {
+                        let keep = ROW_LIMIT - (review.last_line as usize).min(ROW_LIMIT / 2) - 1;
+                        result.truncated |= result.rows.len() > keep;
+                        result.rows.truncate(keep);
+                        let limit = ROW_LIMIT - result.rows.len() - 1;
+                        result.rows.push(row(
+                            Kind::Hunk,
+                            &format!("@@ -0,0 +1,{} @@", review.last_line),
+                            None,
+                            None,
+                        ));
+                        limit
+                    } else {
+                        ROW_LIMIT
+                    };
+                    result.truncated |= truncated || review.last_line as usize > limit;
+                    result.rows.extend(
+                        text.lines()
+                            .take((review.last_line as usize).min(limit))
+                            .enumerate()
+                            .map(|(index, line)| {
+                                row(Kind::Added, line, None, Some(index as u32 + 1))
+                            }),
+                    );
                 } else {
-                    result.binary = true;
+                    result.binary = result.rows.is_empty();
                 }
             }
-            return Ok(result);
         }
-
-        let text = String::from_utf8_lossy(&output.data);
-        let patch = if output.truncated && !text.ends_with('\n') {
-            text.rsplit_once('\n').map_or("", |(complete, _)| complete)
-        } else {
-            &text
-        };
-        result.binary = patch
-            .lines()
-            .any(|line| line.starts_with("Binary files ") || line == "GIT binary patch");
-        if !result.binary {
-            result.rows = patch_rows(patch, &mut result.truncated);
+        if !replaced && !result.binary && result.old_path.is_some() && absolute.is_file() {
+            result.gaps = context_gaps(&result.rows, result.truncated);
         }
         Ok(result)
+    }
+
+    pub(crate) async fn review_context(
+        self,
+        params: &GitReviewContextParams,
+    ) -> Result<Vec<GitReviewRow>> {
+        if !(1..=100).contains(&params.count) || params.old_line == 0 || params.new_line == 0 {
+            return Err(bad_request(
+                "Expected 1–100 context lines with positive offsets",
+            ));
+        }
+        let latest = self
+            .clone()
+            .review(&params.path, params.old_path.as_deref())
+            .await?;
+        if latest.snapshot != params.snapshot {
+            return Err(bad_request(
+                "The reviewed snapshot changed. Refresh the diff",
+            ));
+        }
+        let gap = latest
+            .gaps
+            .iter()
+            .find(|gap| {
+                let offset = params.old_line.checked_sub(gap.old_line);
+                offset.is_some()
+                    && offset == params.new_line.checked_sub(gap.new_line)
+                    && offset
+                        .and_then(|offset| offset.checked_add(params.count))
+                        .is_some_and(|end| gap.count.is_none_or(|count| end <= count))
+            })
+            .ok_or_else(|| bad_request("The requested rows are outside an unchanged gap"))?;
+        let Some(old_path) = latest.old_path else {
+            return Ok(Vec::new());
+        };
+        let Some(head) = self.head().await? else {
+            return Ok(Vec::new());
+        };
+        let old = self
+            .run(
+                &[
+                    "show",
+                    "--no-textconv",
+                    &format!("{}:{old_path}", head.line()),
+                ],
+                TEXT_LIMIT,
+            )
+            .await?;
+        let Some(old) = old.filter(|capture| !capture.binary) else {
+            return Ok(Vec::new());
+        };
+        let old_text = String::from_utf8_lossy(&old.data);
+        let old_complete = complete_prefix(&old_text, old.truncated);
+        let file =
+            tokio::task::spawn_blocking(move || read_file(Some(&self.root), &latest.path, false))
+                .await
+                .map_err(crate::internal)??;
+        let FilePreviewContent::Text {
+            text, truncated, ..
+        } = file.content
+        else {
+            return Ok(Vec::new());
+        };
+        let new_complete = complete_prefix(&text, truncated);
+        let mut rows = Vec::new();
+        for (offset, (old, new)) in old_complete
+            .lines()
+            .skip((params.old_line - 1) as usize)
+            .zip(new_complete.lines().skip((params.new_line - 1) as usize))
+            .take(params.count as usize)
+            .enumerate()
+        {
+            if old != new {
+                return Err(bad_request(
+                    "The reviewed context changed. Refresh the diff",
+                ));
+            }
+            let offset = offset as u32;
+            rows.push(row(
+                Kind::Context,
+                new,
+                Some(params.old_line + offset),
+                Some(params.new_line + offset),
+            ));
+        }
+        if rows.len() < params.count as usize && (gap.count.is_some() || truncated || old.truncated)
+        {
+            return Err(bad_request("Context is outside the readable file preview"));
+        }
+        Ok(rows)
+    }
+}
+
+fn complete_prefix(text: &str, truncated: bool) -> &str {
+    if truncated && !text.ends_with('\n') {
+        text.rsplit_once('\n').map_or("", |(prefix, _)| prefix)
+    } else {
+        text
     }
 }
 
@@ -238,6 +372,49 @@ fn hunk(line: &str) -> Option<((u32, u32), (u32, u32))> {
     let old = hunk_range(words.next()?, '-')?;
     let new = hunk_range(words.next()?, '+')?;
     (words.next()? == "@@").then_some((old, new))
+}
+
+fn context_gaps(rows: &[GitReviewRow], truncated: bool) -> Vec<GitReviewGap> {
+    let (mut old_line, mut new_line) = (1_u32, 1_u32);
+    let mut found_hunk = false;
+    let mut gaps = Vec::new();
+    for (index, row) in rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.kind == Kind::Hunk)
+    {
+        let Some(((mut old, mut old_end), (mut new, mut new_end))) = hunk(&row.text) else {
+            continue;
+        };
+        if old == old_end {
+            old = old.saturating_add(1);
+            old_end = old;
+        }
+        if new == new_end {
+            new = new.saturating_add(1);
+            new_end = new;
+        }
+        let count = old.checked_sub(old_line);
+        if count.is_some_and(|n| n > 0) && count == new.checked_sub(new_line) {
+            gaps.push(GitReviewGap {
+                before_row: index as u32,
+                old_line,
+                new_line,
+                count,
+            });
+        }
+        (old_line, new_line) = (old_end, new_end);
+        found_hunk = true;
+    }
+    if found_hunk && !truncated {
+        gaps.push(GitReviewGap {
+            before_row: rows.len() as u32,
+            old_line,
+            new_line,
+            count: None,
+        });
+    }
+    gaps
 }
 
 fn patch_rows(patch: &str, truncated: &mut bool) -> Vec<GitReviewRow> {
@@ -334,6 +511,7 @@ mod tests {
             old_path: Some("old".into()),
             snapshot: String::new(),
             rows,
+            gaps: vec![],
             binary: false,
             truncated: false,
             notes: vec![],

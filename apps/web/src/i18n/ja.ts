@@ -2,6 +2,13 @@ import type { MessageKey } from "./en";
 
 export const ja: Record<MessageKey, string> = {
   "app.name": "Verre",
+  "changes.collapseContext": "展開したコンテキストを閉じる",
+  "changes.hideTree": "変更ファイルを隠す",
+  "changes.showTree": "変更ファイルを表示",
+  "changes.expandUp": "上のコンテキストを展開",
+  "changes.expandDown": "下のコンテキストを展開",
+  "changes.gitContext": "Git の差分を開く",
+  "review.staleDraft": "スナップショットが変わりました。下書きをコピーするか閉じて、最新の差分から行を選択してください。",
   "review.toComposer": "メッセージに追加",
   "changes.before": "変更前",
   "changes.after": "変更後",

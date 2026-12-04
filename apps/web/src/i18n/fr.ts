@@ -2,6 +2,13 @@ import type { MessageKey } from "./en";
 
 export const fr: Record<MessageKey, string> = {
   "app.name": "Verre",
+  "changes.collapseContext": "Réduire le contexte développé",
+  "changes.hideTree": "Masquer les fichiers modifiés",
+  "changes.showTree": "Afficher les fichiers modifiés",
+  "changes.expandUp": "Développer le contexte vers le haut",
+  "changes.expandDown": "Développer le contexte vers le bas",
+  "changes.gitContext": "Ouvrir le diff Git",
+  "review.staleDraft": "L’instantané a changé. Copiez ou annulez le brouillon, puis sélectionnez les lignes dans le diff actualisé.",
   "review.toComposer": "Ajouter au message",
   "changes.before": "Avant",
   "changes.after": "Après",

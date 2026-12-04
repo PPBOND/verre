@@ -2,6 +2,13 @@ import type { MessageKey } from "./en";
 
 export const ko: Record<MessageKey, string> = {
   "app.name": "Verre",
+  "changes.collapseContext": "펼친 문맥 접기",
+  "changes.hideTree": "변경 파일 숨기기",
+  "changes.showTree": "변경 파일 표시",
+  "changes.expandUp": "위쪽 변경 전후 문맥 펼치기",
+  "changes.expandDown": "아래쪽 변경 전후 문맥 펼치기",
+  "changes.gitContext": "Git 변경점 열기",
+  "review.staleDraft": "스냅샷이 변경되었습니다. 초안을 복사하거나 취소한 다음 최신 변경점에서 행을 선택하세요.",
   "review.toComposer": "메시지에 추가",
   "changes.before": "변경 전",
   "changes.after": "변경 후",

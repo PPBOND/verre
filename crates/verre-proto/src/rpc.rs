@@ -779,6 +779,7 @@ pub struct ReviewSaveParams {
     pub side: ReviewSide,
     pub start_line: u32,
     pub end_line: u32,
+    pub context_line: Option<u32>,
     pub text: String,
 }
 
@@ -888,9 +889,34 @@ pub struct GitReviewResult {
     pub old_path: Option<String>,
     pub snapshot: String,
     pub rows: Vec<GitReviewRow>,
+    #[serde(default)]
+    pub gaps: Vec<GitReviewGap>,
     pub binary: bool,
     pub truncated: bool,
     pub notes: Vec<ReviewNote>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GitReviewGap {
+    pub before_row: u32,
+    pub old_line: u32,
+    pub new_line: u32,
+    pub count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct GitReviewContextParams {
+    pub cwd: String,
+    pub path: String,
+    pub old_path: Option<String>,
+    pub snapshot: String,
+    pub old_line: u32,
+    pub new_line: u32,
+    pub count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

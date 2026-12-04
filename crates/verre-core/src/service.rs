@@ -219,11 +219,23 @@ impl Core {
         remote: bool,
     ) -> Result<WorkspaceFileResult> {
         let core = self.clone();
-        let (mut result, key, _) = self.workspace_file(params, remote).await?;
+        let (mut result, key, legacy_key, path) = self.workspace_file(params, remote).await?;
         if let Some(review) = &mut result.review {
-            review.notes = tokio::task::spawn_blocking(move || core.home.review_notes(&key))
-                .await
-                .map_err(internal)??;
+            review.notes = tokio::task::spawn_blocking(move || {
+                let mut notes = core.home.review_notes(&key)?;
+                if let Some(legacy) = legacy_key.filter(|legacy| *legacy != key) {
+                    let mut ids: BTreeSet<_> = notes.iter().map(|note| note.id.clone()).collect();
+                    for mut note in core.home.review_notes(&legacy)? {
+                        if ids.insert(note.id.clone()) {
+                            note.path.clone_from(&path);
+                            notes.push(note);
+                        }
+                    }
+                }
+                Ok::<_, AgentError>(notes)
+            })
+            .await
+            .map_err(internal)??;
         }
         Ok(result)
     }
@@ -232,18 +244,20 @@ impl Core {
         &self,
         params: WorkspaceFileParams,
         remote: bool,
-    ) -> Result<(WorkspaceFileResult, String, String)> {
-        let projects = remote.then(|| self.projects()).transpose()?;
+    ) -> Result<(WorkspaceFileResult, String, Option<String>, String)> {
+        let projects = (remote || params.cwd.trim().is_empty())
+            .then(|| self.projects())
+            .transpose()?;
         tokio::task::spawn_blocking(move || {
             let raw_cwd = params.cwd.trim();
-            let cwd = if let Some(projects) = projects {
+            let cwd = if remote {
                 let path = files::directory(Path::new(raw_cwd)).map_err(|_| {
                     AgentError::new(
                         ErrorCode::Unauthorized,
                         "Path is outside known project roots",
                     )
                 })?;
-                check_project_path(&path, &projects)?;
+                check_project_path(&path, projects.as_deref().unwrap_or_default())?;
                 Some(path)
             } else if raw_cwd.is_empty() {
                 None
@@ -252,23 +266,38 @@ impl Core {
             };
             let result = workspace::read_file(cwd.as_deref(), &params.path, remote)?;
             let resolved = Path::new(&result.resolved_path);
-            let (root, relative) = match cwd.as_deref() {
-                Some(root) if remote => (root, resolved),
-                Some(root) => (root, resolved.strip_prefix(root).map_err(internal)?),
-                None => (
-                    resolved
-                        .parent()
-                        .ok_or_else(|| bad_request("Expected a file path"))?,
-                    Path::new(
-                        resolved
-                            .file_name()
-                            .ok_or_else(|| bad_request("Expected a file name"))?,
-                    ),
-                ),
+            let absolute = if remote {
+                cwd.as_ref()
+                    .expect("Remote preview requires a project")
+                    .join(resolved)
+            } else {
+                resolved.to_owned()
             };
+            let parent = absolute
+                .parent()
+                .ok_or_else(|| bad_request("Expected a file path"))?;
+            let basename = absolute
+                .file_name()
+                .ok_or_else(|| bad_request("Expected a file name"))?;
+            let inferred = if cwd.is_none() {
+                projects
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|project| project.exists)
+                    .map(|project| files::normalize(Path::new(&project.path)))
+                    .filter(|root| parent.starts_with(root))
+                    .max_by_key(|root| root.components().count())
+            } else {
+                None
+            };
+            let root = cwd.as_deref().or(inferred.as_deref()).unwrap_or(parent);
+            let relative = absolute.strip_prefix(root).map_err(internal)?;
             let path = workspace::preview_relative(relative);
             let key = review_key("source", root, &path);
-            Ok((result, key, path))
+            let legacy =
+                (root != parent).then(|| review_key("source", parent, &basename.to_string_lossy()));
+            Ok((result, key, legacy, path))
         })
         .await
         .map_err(internal)?
@@ -297,16 +326,36 @@ impl Core {
         old_path: Option<&str>,
         remote: bool,
     ) -> Result<(GitReviewResult, String)> {
-        let repo = if remote {
-            self.remote_repository(cwd).await?
-        } else {
-            workspace::Repository::discover(cwd).await?
-        }
-        .ok_or_else(|| bad_request("Workspace is not inside a Git work tree"))?;
+        let repo = self.git_review_repository(cwd, remote).await?;
         let root = repo.root().to_owned();
         let result = repo.review(path, old_path).await?;
         let key = review_key("git", &root, &result.path);
         Ok((result, key))
+    }
+
+    async fn git_review_repository(
+        &self,
+        cwd: &Path,
+        remote: bool,
+    ) -> Result<workspace::Repository> {
+        let repo = if remote {
+            self.remote_repository(cwd).await?
+        } else {
+            workspace::Repository::discover(cwd).await?
+        };
+        repo.ok_or_else(|| bad_request("Workspace is not inside a Git work tree"))
+    }
+
+    pub(crate) async fn git_review_context(
+        &self,
+        cwd: &Path,
+        params: &GitReviewContextParams,
+        remote: bool,
+    ) -> Result<Vec<GitReviewRow>> {
+        self.git_review_repository(cwd, remote)
+            .await?
+            .review_context(params)
+            .await
     }
 
     pub(crate) async fn save_review(
@@ -332,11 +381,41 @@ impl Core {
                 .git_review_snapshot(&cwd, &params.path, params.old_path.as_deref(), remote)
                 .await?;
             check_review_snapshot(&params.snapshot, &result.snapshot)?;
-            let path = review::side_path(&result, params.side, params.start_line, params.end_line)
-                .ok_or_else(|| bad_request("Select complete lines on one side of a Git hunk"))?;
+            let mut path =
+                review::side_path(&result, params.side, params.start_line, params.end_line);
+            if path.is_none() {
+                if let Some(other) = params.context_line {
+                    let (old_line, new_line) = if params.side == ReviewSide::Old {
+                        (params.start_line, other)
+                    } else {
+                        (other, params.start_line)
+                    };
+                    let count = params.end_line - params.start_line + 1;
+                    let context = GitReviewContextParams {
+                        cwd: params.cwd.clone(),
+                        path: params.path.clone(),
+                        old_path: params.old_path.clone(),
+                        snapshot: params.snapshot.clone(),
+                        old_line,
+                        new_line,
+                        count,
+                    };
+                    if self.git_review_context(&cwd, &context, remote).await?.len()
+                        == count as usize
+                    {
+                        path = if params.side == ReviewSide::Old {
+                            result.old_path.as_deref()
+                        } else {
+                            Some(&result.path)
+                        };
+                    }
+                }
+            }
+            let path =
+                path.ok_or_else(|| bad_request("Select complete lines on one side of a Git hunk"))?;
             (key, path.to_owned())
         } else {
-            let (file, key, path) = self
+            let (file, key, _, path) = self
                 .workspace_file(
                     WorkspaceFileParams {
                         cwd: params.cwd,
@@ -1938,6 +2017,90 @@ fn normalize_agent_options(agent_id: &str, options: &mut [verre_proto::ConfigOpt
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn source_notes_share_workspace_identity_across_absolute_and_relative_opens() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = files::normalize(temp.path());
+        let workspace = root.join("workspace");
+        let other = root.join("other");
+        let relative = "sub/café.md";
+        for path in [&workspace, &other] {
+            std::fs::create_dir_all(path.join("sub")).unwrap();
+            std::fs::write(path.join(relative), "# Café\r\nSecond").unwrap();
+        }
+        let home_path = root.join(".verre");
+        let workspace_path = workspace.to_string_lossy().into_owned();
+        let absolute = workspace.join(relative).to_string_lossy().into_owned();
+        let params = |cwd: &str, path: &str| WorkspaceFileParams {
+            cwd: cwd.into(),
+            path: path.into(),
+        };
+        let core = Core::new(
+            Home::open(home_path.clone(), root.clone()).unwrap(),
+            Registry::default(),
+        );
+        core.add_project(ProjectAddParams {
+            path: workspace_path.clone(),
+        })
+        .unwrap();
+        let snapshot = core
+            .read_workspace_file(params(&workspace_path, relative), false)
+            .await
+            .unwrap()
+            .review
+            .unwrap()
+            .snapshot;
+        let legacy = review_key("source", &workspace.join("sub"), "café.md");
+        core.home
+            .save_review_note(
+                &legacy,
+                ReviewNote {
+                    id: "01".repeat(16),
+                    snapshot: snapshot.clone(),
+                    side: ReviewSide::Source,
+                    path: "café.md".into(),
+                    start_line: 1,
+                    end_line: 1,
+                    text: "legacy".into(),
+                },
+            )
+            .unwrap();
+        let save = ReviewSaveParams {
+            cwd: String::new(),
+            path: absolute.clone(),
+            old_path: None,
+            id: "02".repeat(16),
+            snapshot,
+            side: ReviewSide::Source,
+            start_line: 2,
+            end_line: 2,
+            context_line: None,
+            text: "absolute".into(),
+        };
+        assert_eq!(
+            core.save_review(None, save, false).await.unwrap().path,
+            relative
+        );
+        drop(core);
+        let core = Core::new(Home::open(home_path, root).unwrap(), Registry::default());
+        for request in [params(&workspace_path, relative), params("", &absolute)] {
+            let review = core
+                .read_workspace_file(request, false)
+                .await
+                .unwrap()
+                .review
+                .unwrap();
+            assert_eq!(review.last_line, 2);
+            assert_eq!(review.notes.len(), 2);
+            assert!(review.notes.iter().all(|note| note.path == relative));
+        }
+        let other = core
+            .read_workspace_file(params(&other.to_string_lossy(), relative), false)
+            .await
+            .unwrap();
+        assert!(other.review.unwrap().notes.is_empty());
+    }
 
     #[test]
     fn project_archive_only_changes_inactive_unpinned_roots_in_that_project() {

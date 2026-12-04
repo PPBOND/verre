@@ -8,7 +8,7 @@ import { cn, copyText } from "~/lib/utils";
 import { actions, useIsLocalDesktop } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { useHighlighter } from "../chat/highlight";
-import { Markdown } from "../chat/Markdown";
+import { ReviewMarkdown } from "../chat/Markdown";
 import { Button } from "../ui/button";
 import { Tip } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
@@ -18,7 +18,6 @@ import { overlaps, ReviewCode, ReviewControls, ReviewGutter, ReviewLines, REVIEW
 
 const EXECUTABLE = /\.(?:exe|msi|dll|dmg|appimage|so|dylib|pkg|deb|rpm|iso)$/i;
 const HIGHLIGHT_LIMIT = 64 * 1024;
-const MARKDOWN_PAGE = 120;
 
 type LoadState = { loading: true } | { loading: false; result: WorkspaceFileResult; error: null } | { loading: false; result: null; error: string };
 
@@ -126,9 +125,8 @@ function WorkspaceText({ result, cwd, path, line, language, mode, toSource }: {
       }} />
       {markdown ? (
         <div ref={markdownArea} className="min-h-0 flex-1 overflow-auto px-5 py-4 text-sm leading-relaxed" onMouseUp={selectRenderedLines}>
-          <Markdown text={content.text} review={{
+          <ReviewMarkdown text={content.text} review={{
             page,
-            size: MARKDOWN_PAGE,
             wrap: (block, start, end, key) => {
               if (!info || !start || end > info.lastLine) return <div key={key}>{block}</div>;
               const active = overlaps(review.active, "source", start, end);
@@ -148,8 +146,7 @@ function WorkspaceText({ result, cwd, path, line, language, mode, toSource }: {
                 </div>
               );
             },
-            footer: (total) => {
-              const pages = Math.ceil(total / MARKDOWN_PAGE);
+            footer: (pages) => {
               if (pages < 2) return null;
               const go = (next: number) => { setPage(next); markdownArea.current?.scrollTo(0, 0); };
               return (
