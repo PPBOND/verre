@@ -847,8 +847,9 @@ export class MockTransport implements Transport {
         }
       }
       const snapshot = this.reviewKey(cwd, path, true);
-      return { path, oldPath: untracked ? null : path, snapshot, rows, binary, truncated: false, notes: this.reviews.get(snapshot) ?? [] };
+      return { path, oldPath: untracked ? null : path, snapshot, rows, gaps: [], binary, truncated: false, notes: this.reviews.get(snapshot) ?? [] };
     },
+    "workspace.gitReviewContext": () => [],
     "workspace.saveReview": ({ cwd, path, id, side, oldPath, startLine, endLine, text, snapshot }) => {
       const key = this.reviewKey(cwd, path, side !== "source");
       if (key !== snapshot) throw new RpcFailure("bad_request", "The reviewed snapshot changed");

@@ -1,5 +1,12 @@
 export const en = {
   "app.name": "Verre",
+  "changes.collapseContext": "Collapse expanded context",
+  "changes.hideTree": "Hide changed files",
+  "changes.showTree": "Show changed files",
+  "changes.expandUp": "Expand context up",
+  "changes.expandDown": "Expand context down",
+  "changes.gitContext": "Open Git diff",
+  "review.staleDraft": "The snapshot changed. Copy or cancel this draft, then select lines in the refreshed diff.",
   "review.toComposer": "Add to message",
   "changes.before": "Before",
   "changes.after": "After",

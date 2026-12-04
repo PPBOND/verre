@@ -2,6 +2,13 @@ import type { MessageKey } from "./en";
 
 export const zh: Record<MessageKey, string> = {
   "app.name": "Verre",
+  "changes.collapseContext": "折叠已展开的上下文",
+  "changes.hideTree": "折叠变更目录",
+  "changes.showTree": "展开变更目录",
+  "changes.expandUp": "向上展开未改动行",
+  "changes.expandDown": "向下展开未改动行",
+  "changes.gitContext": "打开 Git 对照",
+  "review.staleDraft": "内容快照已变化。可复制或取消草稿，再从刷新后的差异中选择行。",
   "review.toComposer": "添加到消息",
   "changes.before": "修改前",
   "changes.after": "修改后",

@@ -2,6 +2,13 @@ import type { MessageKey } from "./en";
 
 export const zhHant: Record<MessageKey, string> = {
   "app.name": "Verre",
+  "changes.collapseContext": "收合已展開的上下文",
+  "changes.hideTree": "收合變更目錄",
+  "changes.showTree": "展開變更目錄",
+  "changes.expandUp": "向上展開未修改行",
+  "changes.expandDown": "向下展開未修改行",
+  "changes.gitContext": "開啟 Git 比對",
+  "review.staleDraft": "內容快照已變更。可複製或取消草稿，再從更新後的差異選取行。",
   "review.toComposer": "加入訊息",
   "changes.before": "修改前",
   "changes.after": "修改後",

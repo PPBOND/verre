@@ -2,6 +2,13 @@ import type { MessageKey } from "./en";
 
 export const de: Record<MessageKey, string> = {
   "app.name": "Verre",
+  "changes.collapseContext": "Erweiterten Kontext einklappen",
+  "changes.hideTree": "Geänderte Dateien ausblenden",
+  "changes.showTree": "Geänderte Dateien anzeigen",
+  "changes.expandUp": "Kontext nach oben erweitern",
+  "changes.expandDown": "Kontext nach unten erweitern",
+  "changes.gitContext": "Git-Diff öffnen",
+  "review.staleDraft": "Die Momentaufnahme wurde geändert. Kopiere oder verwirf den Entwurf und wähle Zeilen im aktuellen Diff.",
   "review.toComposer": "Zur Nachricht hinzufügen",
   "changes.before": "Vorher",
   "changes.after": "Nachher",

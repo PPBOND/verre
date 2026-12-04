@@ -16,6 +16,8 @@ export type { HistoryEditCapabilities } from "./bindings/HistoryEditCapabilities
 export type { RewindFilesResult } from "./bindings/RewindFilesResult";
 export type { WorkspaceFileResult } from "./bindings/WorkspaceFileResult";
 export type { GitReviewResult } from "./bindings/GitReviewResult";
+export type { GitReviewGap } from "./bindings/GitReviewGap";
+export type { GitReviewRow } from "./bindings/GitReviewRow";
 export type { ReviewNote } from "./bindings/ReviewNote";
 export type { ReviewSide } from "./bindings/ReviewSide";
 export type { WorktreeInfo } from "./bindings/WorktreeInfo";

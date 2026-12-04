@@ -9,14 +9,15 @@ import { errorMessage } from "~/state/toast";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup } from "../ui/overlay";
 
-export type ReviewRange = { side: ReviewSide; startLine: number; endLine: number };
-type Point = { side: ReviewSide; line: number; group: string };
+export type ReviewRange = { side: ReviewSide; startLine: number; endLine: number; contextLine?: number };
+type Point = { side: ReviewSide; line: number; group: string; contextLine?: number };
 type Draft = ReviewRange & { id: string; text: string; anchor: HTMLElement };
 
-export function useReview({ cwd, path, oldPath, snapshot, notes }: {
-  cwd: string; path: string; oldPath?: string; snapshot: string; notes: ReviewNote[];
+export function useReview({ cwd, path, oldPath, snapshot, notes, blocked }: {
+  cwd: string; path: string; oldPath?: string; snapshot: string; notes: ReviewNote[]; blocked?: string;
 }) {
-  const [saved, setSaved] = useState(notes);
+  const [added, setAdded] = useState<ReviewNote[]>([]);
+  const saved = useMemo(() => [...notes, ...added.filter((note) => !notes.some((entry) => entry.id === note.id))], [notes, added]);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [selection, setSelection] = useState<ReviewRange | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
@@ -26,7 +27,7 @@ export function useReview({ cwd, path, oldPath, snapshot, notes }: {
   const drag = useRef<{ from: Point; range: ReviewRange | null; anchor: HTMLElement } | null>(null);
 
   function edit(range: ReviewRange, anchor: HTMLElement) {
-    if (pending) return;
+    if (pending || blocked) return;
     setError(null);
     setDraft((previous) => ({ ...range, anchor, id: randomId(), text: previous?.text ?? "" }));
   }
@@ -39,7 +40,10 @@ export function useReview({ cwd, path, oldPath, snapshot, notes }: {
     drag.current.anchor = hit;
     const to = Number(hit.dataset.reviewLine);
     const range = hit.dataset.reviewSide === from.side && hit.dataset.reviewGroup === from.group
-      ? { side: from.side, startLine: Math.min(from.line, to), endLine: Math.max(from.line, to) }
+      ? {
+        side: from.side, startLine: Math.min(from.line, to), endLine: Math.max(from.line, to),
+        contextLine: to < from.line && hit.dataset.reviewContext ? Number(hit.dataset.reviewContext) : from.contextLine,
+      }
       : null;
     const previous = drag.current.range;
     if (previous?.startLine === range?.startLine && previous?.endLine === range?.endLine) return;
@@ -55,14 +59,14 @@ export function useReview({ cwd, path, oldPath, snapshot, notes }: {
   }
 
   async function save() {
-    if (!draft || pending || !draft.text.trim()) return;
+    if (!draft || pending || blocked || !draft.text.trim()) return;
     const route = useStore.getState().route;
     setPending(true);
     setError(null);
     try {
       const { anchor: _anchor, ...fields } = draft;
       const note = await client().request("workspace.saveReview", { cwd, path, oldPath, snapshot, ...fields });
-      setSaved((current) => current.some((entry) => entry.id === note.id) ? current : [...current, note]);
+      setAdded((current) => current.some((entry) => entry.id === note.id) ? current : [...current, note]);
       setDraft(null);
       setNotesOpen(false);
       if (route.view === "thread") actions.stageReview(route.threadId, note);
@@ -74,7 +78,7 @@ export function useReview({ cwd, path, oldPath, snapshot, notes }: {
   }
 
   return {
-    area, draft, edit, saved, snapshot, pending, error, save, notesOpen, setNotesOpen,
+    area, draft, edit, saved, snapshot, pending, blocked, error, save, notesOpen, setNotesOpen,
     active: selection ?? draft,
     change: (text: string) => setDraft((current) => current && { ...current, text }),
     cancel: () => { setDraft(null); setError(null); },
@@ -87,10 +91,10 @@ export function useReview({ cwd, path, oldPath, snapshot, notes }: {
     },
     gutter: {
       onPointerDown: (event: PointerEvent<HTMLButtonElement>, point: Point) => {
-        if (event.button !== 0 || pending) return;
+        if (event.button !== 0 || pending || blocked) return;
         event.preventDefault();
         event.currentTarget.setPointerCapture(event.pointerId);
-        const range = { side: point.side, startLine: point.line, endLine: point.line };
+        const range = { side: point.side, startLine: point.line, endLine: point.line, contextLine: point.contextLine };
         drag.current = { from: point, range, anchor: event.currentTarget };
         setSelection(range);
       },
@@ -108,14 +112,14 @@ export function overlaps(range: ReviewRange | null, side: ReviewSide, first: num
   return range?.side === side && range.startLine <= last && range.endLine >= first;
 }
 
-export function ReviewGutter({ review, side, line, group = "file", width }: {
-  review: Review; side: ReviewSide; line: number | null; group?: string; width: string;
+export function ReviewGutter({ review, side, line, group = "file", width, contextLine }: {
+  review: Review; side: ReviewSide; line: number | null; group?: string; width: string; contextLine?: number;
 }) {
   const t = useT();
   const style = { width };
   const gutterClass = "box-content shrink-0 select-none px-2 text-end tabular-nums";
   if (line === null) return <span aria-hidden style={style} className={gutterClass} />;
-  const point = { side, line, group };
+  const point = { side, line, group, contextLine };
   const notes = review.saved.filter((note) => note.snapshot === review.snapshot && overlaps(note, side, line));
   const marked = notes.length > 0;
   const selected = overlaps(review.active, side, line);
@@ -129,6 +133,7 @@ export function ReviewGutter({ review, side, line, group = "file", width }: {
       data-review-line={line}
       data-review-side={side}
       data-review-group={group}
+      data-review-context={contextLine}
       aria-pressed={selected}
       className={cn(
         gutterClass, "touch-none cursor-crosshair self-start rounded-sm text-muted-foreground/75 hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
@@ -140,7 +145,7 @@ export function ReviewGutter({ review, side, line, group = "file", width }: {
       onPointerUp={review.gutter.onPointerUp}
       onPointerCancel={review.gutter.onPointerCancel}
       onLostPointerCapture={review.gutter.onLostPointerCapture}
-      onClick={(event) => { if (event.detail === 0) review.edit({ side, startLine: line, endLine: line }, event.currentTarget); }}
+      onClick={(event) => { if (event.detail === 0) review.edit({ side, startLine: line, endLine: line, contextLine }, event.currentTarget); }}
     >
       {line}
     </button>
@@ -151,7 +156,7 @@ function rangeLabel(range: ReviewRange) {
   return range.startLine === range.endLine ? String(range.startLine) : `${range.startLine}–${range.endLine}`;
 }
 
-export function ReviewControls({ review, onJump }: { review: Review; onJump: (note: ReviewNote) => void }) {
+export function ReviewControls({ review, onJump, visible = true }: { review: Review; onJump: (note: ReviewNote) => void; visible?: boolean }) {
   const t = useT();
   const { draft } = review;
   const describe = (range: ReviewRange) => {
@@ -160,7 +165,7 @@ export function ReviewControls({ review, onJump }: { review: Review; onJump: (no
   };
   return (
     <>
-      {draft ? (
+      {draft && visible ? (
         <Popover open>
           <PopoverPopup anchor={draft.anchor} className="w-[min(21rem,calc(100vw-1rem))] p-0">
             <form
@@ -194,10 +199,10 @@ export function ReviewControls({ review, onJump }: { review: Review; onJump: (no
                   }
                 }}
               />
-              {review.error ? <p role="alert" className="break-words text-xs text-destructive-foreground">{review.error}</p> : null}
+              {review.blocked || review.error ? <p role="alert" className="break-words text-xs text-destructive-foreground">{review.blocked ?? review.error}</p> : null}
               <div className="flex justify-end gap-2">
                 <Button type="button" variant="ghost" size="xs" disabled={review.pending} onClick={review.cancel}>{t("common.cancel")}</Button>
-                <Button type="submit" size="xs" disabled={review.pending || !draft.text.trim()}>{t("common.save")}</Button>
+                <Button type="submit" size="xs" disabled={review.pending || !!review.blocked || !draft.text.trim()}>{t("common.save")}</Button>
               </div>
             </form>
           </PopoverPopup>

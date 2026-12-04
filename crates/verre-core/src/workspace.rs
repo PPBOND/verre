@@ -30,6 +30,7 @@ const TEXT_LIMIT: usize = 256 * 1024;
 const IMAGE_LIMIT: usize = 4 * 1024 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Clone)]
 pub(crate) struct Repository {
     root: PathBuf,
     config: Vec<String>,
@@ -707,7 +708,8 @@ fn read_diff_file(path: &Path) -> Result<Option<Capture>> {
 
 fn status_files(data: &[u8]) -> Vec<GitFileChange> {
     let mut records = data.split(|byte| *byte == 0);
-    let mut files = Vec::new();
+    let mut files: Vec<GitFileChange> = Vec::new();
+    let mut by_path = std::collections::HashMap::new();
     while let Some(record) = records.next().filter(|record| record.len() > 3) {
         let code = &record[..2];
         let mut old_path = None;
@@ -728,16 +730,25 @@ fn status_files(data: &[u8]) -> Vec<GitFileChange> {
         } else {
             "other"
         };
+        let raw_path = &record[3..];
+        if let Some(&index) = by_path.get(raw_path) {
+            let existing: &mut GitFileChange = &mut files[index];
+            if existing.status == "deleted" && status == "untracked" {
+                existing.status = "replaced".into();
+            }
+            continue;
+        }
+        if files.len() == 500 {
+            continue;
+        }
+        by_path.insert(raw_path, files.len());
         files.push(GitFileChange {
-            path: String::from_utf8_lossy(&record[3..]).into_owned(),
+            path: String::from_utf8_lossy(raw_path).into_owned(),
             old_path,
             status: status.into(),
             additions: None,
             deletions: None,
         });
-        if files.len() == 500 {
-            break;
-        }
     }
     files
 }
@@ -763,9 +774,11 @@ fn apply_stats(files: &mut [GitFileChange], data: &[u8]) {
             path = destination;
         }
         if let Some(file) = by_path.get_mut(String::from_utf8_lossy(path).as_ref()) {
-            file.additions = std::str::from_utf8(added)
-                .ok()
-                .and_then(|count| count.parse().ok());
+            if file.status != "replaced" {
+                file.additions = std::str::from_utf8(added)
+                    .ok()
+                    .and_then(|count| count.parse().ok());
+            }
             file.deletions = std::str::from_utf8(deleted)
                 .ok()
                 .and_then(|count| count.parse().ok());
@@ -1146,6 +1159,77 @@ mod tests {
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[tokio::test]
+    async fn reviews_same_path_replacement_and_loads_only_requested_unchanged_lines() {
+        use verre_proto::rpc::{GitReviewContextParams, ReviewSide};
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = files::normalize(temp.path());
+        git(&cwd, &["init", "-q"]);
+        let before = (1..=250)
+            .map(|line| format!("context {line:03}\n"))
+            .collect::<String>();
+        fs::write(cwd.join("context.txt"), &before).unwrap();
+        fs::write(cwd.join("replaced.txt"), "before\nold end").unwrap();
+        git(&cwd, &["add", "."]);
+        git(
+            &cwd,
+            &[
+                "-c",
+                "user.email=fixture@example.test",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "-qm",
+                "Before",
+            ],
+        );
+        git(&cwd, &["rm", "-q", "replaced.txt"]);
+        fs::write(cwd.join("replaced.txt"), "after\r\nnew end").unwrap();
+        let after = before.replace("context 130", "changed 130");
+        fs::write(cwd.join("context.txt"), &after).unwrap();
+
+        let status = git_status(&cwd).await.unwrap();
+        let same_path: Vec<_> = status
+            .files
+            .iter()
+            .filter(|file| file.path == "replaced.txt")
+            .collect();
+        assert_eq!(same_path.len(), 1);
+        assert_eq!(same_path[0].status, "replaced");
+        let repo = Repository::discover(&cwd).await.unwrap().unwrap();
+        let replaced = repo.clone().review("replaced.txt", None).await.unwrap();
+        assert_eq!(
+            review::side_path(&replaced, ReviewSide::Old, 1, 2),
+            Some("replaced.txt")
+        );
+        assert_eq!(
+            review::side_path(&replaced, ReviewSide::New, 1, 2),
+            Some("replaced.txt")
+        );
+        assert!(replaced
+            .rows
+            .iter()
+            .any(|row| row.new_line == Some(2) && row.text == "new end"));
+        assert!(replaced.gaps.is_empty());
+
+        let result = repo.clone().review("context.txt", None).await.unwrap();
+        let request = GitReviewContextParams {
+            cwd: cwd.to_string_lossy().into_owned(),
+            path: "context.txt".into(),
+            old_path: None,
+            snapshot: result.snapshot,
+            old_line: 20,
+            new_line: 20,
+            count: 100,
+        };
+        let context = repo.clone().review_context(&request).await.unwrap();
+        assert_eq!(context.len(), 100);
+        assert_eq!(context[0].new_line, Some(20));
+        assert_eq!(context[99].text, "context 119");
+        fs::write(cwd.join("context.txt"), before).unwrap();
+        assert!(repo.review_context(&request).await.is_err());
     }
 
     #[tokio::test]
