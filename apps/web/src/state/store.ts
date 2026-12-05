@@ -31,6 +31,7 @@ import type {
   WorktreesResult,
 } from "~/api/types";
 import { translate } from "~/i18n";
+import { pageVisible } from "~/lib/desktopChrome";
 import { normalizePathKey } from "~/lib/format";
 import { randomId } from "~/lib/utils";
 import {
@@ -289,10 +290,6 @@ export function hasUnseenFailure(thread: ThreadSummary) {
 
 export function needsThreadAttention(thread: ThreadSummary) {
   return BUSY.has(thread.status) || hasUnseenFailure(thread);
-}
-
-function pageVisible() {
-  return !document.hidden && !window.__VERRE_DESKTOP__?.background;
 }
 
 function isThreadVisible(threadId: string) {
@@ -1090,7 +1087,9 @@ function fetchOlderHistory(threadId: string, through?: number): Promise<boolean>
     before: thread.items[0]?.ordinal ?? Number.MAX_SAFE_INTEGER,
     loadedCount: thread.items.length,
     through,
-    fetchPage: (before, limit) => client().request("threads.items", { threadId, before, limit, snapshotSeq: thread.snapshotSeq }),
+    fetchPage: (before, limit) => client().request("threads.items", {
+      threadId, before, limit, snapshotSeq: thread.snapshotSeq, deferTerminalOutput: true,
+    }),
     isCurrent,
     isKnown: (id) => known.has(id),
   }).then((batch) => {
@@ -1201,7 +1200,7 @@ export const actions = {
     generations.set(threadId, generation);
     if (get().open[threadId]?.loadingOlder) patchOpen(threadId, () => ({ loadingOlder: false }));
     const promise = client()
-      .request("threads.open", { threadId, limit: THREAD_PAGE_SIZE })
+      .request("threads.open", { threadId, limit: THREAD_PAGE_SIZE, deferTerminalOutput: true })
       .then((result) => {
         if (generations.get(threadId) !== generation) return;
         if (closeAfterOpen.has(threadId)) return;

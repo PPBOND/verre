@@ -23,6 +23,8 @@ Supply a unique `clientMessageId` on `threads.start` and `threads.send`. IDs are
 
 Unknown fields must be ignored by both sides. Timestamps are milliseconds since the Unix epoch.
 
+Clients may pass `deferTerminalOutput: true` to `threads.open` and `threads.items`. Finished terminal blocks with large output then carry `outputDeferred: true` and an empty `output` field. To load the full block, fetch one item before its ordinal plus one with `threads.items`, omit `deferTerminalOutput`, and confirm that the returned item has the requested ID and ordinal.
+
 ## Methods
 
 | Method | Params | Result | Notes |
@@ -32,6 +34,7 @@ Unknown fields must be ignored by both sides. Timestamps are milliseconds since 
 | `agents.list` | `Empty` | `AgentsResult` | Cached detection. |
 | `agents.refresh` | `Empty` | `AgentsResult` | Re-detect binaries, versions and auth state, and refresh official rate limits where available. |
 | `agents.authenticate` | `AuthenticateParams` | `AuthenticateResult` | Runs the agent's own sign-in method. A result with a URL or code requires a follow-up step. The local client checks the agent's sign-in status when the window regains focus. |
+| `agents.warmCodex` | `Empty` | `Empty` | Starts or reuses the Codex app-server during local draft editing. The request carries no draft content and creates no thread or turn. |
 | `agents.mentions` | `AgentMentionsParams` | `AgentMentionsResult` | Entries of the agent's own catalogue for the composer's `@` menu, such as Codex skills, when `capabilities.mentionTargets` is true. Each carries the text to insert, written in the agent's own syntax. The list is what the agent offers in that folder, including its user-level entries. Remote clients are limited to known project roots. |
 | `agents.options` | `AgentOptionsParams` | `AgentOptionsResult` | Options and slash commands for a new thread, from Verre's versioned cache of the native options. A response with `needsSession: true` may contain partial options. An explicit `prepare: true` refreshes the options and may prepare the session that the next start will use. |
 | `projects.list` | `Empty` | `ProjectsResult` | Includes hidden projects. Missing directories sort last. |

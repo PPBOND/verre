@@ -30,19 +30,25 @@ const STANDARD_TIER: &str = "default";
 
 impl Catalog {
     pub(crate) async fn load(app: &App, cwd: Option<&Path>) -> Result<Self> {
+        let params = cwd.map_or_else(|| json!({}), |cwd| json!({"cwd": cwd}));
+        let permissions = pages(app, "permissionProfile/list", params.clone());
+        let config = app.call("config/read", params);
+        let (models, modes, permissions, config, requirements) = tokio::try_join!(
+            pages(app, "model/list", json!({})),
+            async { Ok(app.call("collaborationMode/list", json!({})).await.ok()) },
+            async { Ok(permissions.await.unwrap_or_default()) },
+            async { Ok(config.await.ok()) },
+            async { Ok(app.requirements().await) },
+        )?;
         let mut catalog = Self {
-            models: pages(app, "model/list", json!({})).await?,
+            models,
+            permissions,
             ..Self::default()
         };
-        if let Ok(response) = app.call("collaborationMode/list", json!({})).await {
+        if let Some(response) = modes {
             catalog.modes = array(&response["data"]).to_vec();
         }
-        let params = cwd.map_or_else(|| json!({}), |cwd| json!({"cwd": cwd}));
-        catalog.permissions = pages(app, "permissionProfile/list", params)
-            .await
-            .unwrap_or_default();
-        let params = cwd.map_or_else(|| json!({}), |cwd| json!({"cwd": cwd}));
-        if let Ok(response) = app.call("config/read", params).await {
+        if let Some(response) = config {
             let config = &response["config"];
             catalog.default_approval = choice_id(&config["approval_policy"]);
             catalog.default_sandbox = string(config, "sandbox_mode");
@@ -57,7 +63,6 @@ impl Catalog {
                 }
             });
         }
-        let requirements = app.requirements().await;
         catalog.approvals = requirements["allowedApprovalPolicies"].as_array().cloned();
         catalog.sandboxes = requirements["allowedSandboxModes"].as_array().cloned();
         Ok(catalog)

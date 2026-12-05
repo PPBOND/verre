@@ -368,6 +368,13 @@ pub trait Agent: Send + Sync + 'static {
         Ok(false)
     }
     async fn maintain(&self) {}
+    fn needs_runtime_warmup(&self) -> bool {
+        false
+    }
+    /// Start the shared runtime without creating a session or requesting a turn.
+    async fn warm_runtime(&self) -> Result<()> {
+        Ok(())
+    }
     /// Whether the agent's own process is running, so a protocol call needs no launch.
     fn runtime_running(&self) -> bool {
         false

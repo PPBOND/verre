@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, MutexGuard, OnceLock},
     time::Duration,
 };
 
@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS thread_usage (thread TEXT PRIMARY KEY, usage TEXT NOT
 
 const SUMMARY: &str = "coalesce((SELECT json_set(summary,'$.archived',json(iif(t.archived,'true','false'))) FROM attached WHERE id=t.id),t.summary), l.data,
     (SELECT count(*) FROM links WHERE parent=t.id), t.internal";
+const CATALOG_SUMMARY: &str =
+    "t.summary, l.data, (SELECT count(*) FROM links WHERE parent=t.id), t.internal";
 const JOIN: &str = "threads t LEFT JOIN links l ON l.child=t.id";
 const VISIBLE_HISTORY: &str = "NOT (t.agent='codex' AND (t.source='cloud'
     OR coalesce(t.summary->>'origin','') IN
@@ -93,14 +95,26 @@ pub(crate) struct SearchScope<'a> {
     pub include_internal: bool,
 }
 
-pub(crate) struct Index(Mutex<Connection>, bool, Option<SearchReader>);
+pub(crate) struct Index(Mutex<Connection>, bool, Option<IndexReaders>);
 
-struct SearchReader {
+struct IndexReaders {
+    foreground: ReadConnection,
+    search: ReadConnection,
+}
+
+struct ReadConnection {
     path: PathBuf,
     connection: OnceLock<Option<Mutex<Connection>>>,
 }
 
-impl SearchReader {
+impl ReadConnection {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            connection: OnceLock::new(),
+        }
+    }
+
     fn connection(&self) -> Option<&Mutex<Connection>> {
         self.connection
             .get_or_init(|| {
@@ -209,22 +223,35 @@ impl Index {
         Ok(Self(
             Mutex::new(conn),
             true,
-            Some(SearchReader {
-                path,
-                connection: OnceLock::new(),
+            Some(IndexReaders {
+                foreground: ReadConnection::new(path.clone()),
+                search: ReadConnection::new(path),
             }),
         ))
+    }
+
+    fn foreground(&self) -> MutexGuard<'_, Connection> {
+        // Opening a session should not wait for a history indexing or full-text search transaction.
+        self.2
+            .as_ref()
+            .and_then(|readers| readers.foreground.connection())
+            .unwrap_or(&self.0)
+            .lock()
+            .unwrap()
     }
 
     pub fn get(&self, id: &str) -> Result<Option<ThreadSummary>> {
         get(&self.0.lock().unwrap(), id)
     }
 
+    /// Durable summary for a thread without an in-memory session.
+    pub fn get_catalog(&self, id: &str) -> Result<Option<ThreadSummary>> {
+        get_summary(&self.foreground(), id, CATALOG_SUMMARY)
+    }
+
     #[cfg(feature = "codex")]
     pub fn history_mark(&self, id: &str) -> Result<Option<String>> {
-        self.0
-            .lock()
-            .unwrap()
+        self.foreground()
             .query_row("SELECT mark FROM threads WHERE id=?1", [id], |row| {
                 row.get(0)
             })
@@ -235,7 +262,7 @@ impl Index {
 
     /// The options a thread's live session last reported, shown while no agent runs for it.
     pub fn thread_options(&self, id: &str) -> Result<Option<Vec<verre_proto::ConfigOption>>> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.foreground();
         let data: Option<String> = conn
             .query_row(
                 "SELECT options FROM thread_options WHERE thread=?1",
@@ -416,7 +443,7 @@ impl Index {
     }
 
     pub fn history_usage(&self, id: &str) -> Result<Option<verre_proto::ThreadUsage>> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.foreground();
         stored_history_usage(&conn, id)
     }
 
@@ -637,7 +664,7 @@ impl Index {
     }
 
     pub fn children(&self, id: &str) -> Result<Vec<(String, ThreadParent)>> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.foreground();
         let mut stmt = conn
             .prepare_cached("SELECT child, data FROM links WHERE parent=?1 ORDER BY child")
             .map_err(internal)?;
@@ -658,11 +685,14 @@ impl Index {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as i64);
-        let reader = self.2.as_ref().and_then(SearchReader::connection);
+        let reader = self
+            .2
+            .as_ref()
+            .and_then(|readers| readers.search.connection());
         let conn = reader.unwrap_or(&self.0).lock().unwrap();
         let summary = if reader.is_some() {
             // Core overlays the live status after the WAL read completes.
-            "t.summary, l.data, (SELECT count(*) FROM links WHERE parent=t.id), t.internal"
+            CATALOG_SUMMARY
         } else {
             SUMMARY
         };
@@ -1224,8 +1254,12 @@ fn merge_adjacent_marks(snippet: &str) -> String {
 }
 
 fn get(conn: &Connection, id: &str) -> Result<Option<ThreadSummary>> {
+    get_summary(conn, id, SUMMARY)
+}
+
+fn get_summary(conn: &Connection, id: &str, summary: &str) -> Result<Option<ThreadSummary>> {
     conn.query_row(
-        &format!("SELECT {SUMMARY} FROM {JOIN} WHERE t.id=?1 AND {VISIBLE_HISTORY}"),
+        &format!("SELECT {summary} FROM {JOIN} WHERE t.id=?1 AND {VISIBLE_HISTORY}"),
         [id],
         row_summary,
     )
@@ -1281,7 +1315,7 @@ mod tests {
     };
 
     #[test]
-    fn wal_search_uses_the_committed_snapshot_during_a_write() {
+    fn wal_foreground_reads_use_the_committed_snapshot_during_a_write() {
         let root = tempfile::tempdir().unwrap();
         let index = Index::open(root.path()).unwrap();
         let thread = crate::service::summary(
@@ -1312,18 +1346,34 @@ mod tests {
                 [&thread.id],
             )
             .unwrap();
+            tx.execute(
+                "UPDATE threads SET summary=json_set(summary,'$.title','uncommitted'), mark='uncommitted' WHERE id=?1",
+                [&thread.id],
+            )
+            .unwrap();
             let (send, read) = std::sync::mpsc::channel();
             let index = &index;
+            let id = &thread.id;
             scope.spawn(move || {
-                let _ = send.send(index.search("needle", 1, "{}", EVERYTHING, |_| true));
+                let hits = index.search("needle", 1, "{}", EVERYTHING, |_| true).unwrap();
+                let summary = index.get_catalog(id).unwrap().unwrap();
+                let children = index.children(id).unwrap();
+                let options = index.thread_options(id).unwrap();
+                let usage = index.history_usage(id).unwrap();
+                #[cfg(feature = "codex")]
+                assert_eq!(index.history_mark(id).unwrap().as_deref(), Some("initial"));
+                assert_eq!(summary.title, "Committed needle");
+                let _ = send.send((hits, children, options, usage));
             });
             let result = read.recv_timeout(Duration::from_secs(5));
             drop(tx);
             drop(writer);
-            let hits = result
-                .expect("read must complete while the writer holds its lock")
-                .unwrap();
+            let (hits, children, options, usage) =
+                result.expect("read must complete while the writer holds its lock");
             assert_eq!(hits[0].thread.id, thread.id);
+            assert!(children.is_empty());
+            assert!(options.is_none());
+            assert!(usage.is_none());
         });
     }
 

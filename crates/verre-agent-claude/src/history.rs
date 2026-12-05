@@ -1266,6 +1266,7 @@ mod tests {
                 command: Some("codex exec a".into()),
                 cwd: None,
                 output: "bad flag".into(),
+                output_deferred: None,
                 exit_code: Some(2),
             }]
         );

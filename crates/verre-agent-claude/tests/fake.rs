@@ -296,6 +296,7 @@ async fn test() {
         command: Some("exit 3".into()),
         cwd: None,
         output: "Command running in background with ID: shell-task.".into(),
+        output_deferred: None,
         exit_code,
     };
     assert_eq!(

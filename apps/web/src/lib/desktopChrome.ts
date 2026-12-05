@@ -63,6 +63,10 @@ export function getDesktopChrome(): DesktopChromeState {
   return state;
 }
 
+export function pageVisible(): boolean {
+  return !document.hidden && !window.__VERRE_DESKTOP__?.background;
+}
+
 async function invokeWindow(cmd: string): Promise<unknown> {
   if (state.chrome === "web") return undefined;
   const invoke = window.__TAURI_INTERNALS__?.invoke;
@@ -210,7 +214,7 @@ export async function queryWindowMaximized(): Promise<boolean | undefined> {
   return typeof result === "boolean" ? result : undefined;
 }
 
-export function useDesktopChrome(): DesktopChromeState {
+export function useWindowMaximized(): boolean {
   const current = useSyncExternalStore(subscribe, getDesktopChrome);
   const custom = current.chrome === "custom";
   useEffect(() => {
@@ -219,5 +223,5 @@ export function useDesktopChrome(): DesktopChromeState {
       if (maximized !== undefined) setMaximized(maximized);
     });
   }, [custom]);
-  return current;
+  return current.maximized;
 }

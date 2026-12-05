@@ -215,7 +215,7 @@ impl Core {
             }
             state.summary.clone()
         } else {
-            let Some(summary) = self.store.get(id)? else {
+            let Some(summary) = self.store.get_catalog(id)? else {
                 return Ok(None);
             };
             if summary.status != ThreadStatus::Idle
@@ -312,7 +312,10 @@ impl Core {
                 }
             }
         }
-        Ok(self.thread(&params.thread_id).await?.find(&params.query))
+        let thread = self.thread(&params.thread_id).await?;
+        tokio::task::spawn_blocking(move || thread.find(&params.query))
+            .await
+            .map_err(internal)
     }
 
     pub(crate) async fn thread(self: &Arc<Self>, id: &str) -> Result<Arc<Thread>> {
@@ -852,11 +855,18 @@ impl Thread {
     }
 
     pub(crate) fn find(&self, query: &str) -> ThreadFindResult {
+        let Some(mut search) = MessageSearch::new(query) else {
+            return ThreadFindResult { matches: Vec::new() };
+        };
         let messages: Vec<_> = {
             let state = self.state.lock().unwrap();
             state.items.iter().filter_map(findable_text).collect()
         };
-        find_messages(messages.into_iter(), query)
+        let matches = messages
+            .into_iter()
+            .filter_map(|(id, ordinal, text)| search.find(&id, ordinal, &text))
+            .collect();
+        ThreadFindResult { matches }
     }
 
     fn listen(
@@ -1927,11 +1937,8 @@ impl Thread {
 }
 
 fn findable_text(item: &Item) -> Option<(String, u64, String)> {
-    Some((
-        item.id.clone(),
-        item.ordinal,
-        message_text(&item.kind)?.into_owned(),
-    ))
+    let text = message_text(&item.kind)?.into_owned();
+    Some((item.id.clone(), item.ordinal, text))
 }
 
 pub(crate) fn message_text(kind: &ItemKind) -> Option<std::borrow::Cow<'_, str>> {
@@ -1952,34 +1959,49 @@ pub(crate) fn message_text(kind: &ItemKind) -> Option<std::borrow::Cow<'_, str>>
     }
 }
 
-fn find_messages(
-    messages: impl Iterator<Item = (String, u64, String)>,
-    query: &str,
-) -> ThreadFindResult {
-    let needle = query.to_lowercase();
-    if needle.trim().is_empty() {
-        return ThreadFindResult {
-            matches: Vec::new(),
-        };
-    }
-    let matches = messages
-        .filter_map(|(item_id, ordinal, text)| match_message(item_id, ordinal, &text, &needle))
-        .collect();
-    ThreadFindResult { matches }
+pub(crate) struct MessageSearch {
+    finder: memchr::memmem::Finder<'static>,
+    ascii: bool,
+    folded: Vec<u8>,
 }
 
-pub(crate) fn match_message(
-    item_id: String,
-    ordinal: u64,
-    text: &str,
-    needle: &str,
-) -> Option<ThreadFindMatch> {
-    let count = text.to_lowercase().matches(needle).count();
-    (count > 0).then_some(ThreadFindMatch {
-        item_id,
-        ordinal,
-        count: u32::try_from(count).unwrap_or(u32::MAX),
-    })
+impl MessageSearch {
+    pub(crate) fn new(query: &str) -> Option<Self> {
+        if query.trim().is_empty() {
+            return None;
+        }
+        let needle = query.to_lowercase();
+        Some(Self {
+            finder: memchr::memmem::Finder::new(needle.as_bytes()).into_owned(),
+            ascii: needle.is_ascii(),
+            folded: Vec::new(),
+        })
+    }
+
+    pub(crate) fn find(&mut self, id: &str, ordinal: u64, text: &str) -> Option<ThreadFindMatch> {
+        let count = if text.is_ascii() {
+            if !self.ascii {
+                return None;
+            }
+            let bytes = text.as_bytes();
+            let haystack = if bytes.iter().any(u8::is_ascii_uppercase) {
+                self.folded.clear();
+                self.folded.extend_from_slice(bytes);
+                self.folded.make_ascii_lowercase();
+                &self.folded
+            } else {
+                bytes
+            };
+            self.finder.find_iter(haystack).count()
+        } else {
+            self.finder.find_iter(text.to_lowercase().as_bytes()).count()
+        };
+        (count > 0).then(|| ThreadFindMatch {
+            item_id: id.to_owned(),
+            ordinal,
+            count: u32::try_from(count).unwrap_or(u32::MAX),
+        })
+    }
 }
 
 fn raw_prefix_len(entries: &[RawEntry]) -> usize {

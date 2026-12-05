@@ -26,7 +26,7 @@ use tokio::{
     sync::{broadcast, watch},
 };
 use verre_agent_api::Result;
-use verre_proto::rpc::{ErrorCode, HelloParams, RpcRequest, RpcResponse};
+use verre_proto::rpc::{ErrorCode, HelloParams, RpcRequest};
 
 use crate::{internal, Core};
 
@@ -288,7 +288,7 @@ async fn handshake(
             }
             response
         } else {
-            RpcResponse {
+            rpc::Response {
                 id: request.id,
                 error: Some(
                     verre_agent_api::AgentError::new(
@@ -390,7 +390,8 @@ async fn websocket(mut socket: WebSocket, state: Arc<HttpState>, host: RequestHo
                                 let mut request_connection = rpc::Connection::default();
                                 request_connection.hello = true;
                                 let response = rpc::dispatch(&state, &client, &mut request_connection, request).await;
-                                (response, request_connection, opened)
+                                let json = serde_json::to_string(&response);
+                                (response.id, json, request_connection, opened)
                             });
                             continue;
                         }
@@ -405,9 +406,9 @@ async fn websocket(mut socket: WebSocket, state: Arc<HttpState>, host: RequestHo
                 }
             }
             Some(result) = requests.join_next(), if !requests.is_empty() => {
-                let Ok((response, request_connection, opened)) = result else { continue };
+                let Ok((response_id, message, request_connection, opened)) = result else { continue };
                 if opened.is_none_or(|id| {
-                    if pending_opens.get(&id) != Some(&response.id) {
+                    if pending_opens.get(&id) != Some(&response_id) {
                         return false;
                     }
                     pending_opens.remove(&id);
@@ -415,7 +416,7 @@ async fn websocket(mut socket: WebSocket, state: Arc<HttpState>, host: RequestHo
                 }) {
                     completed = Some(request_connection);
                 }
-                serde_json::to_string(&response)
+                message
             }
             event = events.recv() => {
                 if !client.valid(&state) {

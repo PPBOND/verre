@@ -307,6 +307,7 @@ fn tool(item_type: &str, id: &str, raw: &Value, streaming: bool) -> Option<ToolC
                 command,
                 cwd,
                 output: string(raw, "aggregatedOutput").unwrap_or_default(),
+                output_deferred: None,
                 exit_code: raw["exitCode"]
                     .as_i64()
                     .and_then(|code| i32::try_from(code).ok()),

@@ -217,6 +217,18 @@ impl Agent for CodexAgent {
         })
     }
 
+    fn needs_runtime_warmup(&self) -> bool {
+        self.app.try_lock().is_ok_and(|slot| {
+            slot.as_ref().is_none_or(|app| {
+                app.state.try_lock().is_ok_and(|state| state.closed)
+            })
+        })
+    }
+
+    async fn warm_runtime(&self) -> Result<()> {
+        self.app().await.map(drop)
+    }
+
     async fn options(
         &self,
         cwd: Option<&Path>,

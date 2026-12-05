@@ -4,7 +4,7 @@ import { client } from "~/api/client";
 import type { AgentInfo, ConfigOption, ContentBlock, MentionKind, MentionTarget, QueuedMessage, SlashCommand, ThreadSendMode, ThreadUsage } from "~/api/types";
 import { htmlLangTag, useLang, useT } from "~/i18n";
 import { basename, formatTokens } from "~/lib/format";
-import { getDesktopChrome, listenFileDrops, pickSystemFiles } from "~/lib/desktopChrome";
+import { getDesktopChrome, listenFileDrops, pageVisible, pickSystemFiles } from "~/lib/desktopChrome";
 import { quoteBlock } from "~/lib/quote";
 import { cn } from "~/lib/utils";
 import { usePrefs } from "~/state/prefs";
@@ -46,6 +46,27 @@ function stillMatches(path: string, query: string) {
 type Suggestion = { key: string; kind: "command" | "file" | MentionKind; label: string; detail: string; insert: string; path?: string };
 
 const targetCache = new Map<string, { at: number; targets: Promise<MentionTarget[]> }>();
+let nextCodexWarmAt = 0;
+
+function warmCodexDraft(input: HTMLTextAreaElement) {
+  if (performance.now() < nextCodexWarmAt || !pageVisible() ||
+      typeof window.requestIdleCallback !== "function") return;
+  const { app, connection, route } = useStore.getState();
+  if (connection !== "open" || !app || app.remoteClient) return;
+  nextCodexWarmAt = Infinity;
+  const warm = () => {
+    const current = useStore.getState();
+    if (!input.isConnected || !input.hasAttribute("data-codex-draft") || !input.value ||
+        !pageVisible() || current.route !== route || current.app !== app || current.connection !== "open") {
+      nextCodexWarmAt = 0;
+      return;
+    }
+    void client().request("agents.warmCodex", {}).catch(() => undefined).finally(() => {
+      nextCodexWarmAt = performance.now() + 30_000;
+    });
+  };
+  window.requestIdleCallback(warm);
+}
 
 function mentionTargets(agentId: string, cwd: string): Promise<MentionTarget[]> {
   const key = `${agentId}\n${cwd}`;
@@ -238,6 +259,7 @@ export function Composer(props: ComposerProps) {
   }, [trigger?.kind, trigger?.query, props.cwd]);
 
   const agentId = props.agent?.id ?? null;
+  const codexDraft = agentId === "codex" && props.agent?.installed === true;
   const canTarget = !!agentId && !!props.agent?.capabilities.mentionTargets && !!props.cwd && !props.readOnly;
   const targetKey = canTarget ? `${agentId}\n${props.cwd}` : "";
   const targetsOpen = canTarget && trigger?.kind === "mention";
@@ -669,18 +691,21 @@ export function Composer(props: ComposerProps) {
         <textarea
           ref={textareaRef}
           data-composer={props.draftKey}
+          data-codex-draft={codexDraft ? "" : undefined}
           value={draft}
           rows={1}
           disabled={props.readOnly}
           placeholder={props.placeholder}
           onChange={(event) => {
+            const { value, selectionStart, selectionEnd } = event.currentTarget;
             voiceCaretRef.current = {
               draftKey: props.draftKey,
-              start: event.target.selectionStart,
-              end: event.target.selectionEnd,
+              start: selectionStart,
+              end: selectionEnd,
             };
-            setDraft(event.target.value);
-            updateTrigger(event.target.value, event.target.selectionStart);
+            setDraft(value);
+            updateTrigger(value, selectionStart);
+            if (codexDraft && value.length) warmCodexDraft(event.currentTarget);
           }}
           onSelect={(event) => {
             if (document.activeElement === event.currentTarget) {
