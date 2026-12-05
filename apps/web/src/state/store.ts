@@ -7,6 +7,7 @@ import type {
   AppInfo,
   ConfigOption,
   ContentBlock,
+  ThreadSendMode,
   GitStatusResult,
   Item,
   OpenTarget,
@@ -43,12 +44,13 @@ import {
 } from "~/lib/notifications";
 import { connectPrefs, type Filters, flushPrefs, getPrefs, getStoredUnreadCompleted, type PrefsData, resolvedLanguage, sanitizeFilters, savePrefs, saveUnreadCompleted, setSidebarCollapsed, usePrefs } from "./prefs";
 import { errorMessage, toast } from "./toast";
+import { emitLiveText, resetThreadEvents, threadEvents } from "./liveText";
+import { prependHistory, readOlderBatch, THREAD_PAGE_SIZE } from "./threadHistory";
 
 export interface OpenThread {
   summary: ThreadSummary;
   items: Item[];
   hasMore: boolean;
-  seq: number;
   options: ConfigOption[];
   commands: SlashCommand[];
   usage: ThreadUsage;
@@ -64,11 +66,18 @@ export interface DraftAttachment {
   url: string;
 }
 
+export interface DraftReply {
+  id: string;
+  quote: string;
+  text: string;
+}
+
 interface Draft {
   text: string;
   attachments: DraftAttachment[];
   mentioned: string[];
   reviews: ReviewNote[];
+  replies: DraftReply[];
 }
 
 interface SendAttempt {
@@ -80,9 +89,10 @@ interface SendAttempt {
 interface StoredDraft extends Pick<Draft, "text" | "mentioned"> {
   pending?: SendAttempt;
   reviews?: ReviewNote[];
+  replies?: DraftReply[];
 }
 
-export const emptyDraft: Draft = { text: "", attachments: [], mentioned: [], reviews: [] };
+export const emptyDraft: Draft = { text: "", attachments: [], mentioned: [], reviews: [], replies: [] };
 
 let attachmentSeq = 0;
 export const nextAttachmentId = () => ++attachmentSeq;
@@ -359,21 +369,40 @@ function mergeSummaries(threads: ThreadSummary[]) {
   if (unreadChanged) saveUnreadCompleted(unreadCompleted);
 }
 
-function applyThreadEvent(threadId: string, event: ThreadEvent) {
+function applyThreadEvent(threadId: string, stream: NonNullable<ReturnType<typeof threadEvents.get>>, event: ThreadEvent) {
   switch (event.type) {
     case "item_added":
     case "item_updated":
+      stream.items.set(event.item.id, event.item);
+      stream.changed.delete(event.item.id);
       patchOpen(threadId, (thread) => ({ items: upsertItem(thread.items, event.item) }));
       break;
-    case "text_delta":
-      patchOpen(threadId, (thread) => ({
-        items: thread.items.map((item) =>
-          item.id === event.itemId && (item.type === "agent_message" || item.type === "reasoning")
-            ? { ...item, text: item.text + event.delta }
-            : item,
-        ),
-      }));
+    case "text_delta": {
+        const item = stream.changed.get(event.itemId) ?? stream.items.get(event.itemId);
+        if (!item) return;
+        let updated: Item;
+        if (item.type === "agent_message" || item.type === "reasoning") {
+          updated = { ...item, text: item.text + event.delta };
+        } else if (item.type === "tool_call") {
+          const content = item.content.slice();
+          const first = content[0];
+          const last = content.at(-1);
+          if (first?.type === "terminal") content[0] = { ...first, output: first.output + event.delta };
+          else if (last?.type === "text") content[content.length - 1] = { ...last, text: last.text + event.delta };
+          else content.push({ type: "text", text: event.delta });
+          updated = { ...item, content };
+        } else {
+          return;
+        }
+        if ((updated.type === "agent_message" || updated.type === "reasoning") && !updated.streaming) {
+          stream.items.set(updated.id, updated);
+          stream.changed.delete(updated.id);
+          patchOpen(threadId, (thread) => ({ items: upsertItem(thread.items, updated) }));
+        } else {
+          emitLiveText(threadId, updated);
+        }
       break;
+    }
     case "summary":
       mergeSummaries([event.thread]);
       break;
@@ -396,14 +425,14 @@ function handleEvent(event: ServerEvent) {
   switch (event.event) {
     case "thread.event": {
       const { threadId, seq } = event.data;
-      const thread = get().open[threadId];
+      const thread = threadEvents.get(threadId);
       if (!thread || seq <= thread.seq) return;
       if (seq !== thread.seq + 1) {
         void actions.openThread(threadId, true);
         return;
       }
-      patchOpen(threadId, () => ({ seq }));
-      applyThreadEvent(threadId, event.data.event);
+      thread.seq = seq;
+      applyThreadEvent(threadId, thread, event.data.event);
       break;
     }
     case "threads.upserted":
@@ -428,6 +457,14 @@ function handleEvent(event: ServerEvent) {
       }
       set(unreadChanged ? { threads, unreadCompleted } : { threads });
       if (unreadChanged) saveUnreadCompleted(unreadCompleted);
+      const { route, rightDrawer } = get();
+      if (route.view === "thread" && event.data.threadIds.includes(route.threadId)) {
+        actions.navigate({ view: "empty" }, true);
+        actions.closeThread(route.threadId);
+      } else if (rightDrawer?.kind === "child" && event.data.threadIds.includes(rightDrawer.threadId)) {
+        actions.closeDrawer();
+        actions.closeThread(rightDrawer.threadId);
+      }
       break;
     }
     case "agents.updated":
@@ -466,7 +503,7 @@ const FIRST_PAGE = 500;
 const PROJECT_PAGE = 200;
 let threadsLoadGen = 0;
 
-async function loadThreads() {
+async function loadThreads(sidebarReady?: Promise<void>) {
   const generation = ++threadsLoadGen;
   const startedVersion = summaryVersion;
   const api = client();
@@ -516,6 +553,8 @@ async function loadThreads() {
     }
   }
 
+  if (sidebarReady) await sidebarReady;
+  if (generation !== threadsLoadGen) return;
   const latest = get().threads;
   const open = get().open;
   const removedDuringLoad = (id: string) => (summaryRemovedAt.get(id) ?? 0) > startedVersion;
@@ -584,13 +623,15 @@ function fetchAgents(refresh: boolean): Promise<AgentInfo[]> {
 async function loadLists() {
   const api = client();
   void fetchAgents(false).catch((error) => toast.error(errorMessage(error)));
-  const [projects, settings, voice] = await Promise.all([
+  const sidebarReady = Promise.all([
     api.request("projects.list", {}),
     api.request("settings.get", {}).catch(() => null),
-    api.request("voice.status", {}).catch(() => null),
+  ]).then(([{ projects }, settings]) => set({ projects, ...(settings ? { settings } : {}) }));
+  await Promise.all([
+    sidebarReady,
+    loadThreads(sidebarReady),
+    api.request("voice.status", {}).then((voice) => set({ voice })).catch(() => undefined),
   ]);
-  set({ projects: projects.projects, ...(settings ? { settings } : {}), ...(voice ? { voice } : {}) });
-  await loadThreads();
 }
 
 export function isCatalogStub(thread: Pick<ThreadSummary, "origin">) {
@@ -701,7 +742,11 @@ function syncBadge() {
 export function startSync() {
   if (started) return;
   started = true;
-  useStore.subscribe(syncBadge);
+  useStore.subscribe((state, previous) => {
+    if (state.app !== previous.app || state.connection !== previous.connection ||
+        state.threads !== previous.threads || state.unreadCompleted !== previous.unreadCompleted ||
+        state.settings !== previous.settings) syncBadge();
+  });
   const unlock = () => unlockNotificationAudio();
   window.addEventListener("pointerdown", unlock, { once: true, passive: true });
   window.addEventListener("keydown", unlock, { once: true, passive: true });
@@ -726,6 +771,8 @@ export function startSync() {
         .catch(() => undefined);
     }
     if (status !== "open") return;
+    lastReportedPresence = undefined;
+    reportPresence();
     lastBadgeCount = null;
     syncBadge();
     void syncLists().catch((error) => toast.error(errorMessage(error)));
@@ -764,7 +811,22 @@ export function startSync() {
     if (route.view === "thread") clearUnread(route.threadId);
   };
   document.addEventListener("visibilitychange", seen);
+  document.addEventListener("visibilitychange", reportPresence);
+  window.addEventListener("verre:window-visibility", reportPresence);
   window.addEventListener("focus", seen);
+}
+
+let lastReportedPresence: boolean | undefined;
+
+/** Tells the core whether this page is on screen. */
+function reportPresence() {
+  if (get().connection !== "open") return;
+  const visible = document.visibilityState === "visible" && !window.__VERRE_DESKTOP__?.background;
+  if (lastReportedPresence === visible) return;
+  lastReportedPresence = visible;
+  void client()
+    .request("app.presence", { visible })
+    .catch(() => undefined);
 }
 
 /** What else changes when the route does: child drawers and find belong to the thread they were opened on. */
@@ -787,10 +849,27 @@ function leavesChildDrawer(from: Route, to: Route) {
 
 const gitInflight = new Map<string, Promise<GitStatusResult | null>>();
 const worktreeInflight = new Map<string, Promise<WorktreesResult | null>>();
+const WORKTREE_PREFETCH_LIMIT = 2;
+let worktreePrefetch = new Set<string>();
+let prefetchRunning = 0;
+
+function drainWorktreePrefetch() {
+  while (prefetchRunning < WORKTREE_PREFETCH_LIMIT && worktreePrefetch.size > 0) {
+    const cwd = worktreePrefetch.values().next().value!;
+    worktreePrefetch.delete(cwd);
+    if (get().worktrees[cwd] || worktreeInflight.has(cwd)) continue;
+    prefetchRunning++;
+    void actions.refreshWorktrees(cwd).finally(() => {
+      prefetchRunning--;
+      drainWorktreePrefetch();
+    });
+  }
+}
 
 function applySnapshot(threadId: string, result: ThreadOpenResult) {
   generations.set(threadId, (generations.get(threadId) ?? 0) + 1);
   const previous = get().open[threadId];
+  resetThreadEvents(threadId, result.items, result.seq);
   set({
     open: {
       ...get().open,
@@ -798,7 +877,6 @@ function applySnapshot(threadId: string, result: ThreadOpenResult) {
         summary: result.thread,
         items: sortItems(result.items),
         hasMore: result.hasMore,
-        seq: result.seq,
         options: result.options,
         commands: result.commands,
         usage: result.usage,
@@ -851,6 +929,8 @@ function activeThreads() {
 
 const opening = new Map<string, Promise<void>>();
 const refs = new Map<string, number>();
+const RECENT_THREAD_TTL = 30_000;
+let recentThread: { id: string; timer: ReturnType<typeof setTimeout> } | undefined;
 const sendAttempts = new Map<string, SendAttempt>();
 let draftStorageKey: string | null = null;
 
@@ -865,11 +945,13 @@ function restorePairedDrafts() {
       const reviews = Array.isArray(draft.reviews) ? draft.reviews.filter((note) =>
         note && typeof note.id === "string" && typeof note.path === "string" && typeof note.text === "string" &&
         Number.isInteger(note.startLine) && Number.isInteger(note.endLine)) : [];
-      if (!draft.text && !reviews.length) continue;
+      const replies = Array.isArray(draft.replies) ? draft.replies.filter((reply) =>
+        reply && typeof reply.id === "string" && typeof reply.quote === "string" && typeof reply.text === "string") : [];
+      if (!draft.text && !reviews.length && !replies.length) continue;
       const mentioned = Array.isArray(draft.mentioned)
         ? draft.mentioned.filter((path) => typeof path === "string")
         : [];
-      drafts.set(key, { text: draft.text, mentioned, attachments: [], reviews });
+      drafts.set(key, { text: draft.text, mentioned, attachments: [], reviews, replies });
       if (typeof draft.pending?.id === "string" && typeof draft.pending.target === "string") {
         sendAttempts.set(key, { ...draft.pending, restored: true });
       }
@@ -882,9 +964,9 @@ function restorePairedDrafts() {
 
 function persistPairedDrafts() {
   if (!draftStorageKey) return;
-  const stored = Object.entries(get().drafts).filter(([, draft]) => draft.text || draft.reviews.length).map(([key, draft]) => [
+  const stored = Object.entries(get().drafts).filter(([, draft]) => draft.text || draft.reviews.length || draft.replies.length).map(([key, draft]) => [
     key,
-    { text: draft.text, mentioned: draft.mentioned, reviews: draft.reviews, pending: sendAttempts.get(key) },
+    { text: draft.text, mentioned: draft.mentioned, reviews: draft.reviews, replies: draft.replies, pending: sendAttempts.get(key) },
   ]);
   try {
     if (stored.length) sessionStorage.setItem(draftStorageKey, JSON.stringify(Object.fromEntries(stored)));
@@ -945,6 +1027,47 @@ async function submitDraft<T>(
 const generations = new Map<string, number>();
 /** Views left while the thread was still loading; close its subscription once the open lands. */
 const closeAfterOpen = new Set<string>();
+const olderReads = new Map<string, { generation: number | undefined; promise: Promise<boolean> }>();
+
+function fetchOlderHistory(threadId: string, through?: number): Promise<boolean> {
+  const generation = generations.get(threadId);
+  const inflight = olderReads.get(threadId);
+  if (inflight && inflight.generation === generation) return inflight.promise;
+  const thread = get().open[threadId];
+  const known = threadEvents.get(threadId)?.items;
+  if (!thread?.hasMore || !known) return Promise.resolve(false);
+
+  const isCurrent = () =>
+    generations.get(threadId) === generation &&
+    get().open[threadId] !== undefined &&
+    threadEvents.get(threadId)?.items === known;
+
+  const promise = readOlderBatch({
+    before: thread.items[0]?.ordinal ?? Number.MAX_SAFE_INTEGER,
+    loadedCount: thread.items.length,
+    through,
+    fetchPage: (before, limit) => client().request("threads.items", { threadId, before, limit }),
+    isCurrent,
+    isKnown: (id) => known.has(id),
+  }).then((batch) => {
+    if (!batch || !isCurrent()) return false;
+    patchOpen(threadId, (current) => ({
+      items: prependHistory(current.items, batch.pages, known),
+      hasMore: batch.hasMore,
+      loadingOlder: false,
+    }));
+    return true;
+  }).finally(() => {
+    if (olderReads.get(threadId)?.promise !== promise) return;
+    olderReads.delete(threadId);
+    if (isCurrent() && get().open[threadId]?.loadingOlder) {
+      patchOpen(threadId, () => ({ loadingOlder: false }));
+    }
+  });
+  olderReads.set(threadId, { generation, promise });
+  patchOpen(threadId, () => ({ loadingOlder: true }));
+  return promise;
+}
 
 export const actions = {
   navigate(route: Route, replace = false) {
@@ -1028,8 +1151,9 @@ export const actions = {
     if (inflight && !force) return inflight;
     const generation = (generations.get(threadId) ?? 0) + 1;
     generations.set(threadId, generation);
+    if (get().open[threadId]?.loadingOlder) patchOpen(threadId, () => ({ loadingOlder: false }));
     const promise = client()
-      .request("threads.open", { threadId, limit: 200 })
+      .request("threads.open", { threadId, limit: THREAD_PAGE_SIZE })
       .then((result) => {
         if (generations.get(threadId) !== generation) return;
         if (closeAfterOpen.has(threadId)) {
@@ -1037,6 +1161,7 @@ export const actions = {
           void client().request("threads.close", { threadId }).catch(() => undefined);
           return;
         }
+        resetThreadEvents(threadId, result.items, result.seq);
         set({
           open: {
             ...get().open,
@@ -1044,7 +1169,6 @@ export const actions = {
               summary: result.thread,
               items: sortItems(result.items),
               hasMore: result.hasMore,
-              seq: result.seq,
               options: result.options,
               commands: result.commands,
               usage: result.usage,
@@ -1071,11 +1195,15 @@ export const actions = {
   /** Keeps a thread open while at least one view shows it. */
   retain(threadId: string) {
     refs.set(threadId, (refs.get(threadId) ?? 0) + 1);
+    if (recentThread?.id === threadId) {
+      clearTimeout(recentThread.timer);
+      recentThread = undefined;
+    }
     closeAfterOpen.delete(threadId);
     void actions.openThread(threadId).catch(() => undefined);
   },
 
-  release(threadId: string) {
+  release(threadId: string, keepRecent = false) {
     const count = (refs.get(threadId) ?? 1) - 1;
     if (count > 0) {
       refs.set(threadId, count);
@@ -1083,11 +1211,24 @@ export const actions = {
     }
     refs.delete(threadId);
     setTimeout(() => {
-      if (!refs.has(threadId)) actions.closeThread(threadId);
+      if (refs.has(threadId) || recentThread?.id === threadId) return;
+      const { route, open } = get();
+      const thread = open[threadId];
+      if (keepRecent && route.view === "thread" && route.threadId !== threadId &&
+          thread && thread.items.length <= 2 * THREAD_PAGE_SIZE) {
+        if (recentThread) actions.closeThread(recentThread.id);
+        recentThread = { id: threadId, timer: setTimeout(() => actions.closeThread(threadId), RECENT_THREAD_TTL) };
+      } else {
+        actions.closeThread(threadId);
+      }
     }, 0);
   },
 
   closeThread(threadId: string) {
+    if (recentThread?.id === threadId) {
+      clearTimeout(recentThread.timer);
+      recentThread = undefined;
+    }
     if (opening.has(threadId)) {
       closeAfterOpen.add(threadId);
       return;
@@ -1095,34 +1236,18 @@ export const actions = {
     if (!get().open[threadId]) return;
     const open = { ...get().open };
     delete open[threadId];
+    threadEvents.delete(threadId);
     set({ open });
     void client().request("threads.close", { threadId }).catch(() => undefined);
   },
 
-  /** Fetches the previous page of items. A page that answers a thread reopened since is dropped. */
+  /** Reads ahead as one snapshot. A response from before a reopen or rollback is dropped. */
   async loadOlder(threadId: string): Promise<"loaded" | "failed" | "skipped"> {
-    const thread = get().open[threadId];
-    if (!thread || !thread.hasMore || thread.loadingOlder) return "skipped";
-    const before = thread.items[0]?.ordinal ?? Number.MAX_SAFE_INTEGER;
     const generation = generations.get(threadId);
-    patchOpen(threadId, () => ({ loadingOlder: true }));
     try {
-      const result = await client().request("threads.items", { threadId, before, limit: 200 });
-      if (generations.get(threadId) !== generation) {
-        patchOpen(threadId, () => ({ loadingOlder: false }));
-        return "skipped";
-      }
-      patchOpen(threadId, (current) => {
-        const known = new Set(current.items.map((item) => item.id));
-        return {
-          items: sortItems([...result.items.filter((item) => !known.has(item.id)), ...current.items]),
-          hasMore: result.hasMore,
-          loadingOlder: false,
-        };
-      });
-      return "loaded";
+      return await fetchOlderHistory(threadId) ? "loaded" : "skipped";
     } catch (error) {
-      patchOpen(threadId, () => ({ loadingOlder: false }));
+      if (generations.get(threadId) !== generation || !get().open[threadId]) return "skipped";
       toast.error(errorMessage(error));
       return "failed";
     }
@@ -1131,24 +1256,15 @@ export const actions = {
   /** Loads older pages until the item at `ordinal` is loaded or the history ends. */
   async loadThrough(threadId: string, ordinal: number) {
     const generation = generations.get(threadId);
-    for (;;) {
+    // A scroll request may already own the current batch. Wait for it before starting a jump
+    // farther back, so both callers share the same cursor and neither overwrites the other's page.
+    while (generations.get(threadId) === generation) {
       const thread = get().open[threadId];
-      const first = thread?.items[0]?.ordinal;
-      if (!thread || first === undefined || first <= ordinal || !thread.hasMore) return;
-      const result = await client().request("threads.items", {
-        threadId,
-        before: first,
-        limit: Math.min(2000, first - ordinal + 40),
-      });
-      if (generations.get(threadId) !== generation) return;
-      patchOpen(threadId, (current) => {
-        const known = new Set(current.items.map((item) => item.id));
-        return {
-          items: sortItems([...result.items.filter((item) => !known.has(item.id)), ...current.items]),
-          hasMore: result.hasMore,
-        };
-      });
-      if (result.items.length === 0) return;
+      const before = thread?.items[0]?.ordinal;
+      if (!thread?.hasMore || before === undefined || before <= ordinal) return;
+      if (!await fetchOlderHistory(threadId, ordinal)) return;
+      const after = get().open[threadId]?.items[0]?.ordinal;
+      if (after === undefined || after >= before) return;
     }
   },
 
@@ -1167,10 +1283,10 @@ export const actions = {
     if (get().find) set({ find: null });
   },
 
-  async send(threadId: string, content: ContentBlock[]) {
+  async send(threadId: string, content: ContentBlock[], mode: ThreadSendMode) {
     patchOpen(threadId, (thread) => ({ scrollSignal: thread.scrollSignal + 1 }));
     await submitDraft(threadId, threadId, (receipt) =>
-      client().request("threads.send", { threadId, content, ...receipt }),
+      client().request("threads.send", { threadId, content, mode, ...receipt }),
     );
   },
 
@@ -1188,6 +1304,15 @@ export const actions = {
     await client()
       .request("threads.cancelQueued", { threadId, queueId })
       .catch((error) => toast.error(errorMessage(error)));
+  },
+
+  async steerQueued(threadId: string, queueId: string) {
+    try {
+      await client().request("threads.steerQueued", { threadId, queueId });
+      patchOpen(threadId, (thread) => ({ scrollSignal: thread.scrollSignal + 1 }));
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
   },
 
   async start(agentId: string, cwd: string, content: ContentBlock[], options: Record<string, string>) {
@@ -1237,6 +1362,16 @@ export const actions = {
     }
   },
 
+  async setThreadDeleted(threadId: string, deleted: boolean) {
+    try {
+      await client().request("threads.setDeleted", { threadId, deleted });
+      return true;
+    } catch (error) {
+      toast.error(errorMessage(error));
+      return false;
+    }
+  },
+
   async acknowledgeFailure(threadId: string, failureId: string) {
     try {
       const { thread } = await client().request("threads.acknowledgeFailure", { threadId, failureId });
@@ -1260,6 +1395,11 @@ export const actions = {
       .finally(() => gitInflight.delete(cwd));
     gitInflight.set(cwd, promise);
     return promise;
+  },
+
+  prefetchWorktrees(paths: string[]) {
+    worktreePrefetch = new Set(paths);
+    drainWorktreePrefetch();
   },
 
   refreshWorktrees(cwd: string): Promise<WorktreesResult | null> {
@@ -1479,11 +1619,12 @@ export const actions = {
     const drafts = { ...get().drafts };
     const previous = drafts[key] ?? emptyDraft;
     const draft = update(previous);
-    const changed = draft.text !== previous.text || draft.attachments !== previous.attachments || draft.mentioned !== previous.mentioned || draft.reviews !== previous.reviews;
+    const changed = draft.text !== previous.text || draft.attachments !== previous.attachments || draft.mentioned !== previous.mentioned ||
+      draft.reviews !== previous.reviews || draft.replies !== previous.replies;
     if (changed) {
       sendAttempts.delete(key);
     }
-    if (draft.text || draft.attachments.length || draft.mentioned.length || draft.reviews.length) drafts[key] = draft;
+    if (draft.text || draft.attachments.length || draft.mentioned.length || draft.reviews.length || draft.replies.length) drafts[key] = draft;
     else delete drafts[key];
     if (changed && get().unconfirmedDrafts[key]) {
       const unconfirmedDrafts = { ...get().unconfirmedDrafts };

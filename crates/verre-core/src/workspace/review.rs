@@ -1,6 +1,7 @@
 use std::{
-    io::Read,
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use sha2::{Digest, Sha256};
@@ -18,6 +19,53 @@ use crate::bad_request;
 
 const ROW_LIMIT: usize = 12_000;
 const CONTEXT_SCAN_LIMIT: usize = 8 * 1024 * 1024;
+const CONTEXT_LINE_STRIDE: usize = 128;
+
+#[derive(Default)]
+pub(crate) struct ContextCache(tokio::sync::Mutex<Option<OldContext>>);
+
+struct OldContext {
+    root: PathBuf,
+    object: String,
+    file: Arc<ContextText>,
+}
+
+struct ContextText {
+    text: String,
+    offsets: Vec<usize>,
+    truncated: bool,
+}
+
+impl ContextText {
+    fn new(capture: Capture) -> Result<Self> {
+        let text = context_prefix(&capture.data, capture.truncated)?.to_owned();
+        let mut offsets = vec![0];
+        for (line, (index, _)) in text
+            .bytes()
+            .enumerate()
+            .filter(|(_, byte)| *byte == b'\n')
+            .enumerate()
+        {
+            if (line + 1) % CONTEXT_LINE_STRIDE == 0 {
+                offsets.push(index + 1);
+            }
+        }
+        Ok(Self {
+            text,
+            offsets,
+            truncated: capture.truncated,
+        })
+    }
+
+    fn lines(&self, line: u32) -> impl Iterator<Item = &str> {
+        let index = line as usize - 1;
+        let text = self
+            .offsets
+            .get(index / CONTEXT_LINE_STRIDE)
+            .map_or("", |offset| &self.text[*offset..]);
+        text.lines().skip(index % CONTEXT_LINE_STRIDE)
+    }
+}
 
 pub(crate) fn file_snapshot(content: &FilePreviewContent) -> Option<FileReview> {
     let FilePreviewContent::Text {
@@ -74,7 +122,16 @@ fn checked_path(root: &Path, raw: &str) -> Result<(String, PathBuf)> {
 
 impl Repository {
     pub(crate) async fn review(self, raw: &str, old: Option<&str>) -> Result<GitReviewResult> {
-        self.review_at(raw, old, None).await
+        self.review_at(raw, old, None, None).await
+    }
+
+    pub(crate) async fn review_since(
+        self,
+        raw: &str,
+        old: Option<&str>,
+        known: Option<&str>,
+    ) -> Result<GitReviewResult> {
+        self.review_at(raw, old, None, known).await
     }
 
     async fn review_at(
@@ -82,6 +139,7 @@ impl Repository {
         raw: &str,
         old: Option<&str>,
         head: Option<Capture>,
+        known: Option<&str>,
     ) -> Result<GitReviewResult> {
         let (path, absolute) = checked_path(self.root(), raw)?;
         let old = old
@@ -193,6 +251,9 @@ impl Repository {
         result.binary = patch
             .lines()
             .any(|line| line.starts_with("Binary files ") || line == "GIT binary patch");
+        if !output.data.is_empty() && !replaced && known == Some(result.snapshot.as_str()) {
+            return Ok(result);
+        }
         if !result.binary {
             result.rows = patch_rows(patch, &mut result.truncated);
         }
@@ -264,12 +325,17 @@ impl Repository {
         if !replaced && !result.binary && result.old_path.is_some() && absolute.is_file() {
             result.gaps = context_gaps(&result.rows, result.truncated);
         }
+        if known == Some(result.snapshot.as_str()) {
+            result.rows.clear();
+            result.gaps.clear();
+        }
         Ok(result)
     }
 
     pub(crate) async fn review_context(
         self,
         params: &GitReviewContextParams,
+        cache: &ContextCache,
     ) -> Result<Vec<GitReviewRow>> {
         if !(1..=100).contains(&params.count) || params.old_line == 0 || params.new_line == 0 {
             return Err(bad_request(
@@ -282,7 +348,7 @@ impl Repository {
         let commit = head.line().to_owned();
         let latest = self
             .clone()
-            .review_at(&params.path, params.old_path.as_deref(), Some(head))
+            .review_at(&params.path, params.old_path.as_deref(), Some(head), None)
             .await?;
         if latest.snapshot != params.snapshot {
             return Err(bad_request(
@@ -305,47 +371,51 @@ impl Repository {
             return Ok(Vec::new());
         };
         let spec = format!("{commit}:{old_path}");
-        let args = ["show", "--no-textconv", spec.as_str()];
-        let old_read = self.run(&args, CONTEXT_SCAN_LIMIT);
+        let old_read = async {
+            let mut cached = cache.0.lock().await;
+            if let Some(entry) = cached
+                .as_ref()
+                .filter(|entry| entry.root == self.root() && entry.object == spec)
+            {
+                return Ok(Some(entry.file.clone()));
+            }
+            let args = ["show", "--no-textconv", spec.as_str()];
+            let Some(capture) = self
+                .run(&args, CONTEXT_SCAN_LIMIT)
+                .await?
+                .filter(|capture| !capture.binary)
+            else {
+                return Ok(None);
+            };
+            let file = Arc::new(ContextText::new(capture)?);
+            *cached = Some(OldContext {
+                root: self.root().to_owned(),
+                object: spec,
+                file: file.clone(),
+            });
+            Ok(file.into())
+        };
         let root = self.root().to_owned();
         let path = relative_path(&latest.path)?;
+        let start = params.new_line;
+        let count = params.count;
         let new_read = async {
             tokio::task::spawn_blocking(move || {
                 let (file, _, _) = open_preview_file(&root.join(path), Some(&root))?;
-                let mut data = Vec::new();
-                file.take((CONTEXT_SCAN_LIMIT + 1) as u64)
-                    .read_to_end(&mut data)
-                    .map_err(crate::internal)?;
-                Ok::<_, verre_agent_api::AgentError>(data)
+                read_context_lines(file, start, count)
             })
             .await
             .map_err(crate::internal)?
         };
-        let (old, new) = tokio::try_join!(old_read, new_read)?;
-        let Some(old) = old.filter(|capture| !capture.binary) else {
+        let (old, (new, truncated)) = tokio::try_join!(old_read, new_read)?;
+        let Some(old) = old else {
             return Ok(Vec::new());
         };
-        let truncated = new.len() > CONTEXT_SCAN_LIMIT;
-        let old_complete = context_prefix(&old.data, old.truncated)?;
-        let new_complete = context_prefix(&new[..new.len().min(CONTEXT_SCAN_LIMIT)], truncated)?;
         let mut rows = Vec::new();
-        let mut bytes = 0;
-        for (offset, (old, new)) in old_complete
-            .lines()
-            .skip((params.old_line - 1) as usize)
-            .zip(new_complete.lines().skip((params.new_line - 1) as usize))
-            .take(params.count as usize)
-            .enumerate()
-        {
+        for (offset, (old, new)) in old.lines(params.old_line).zip(&new).enumerate() {
             if old != new {
                 return Err(bad_request(
                     "The reviewed context changed. Refresh the diff",
-                ));
-            }
-            bytes += new.len();
-            if bytes > TEXT_LIMIT {
-                return Err(bad_request(
-                    "The requested context exceeds the response size limit",
                 ));
             }
             let offset = offset as u32;
@@ -364,6 +434,41 @@ impl Repository {
         }
         Ok(rows)
     }
+}
+
+fn read_context_lines(file: impl Read, start: u32, count: u32) -> Result<(Vec<String>, bool)> {
+    let mut reader = BufReader::new(file.take((CONTEXT_SCAN_LIMIT + 1) as u64));
+    let mut line = Vec::new();
+    let mut total = 0;
+    let mut bytes = 0;
+    let mut lines = Vec::new();
+    for number in 1..start.saturating_add(count) {
+        line.clear();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .map_err(crate::internal)?;
+        if read == 0 {
+            break;
+        }
+        total += read;
+        if total > CONTEXT_SCAN_LIMIT {
+            return Ok((lines, true));
+        }
+        let text = context_prefix(&line, false)?;
+        if number >= start {
+            let text = text
+                .strip_suffix('\n')
+                .map_or(text, |text| text.strip_suffix('\r').unwrap_or(text));
+            bytes += text.len();
+            if bytes > TEXT_LIMIT {
+                return Err(bad_request(
+                    "The requested context exceeds the response size limit",
+                ));
+            }
+            lines.push(text.to_owned());
+        }
+    }
+    Ok((lines, false))
 }
 
 fn context_prefix(data: &[u8], truncated: bool) -> Result<&str> {

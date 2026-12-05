@@ -2,14 +2,14 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use verre_agent_api::{
-    async_trait,
+    async_trait, output_speed,
     process::{Process, SpawnSpec, Stdout},
     AgentError, AgentOptions, EventSink, ItemDraft, Result, Session, SessionEvent, WireLog,
 };
@@ -61,6 +61,19 @@ struct State {
     speed: String,
     commands: Vec<SlashCommand>,
     usage: ThreadUsage,
+    request_sent_at: Option<Instant>,
+    request_timing: Option<RequestTiming>,
+}
+
+struct RequestTiming {
+    sent_at: Option<Instant>,
+    started_at: Instant,
+    start_tokens: u64,
+    tokens: u64,
+}
+
+fn main_lane(row: &Value) -> bool {
+    row["parent_tool_use_id"].is_null() && row["agent_id"].is_null()
 }
 
 struct Permission {
@@ -429,12 +442,16 @@ impl ClaudeSession {
                     }
                 }
                 Some("assistant" | "user") => {
+                    if row["type"] == "user" && main_lane(row) {
+                        state.request_sent_at = Some(Instant::now());
+                    }
                     state.match_prompt(row);
                     state
                         .timeline
                         .message(row, string(row, "parent_tool_use_id"), &mut events);
                 }
                 Some("stream_event") => {
+                    state.time_output(row, Instant::now(), &mut events);
                     state.match_prompt(row);
                     state.timeline.stream(row, &mut events);
                 }
@@ -543,6 +560,7 @@ impl Session for ClaudeSession {
                 ));
             }
             let active = state.timeline.turn.clone();
+            state.request_sent_at = Some(Instant::now());
             state.prompts.push_back(id.clone());
             let mut events = Vec::new();
             state.timeline.user(&id, content, &mut events);
@@ -1002,7 +1020,51 @@ impl State {
         }
     }
 
+    fn time_output(&mut self, row: &Value, now: Instant, events: &mut Vec<SessionEvent>) {
+        if !main_lane(row) {
+            return;
+        }
+        let event = &row["event"];
+        match string(event, "type") {
+            Some("message_start") if event["message"]["id"].as_str().is_some() => {
+                self.request_timing = Some(RequestTiming {
+                    sent_at: self.request_sent_at,
+                    started_at: now,
+                    start_tokens: event["message"]["usage"]["output_tokens"]
+                        .as_u64()
+                        .unwrap_or_default(),
+                    tokens: 0,
+                });
+            }
+            Some("message_delta") => {
+                if let (Some(timing), Some(tokens)) = (
+                    &mut self.request_timing,
+                    event["usage"]["output_tokens"].as_u64(),
+                ) {
+                    timing.tokens = tokens;
+                }
+            }
+            Some("message_stop") => {
+                let Some(timing) = self.request_timing.take() else {
+                    return;
+                };
+                self.request_sent_at = Some(now);
+                let first = (timing.tokens > timing.start_tokens).then_some(timing.started_at);
+                if !self.interrupted {
+                    if let Some(sample) =
+                        output_speed::sample(timing.tokens, timing.sent_at, first, now)
+                    {
+                        self.usage.output_speed = Some(sample);
+                        events.push(SessionEvent::Usage(self.usage.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn result(&mut self, row: &Value, events: &mut Vec<SessionEvent>) {
+        self.request_timing = None;
         let confirmed = !self.prompts.is_empty() && row["subtype"] == "success";
         if let Some(state) = row.get("fast_mode_state").filter(|state| state.is_string()) {
             let fast_before = self.fast_mode_report();

@@ -465,9 +465,20 @@ pub struct ThreadResult {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
+pub enum ThreadSendMode {
+    Queue,
+    Steer,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct ThreadSendParams {
     pub thread_id: String,
     pub content: Vec<ContentBlock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mode: Option<ThreadSendMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub client_message_id: Option<String>,
@@ -575,6 +586,14 @@ pub struct ThreadUpdateParams {
     pub title: Option<String>,
     pub archived: Option<bool>,
     pub pinned: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ThreadSetDeletedParams {
+    pub thread_id: String,
+    pub deleted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -858,6 +877,7 @@ pub struct GitReviewParams {
     pub cwd: String,
     pub path: String,
     pub old_path: Option<String>,
+    pub known_snapshot: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -953,6 +973,14 @@ pub struct NotifyParams {
 #[ts(export)]
 pub struct BadgeParams {
     pub count: u32,
+}
+
+/// Whether this connection's page is on screen.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PresenceParams {
+    pub visible: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]

@@ -69,7 +69,7 @@ export function ThreadView({ threadId }: { threadId: string }) {
     setFailure(null);
     actions.retain(threadId);
     actions.openThread(threadId).catch((error: unknown) => setFailure(error ?? true));
-    return () => actions.release(threadId);
+    return () => actions.release(threadId, true);
   }, [threadId, attempt]);
 
   const firstChild = useStore((s) => {
@@ -551,6 +551,7 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
       commands={commands}
       queue={thread.queue}
       onCancelQueued={(queueId) => void actions.cancelQueued(summary.id, queueId)}
+      onSteerQueued={(queueId) => actions.steerQueued(summary.id, queueId)}
       onOptionChange={(optionId, value) => {
         const option = thread.options.find((entry) => entry.id === optionId);
         void actions.setOption(summary.id, optionId, value).then((applied) => {
@@ -560,7 +561,7 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
           rememberAgentOption(summary.agentId, realProjectCwd, option, value, undefined, activeModel, bypassMemoryScope);
         });
       }}
-      onSubmit={async (content) => {
+      onSubmit={async (content, mode) => {
         const question = sideQuestion ? sideQuestionOf(content) : null;
         if (question !== null) {
           if (content.some((block) => block.type === "image")) throw new Error(t("side.textOnly"));
@@ -568,7 +569,7 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
           if (question) actions.askSide(summary.id, question);
           return;
         }
-        await actions.send(summary.id, content).catch((error: unknown) => {
+        await actions.send(summary.id, content, mode).catch((error: unknown) => {
           if (needsAuth(error)) setSignIn(true);
           throw error;
         });

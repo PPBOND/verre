@@ -1225,6 +1225,13 @@ mod tests {
         assert!(replaced.gaps.is_empty());
 
         let result = repo.clone().review("context.txt", None).await.unwrap();
+        let unchanged = repo
+            .clone()
+            .review_since("context.txt", None, Some(&result.snapshot))
+            .await
+            .unwrap();
+        assert!(unchanged.rows.is_empty() && unchanged.gaps.is_empty());
+        assert_eq!(unchanged.snapshot, result.snapshot);
         let request = GitReviewContextParams {
             cwd: cwd.to_string_lossy().into_owned(),
             path: "context.txt".into(),
@@ -1234,7 +1241,8 @@ mod tests {
             new_line: 20,
             count: 100,
         };
-        let context = repo.clone().review_context(&request).await.unwrap();
+        let cache = review::ContextCache::default();
+        let context = repo.clone().review_context(&request, &cache).await.unwrap();
         assert_eq!(context.len(), 100);
         assert_eq!(context[0].new_line, Some(20));
         assert_eq!(context[99].text, "context line 00119");
@@ -1243,12 +1251,12 @@ mod tests {
             new_line: 26_897,
             ..request.clone()
         };
-        let context = repo.clone().review_context(&deep).await.unwrap();
+        let context = repo.clone().review_context(&deep, &cache).await.unwrap();
         assert_eq!(context.len(), 100);
         assert_eq!(context[0].new_line, Some(26_897));
         assert_eq!(context[99].text, "context line 26996");
         fs::write(cwd.join("context.txt"), before).unwrap();
-        assert!(repo.review_context(&request).await.is_err());
+        assert!(repo.review_context(&request, &cache).await.is_err());
     }
 
     #[tokio::test]

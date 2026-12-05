@@ -47,6 +47,7 @@ export type { MentionKind } from "./bindings/MentionKind";
 export type { MentionTarget } from "./bindings/MentionTarget";
 export type { ThreadEvent } from "./bindings/ThreadEvent";
 export type { ThreadOpenResult } from "./bindings/ThreadOpenResult";
+export type { ThreadSendMode } from "./bindings/ThreadSendMode";
 export type { ThreadSource } from "./bindings/ThreadSource";
 export type { ThreadStatus } from "./bindings/ThreadStatus";
 export type { ThreadSummary } from "./bindings/ThreadSummary";

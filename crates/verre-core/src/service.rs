@@ -1,16 +1,16 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     future::Future,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use serde_json::Value;
-use tokio::sync::{broadcast, watch, Mutex, Notify};
+use tokio::sync::{Mutex, Notify, broadcast, watch};
 use verre_agent_api::{AgentError, Result, SessionRecord};
 use verre_proto::{rpc::*, *};
 
@@ -59,10 +59,17 @@ pub struct Core {
     pub(crate) store: Arc<Index>,
     pub(crate) sessions: Sessions,
     pub(crate) history_edits: tokio::sync::RwLock<()>,
+    git_context: review::ContextCache,
+    #[cfg(feature = "codex")]
+    pub(crate) codex_rollouts: RwLock<Option<crate::history::CodexRollouts>>,
     pub(crate) events: broadcast::Sender<Arc<ServerEvent>>,
     detection: RwLock<Detection>,
     detection_refresh: Mutex<()>,
     pub(crate) history_requested: Notify,
+    pub(crate) index_requested: Notify,
+    /// Bumped when the user asks for fresh history; watchers then also ask the agents themselves.
+    pub(crate) history_epoch: AtomicU64,
+    pub(crate) presence: crate::presence::Presence,
     pub(crate) project_refresh_requested: AtomicBool,
     shutting_down: AtomicBool,
     voice: VoiceManager,
@@ -88,16 +95,25 @@ impl Core {
         let language = watch::channel(window_language(&local_prefs)).0;
         let badge = watch::channel(0).0;
         match store.created_in_verre() {
-            Ok(ids) if !ids.is_empty() => {
-                if let Err(error) = home.change_state(|state| {
-                    for id in ids {
-                        state.threads.entry(id).or_default().created_here = true;
+            Ok(mut ids) => {
+                home.read_state(|state| {
+                    ids.retain(|id| {
+                        !state
+                            .threads
+                            .get(id)
+                            .is_some_and(|overlay| overlay.created_here)
+                    });
+                });
+                if !ids.is_empty() {
+                    if let Err(error) = home.change_state(|state| {
+                        for id in ids {
+                            state.threads.entry(id).or_default().created_here = true;
+                        }
+                    }) {
+                        home.log(&format!("Could not keep Verre session origins: {error}"));
                     }
-                }) {
-                    home.log(&format!("Could not keep Verre session origins: {error}"));
                 }
             }
-            Ok(_) => {}
             Err(error) => home.log(&format!("Could not read Verre session origins: {error}")),
         }
         if let Ok(voice_root) = home.voice_root() {
@@ -117,6 +133,9 @@ impl Core {
             store: Arc::new(store),
             sessions: Sessions::default(),
             history_edits: tokio::sync::RwLock::default(),
+            git_context: review::ContextCache::default(),
+            #[cfg(feature = "codex")]
+            codex_rollouts: RwLock::default(),
             events: broadcast::channel(1024).0,
             detection: RwLock::new(Detection {
                 external_rate_limits,
@@ -124,6 +143,9 @@ impl Core {
             }),
             detection_refresh: Mutex::new(()),
             history_requested: Notify::new(),
+            index_requested: Notify::new(),
+            history_epoch: AtomicU64::new(0),
+            presence: crate::presence::Presence::default(),
             project_refresh_requested: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             voice: VoiceManager::default(),
@@ -309,9 +331,16 @@ impl Core {
         params: &GitReviewParams,
         remote: bool,
     ) -> Result<GitReviewResult> {
-        let (mut result, key) = self
-            .git_review_snapshot(cwd, &params.path, params.old_path.as_deref(), remote)
+        let repo = self.git_review_repository(cwd, remote).await?;
+        let root = repo.root().to_owned();
+        let mut result = repo
+            .review_since(
+                &params.path,
+                params.old_path.as_deref(),
+                params.known_snapshot.as_deref(),
+            )
             .await?;
+        let key = review_key("git", &root, &result.path);
         let core = self.clone();
         result.notes = tokio::task::spawn_blocking(move || core.home.review_notes(&key))
             .await
@@ -354,7 +383,7 @@ impl Core {
     ) -> Result<Vec<GitReviewRow>> {
         self.git_review_repository(cwd, remote)
             .await?
-            .review_context(params)
+            .review_context(params, &self.git_context)
             .await
     }
 
@@ -541,7 +570,14 @@ impl Core {
     }
 
     pub(crate) fn request_history_refresh(&self) {
+        self.history_epoch.fetch_add(1, Ordering::AcqRel);
         self.history_requested.notify_waiters();
+    }
+
+    pub(crate) fn request_project_refresh(&self) {
+        self.project_refresh_requested
+            .store(true, Ordering::Release);
+        self.index_requested.notify_one();
     }
 
     pub fn registry(&self) -> Arc<Registry> {
@@ -588,7 +624,24 @@ impl Core {
         let _ = self.events.send(event);
     }
 
-    pub(crate) fn publish(&self, event: ServerEvent) {
+    pub(crate) fn publish(&self, mut event: ServerEvent) {
+        match &mut event {
+            ServerEvent::ThreadsUpserted { threads } => {
+                self.home.read_state(|state| {
+                    threads.retain(|thread| {
+                        !state
+                            .threads
+                            .get(&thread.id)
+                            .is_some_and(|overlay| overlay.deleted)
+                    });
+                });
+                if threads.is_empty() {
+                    return;
+                }
+            }
+            ServerEvent::ThreadCompleted { thread } if self.thread_deleted(&thread.id) => return,
+            _ => {}
+        }
         self.broadcast(Arc::new(event));
     }
 
@@ -1383,15 +1436,65 @@ impl Core {
                 .log(&format!("Could not save attached thread: {error}"));
         }
         if thread.cwd.is_some() {
-            self.project_refresh_requested
-                .store(true, Ordering::Release);
+            self.request_project_refresh();
         }
         self.publish(ServerEvent::ThreadsUpserted {
             threads: vec![overlaid],
         });
     }
 
+    pub(crate) fn thread_deleted(&self, id: &str) -> bool {
+        self.home
+            .read_state(|state| state.threads.get(id).is_some_and(|overlay| overlay.deleted))
+    }
+
+    pub(crate) fn check_thread_visible(&self, id: &str) -> Result<()> {
+        if self.thread_deleted(id) {
+            return Err(not_found("Unknown thread"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_thread_deleted(&self, params: ThreadSetDeletedParams) -> Result<()> {
+        let id = params.thread_id;
+        let thread = self
+            .store
+            .get(&id)?
+            .ok_or_else(|| not_found("Unknown thread"))?;
+        if params.deleted == self.thread_deleted(&id) {
+            return Ok(());
+        }
+        let thread = self.overlay_with_live(thread);
+        if params.deleted
+            && matches!(
+                thread.status,
+                ThreadStatus::Running | ThreadStatus::AwaitingInput
+            )
+        {
+            return Err(AgentError::new(
+                ErrorCode::Busy,
+                "Finish the active turn before deleting the conversation",
+            ));
+        }
+        self.home.change_state(|state| {
+            state.threads.entry(id.clone()).or_default().deleted = params.deleted;
+        })?;
+        let event = if params.deleted {
+            ServerEvent::ThreadsRemoved {
+                thread_ids: vec![id],
+            }
+        } else {
+            ServerEvent::ThreadsUpserted {
+                threads: vec![thread],
+            }
+        };
+        self.publish(event);
+        self.request_project_refresh();
+        Ok(())
+    }
+
     pub(crate) fn update_thread(&self, params: ThreadUpdateParams) -> Result<ThreadSummary> {
+        self.check_thread_visible(&params.thread_id)?;
         let existing = self.store.get(&params.thread_id)?;
         let actor = self.sessions.get(&params.thread_id);
         if existing.is_none() && actor.is_none() {
@@ -1419,8 +1522,7 @@ impl Core {
             }
         })?;
         if archive_changed {
-            self.project_refresh_requested
-                .store(true, Ordering::Release);
+            self.request_project_refresh();
         }
         if let Some(existing) = existing.as_ref().filter(|_| title_changed) {
             let title = self.overlay(existing.clone()).title;
@@ -1504,8 +1606,7 @@ impl Core {
         let archived_count = ids.len().try_into().unwrap_or(u32::MAX);
         let archived_thread_ids: Vec<String> = ids.iter().map(|thread| thread.id.clone()).collect();
         if archived_count != 0 {
-            self.project_refresh_requested
-                .store(true, Ordering::Release);
+            self.request_project_refresh();
             for threads in ids.chunks(32) {
                 let mut updates = Vec::new();
                 for thread in threads {
@@ -1553,8 +1654,7 @@ impl Core {
         if !cleared {
             return;
         }
-        self.project_refresh_requested
-            .store(true, Ordering::Release);
+        self.request_project_refresh();
         if let Some(actor) = self.sessions.get(thread_id) {
             actor.overlay_changed();
         } else if let Ok(Some(existing)) = self.store.get(thread_id) {
@@ -1609,6 +1709,7 @@ impl Core {
             .store
             .active_roots()?
             .into_iter()
+            .filter(|thread| !self.thread_deleted(&thread.id))
             .map(|thread| self.overlay_with_live(thread))
             .filter(|thread| {
                 matches!(
@@ -1639,8 +1740,8 @@ impl Core {
         agent: Option<&str>,
         parent: Option<&str>,
     ) -> Result<SearchResult> {
-        let hidden: Vec<_> = if params.include_hidden.unwrap_or(false) {
-            Vec::new()
+        let hidden: HashSet<_> = if params.include_hidden.unwrap_or(false) {
+            HashSet::new()
         } else {
             self.home.read_state(|state| {
                 state
@@ -1651,6 +1752,7 @@ impl Core {
                     .collect()
             })
         };
+        let mut project_visibility = HashMap::new();
         let mut hits = self.store.search(
             params.query.trim(),
             page_limit(params.limit, 50, 500),
@@ -1662,10 +1764,11 @@ impl Core {
             },
             |thread| {
                 hidden.is_empty()
-                    || thread
-                        .cwd
-                        .as_ref()
-                        .is_none_or(|cwd| !hidden.contains(&files::normalize(Path::new(cwd))))
+                    || thread.cwd.as_ref().is_none_or(|cwd| {
+                        *project_visibility
+                            .entry(cwd.clone())
+                            .or_insert_with(|| !hidden.contains(&files::normalize(Path::new(cwd))))
+                    })
             },
         )?;
         for hit in &mut hits {
@@ -1675,6 +1778,9 @@ impl Core {
     }
 
     pub fn indexed_thread(&self, id: &str) -> Result<Option<ThreadSummary>> {
+        if self.thread_deleted(id) {
+            return Ok(None);
+        }
         Ok(self
             .store
             .get(id)?
@@ -2481,6 +2587,82 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn deleted_thread_stays_hidden_after_reopen_and_can_be_restored() {
+        let root = tempfile::tempdir().unwrap();
+        let open_core = || {
+            let home = Home::open(root.path().join("verre"), root.path().into()).unwrap();
+            Core::new(home, Registry::default())
+        };
+        let core = open_core();
+        let thread = summary(
+            "codex",
+            SessionRecord {
+                native_id: "deleted".into(),
+                title: "Unique conversation".into(),
+                preview: None,
+                cwd: Some(root.path().into()),
+                created_at: None,
+                updated_at: 100,
+                source: ThreadSource::Cli,
+                origin: None,
+                model: None,
+                resumable: true,
+                parent_native_id: None,
+                internal: false,
+            },
+        );
+        core.store
+            .mark(&thread, None, "snapshot", &thread.title)
+            .unwrap();
+        core.set_thread_deleted(ThreadSetDeletedParams {
+            thread_id: thread.id.clone(),
+            deleted: true,
+        })
+        .unwrap();
+        drop(core);
+
+        let core = open_core();
+        let search = || {
+            core.search(SearchParams {
+                query: "Unique conversation".into(),
+                limit: None,
+                include_hidden: Some(true),
+                include_internal: Some(true),
+            })
+            .unwrap()
+            .hits
+        };
+        assert!(
+            core.threads(ThreadsListParams {
+                include_archived: Some(true),
+                ..Default::default()
+            })
+            .unwrap()
+            .threads
+            .is_empty()
+        );
+        assert!(core.projects().unwrap().is_empty());
+        assert!(search().is_empty());
+        assert_eq!(
+            core.open_thread(&thread.id, None).await.unwrap_err().code,
+            ErrorCode::NotFound
+        );
+        assert!(core.store.get(&thread.id).unwrap().is_some());
+
+        core.set_thread_deleted(ThreadSetDeletedParams {
+            thread_id: thread.id.clone(),
+            deleted: false,
+        })
+        .unwrap();
+        assert_eq!(
+            core.threads(Default::default()).unwrap().threads[0].id,
+            thread.id
+        );
+        assert_eq!(core.projects().unwrap()[0].thread_count, 1);
+        assert_eq!(search()[0].thread.id, thread.id);
+    }
+
     #[cfg(feature = "acp")]
     #[tokio::test]
     async fn settings_add_and_remove_custom_agents_without_restart() {
@@ -2550,10 +2732,12 @@ mod tests {
         for other in ["devin", "kiro"] {
             let mut options = vec![make_mode()];
             normalize_agent_options(other, &mut options);
-            assert!(options[0]
-                .choices
-                .iter()
-                .all(|choice| choice.value != "turbo"));
+            assert!(
+                options[0]
+                    .choices
+                    .iter()
+                    .all(|choice| choice.value != "turbo")
+            );
         }
     }
 
@@ -2606,11 +2790,12 @@ mod tests {
         assert_eq!(batch.archived_count, 1);
         assert_eq!(batch.archived_thread_ids, vec![initial.id.clone()]);
         assert!(core.overlay(initial.clone()).archived);
-        assert!(core
-            .threads(ThreadsListParams::default())
-            .unwrap()
-            .threads
-            .is_empty());
+        assert!(
+            core.threads(ThreadsListParams::default())
+                .unwrap()
+                .threads
+                .is_empty()
+        );
         let needle = || {
             core.search(verre_proto::rpc::SearchParams {
                 query: "needleword".into(),

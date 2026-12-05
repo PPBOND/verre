@@ -69,6 +69,7 @@ impl Agent for Fake {
                 resume: true,
                 list_sessions: true,
                 image_input: true,
+                mid_turn_input: true,
                 history_edit: self.history_edit_capabilities(),
                 side_question: true,
                 mention_targets: true,
@@ -450,6 +451,14 @@ impl Session for FakeSession {
 
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
         require_auth(&self.authenticated)?;
+        if content.iter().any(
+            |block| matches!(block, ContentBlock::Text { text } if text == "Reject queued steering"),
+        ) {
+            return Err(AgentError::new(ErrorCode::BadRequest, "Fake steering rejected"));
+        }
+        let finish = content.iter().any(
+            |block| matches!(block, ContentBlock::Text { text } if text == "Finish queue fixture turn"),
+        );
         let permission = content.iter().any(
             |block| matches!(block, ContentBlock::Text { text } if text == "Request approval before stop"),
         );
@@ -471,6 +480,10 @@ impl Session for FakeSession {
                 },
             );
             self.end(&format!("failed-{attempt}"), StopReason::Error);
+        }
+        if finish {
+            let attempt = self.prompts.lock().unwrap().len();
+            self.end(&format!("queue-end-{attempt}"), StopReason::EndTurn);
         }
         Ok(())
     }

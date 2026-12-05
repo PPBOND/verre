@@ -23,6 +23,8 @@ use crate::{
 #[derive(Default)]
 pub(super) struct Connection {
     pub(super) hello: bool,
+    /// Set on the socket's own connection, so `app.presence` knows which client it describes.
+    pub(super) presence: Option<u64>,
     subscriptions: HashMap<String, Subscription>,
 }
 
@@ -227,6 +229,14 @@ async fn call(
         }
         "projects.update" => output(core.update_project(parse(params)?)?),
         "threads.list" => output(core.threads(parse(params)?)?),
+        "threads.setDeleted" => {
+            let params = parse(params)?;
+            let core = core.clone();
+            tokio::task::spawn_blocking(move || core.set_thread_deleted(params))
+                .await
+                .map_err(internal)??;
+            empty()
+        }
         "threads.active" => output(core.active_threads()?),
         "threads.open" => {
             let params: ThreadOpenParams = parse(params)?;
@@ -241,8 +251,7 @@ async fn call(
         }
         "threads.items" => {
             let params: ThreadItemsParams = parse(params)?;
-            let thread = core.thread(&params.thread_id).await?;
-            output(thread.items(params.before, params.limit))
+            output(core.thread_page(params).await?)
         }
         "threads.find" => {
             let params: ThreadFindParams = parse(params)?;
@@ -251,7 +260,7 @@ async fn call(
                     matches: Vec::new(),
                 })
             } else {
-                output(core.thread(&params.thread_id).await?.find(&params.query))
+                output(core.find_in_thread(params).await?)
             }
         }
         "threads.start" => {
@@ -330,13 +339,13 @@ async fn call(
                         _ = stopping.wait_for(|stopping| *stopping) => {
                             Err(AgentError::new(ErrorCode::Busy, "Verre is shutting down"))
                         }
-                        result = thread.send(params.content, Some(key)) => result,
+                        result = thread.send(params.content, params.mode, Some(key)) => result,
                     }
                 })
                 .await
                 .map_err(internal)??
             } else {
-                thread.send(params.content, None).await?
+                thread.send(params.content, params.mode, None).await?
             };
             if sent {
                 core.wake_archived_thread(&params.thread_id);
@@ -347,7 +356,16 @@ async fn call(
             let params: ThreadQueueCancelParams = parse(params)?;
             core.thread(&params.thread_id)
                 .await?
-                .cancel_queued(&params.queue_id);
+                .cancel_queued(&params.queue_id)?;
+            empty()
+        }
+        "threads.steerQueued" => {
+            let params: ThreadQueueCancelParams = parse(params)?;
+            let thread = core.thread(&params.thread_id).await?;
+            // Finish updating the queue even if the requesting client disconnects.
+            tokio::spawn(async move { thread.steer_queued(&params.queue_id).await })
+                .await
+                .map_err(internal)??;
             empty()
         }
         "threads.interrupt" => {
@@ -399,7 +417,15 @@ async fn call(
             let params: ThreadRawParams = parse(params)?;
             output(core.thread(&params.thread_id).await?.raw(params)?)
         }
-        "search.threads" => output(core.search(parse(params)?)?),
+        "search.threads" => {
+            let params = parse(params)?;
+            let core = core.clone();
+            output(
+                tokio::task::spawn_blocking(move || core.search(params))
+                    .await
+                    .map_err(internal)??,
+            )
+        }
         "fs.list" => {
             let params: FsListParams = parse(params)?;
             let path = params
@@ -535,6 +561,13 @@ async fn call(
         "prefs.set" => {
             let params: Prefs = parse(params)?;
             core.prefs_set(client.device_key(), params.prefs)?;
+            empty()
+        }
+        "app.presence" => {
+            let params: PresenceParams = parse(params)?;
+            if let Some(id) = connection.presence {
+                core.set_presence(id, params.visible);
+            }
             empty()
         }
         "settings.update" => {

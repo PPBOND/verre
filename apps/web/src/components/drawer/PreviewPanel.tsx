@@ -7,7 +7,7 @@ import { basename, formatBytes } from "~/lib/format";
 import { cn, copyText } from "~/lib/utils";
 import { actions, useIsLocalDesktop } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
-import { useHighlighter } from "../chat/highlight";
+import { splitHighlighted, useHighlighter } from "../chat/highlight";
 import { ReviewMarkdown } from "../chat/Markdown";
 import { Button } from "../ui/button";
 import { Tip } from "../ui/overlay";
@@ -18,33 +18,9 @@ import { overlaps, ReviewCode, ReviewControls, ReviewGutter, ReviewLines, REVIEW
 
 const EXECUTABLE = /\.(?:exe|msi|dll|dmg|appimage|so|dylib|pkg|deb|rpm|iso)$/i;
 const HIGHLIGHT_LIMIT = 64 * 1024;
+const SELECTION_HIGHLIGHT = "verre-review-selection";
 
 type LoadState = { loading: true } | { loading: false; result: WorkspaceFileResult; error: null } | { loading: false; result: null; error: string };
-
-/** Splits highlight.js output into lines, closing and reopening spans that cross a line break. */
-function splitHighlighted(html: string) {
-  const lines: string[] = [];
-  const open: string[] = [];
-  let current = "";
-  let last = 0;
-  for (const match of html.matchAll(/<span[^>]*>|<\/span>|\n/g)) {
-    const index = match.index ?? 0;
-    current += html.slice(last, index);
-    last = index + match[0].length;
-    if (match[0] === "\n") {
-      lines.push(current + "</span>".repeat(open.length));
-      current = open.join("");
-    } else if (match[0] === "</span>") {
-      open.pop();
-      current += match[0];
-    } else {
-      open.push(match[0]);
-      current += match[0];
-    }
-  }
-  lines.push(current + html.slice(last));
-  return lines;
-}
 
 function dropTrailingEmpty(lines: string[]) {
   return lines.length > 1 && lines.at(-1) === "" ? lines.slice(0, -1) : lines;
@@ -100,21 +76,46 @@ function WorkspaceText({ result, cwd, path, line, language, mode, toSource }: {
   const lineJump = useMemo(() => line ? { index: line - 1, request: 0 } : undefined, [line]);
   useEffect(() => { setNoteJump(undefined); }, [line]);
   const markdown = mode === "preview" && content.language === "markdown";
+  const textRange = review.draft?.textRange;
+  const { cancel } = review;
+
+  useEffect(() => {
+    if (!textRange) return;
+    if (!markdown) {
+      cancel();
+      return;
+    }
+    if (typeof Highlight === "undefined" || !CSS.highlights) return;
+    CSS.highlights.set(SELECTION_HIGHLIGHT, new Highlight(textRange));
+    return () => { CSS.highlights.delete(SELECTION_HIGHLIGHT); };
+  }, [cancel, markdown, textRange]);
 
   function selectRenderedLines() {
     const selection = window.getSelection();
-    if (!selection || selection.isCollapsed || !selection.toString().trim()) return;
-    const block = (node: Node | null) => {
-      const element = node instanceof Element ? node : node?.parentElement;
-      const found = element?.closest<HTMLElement>("[data-review-start]");
-      return found && markdownArea.current?.contains(found) ? found : null;
-    };
-    const a = block(selection.anchorNode);
-    const b = block(selection.focusNode);
-    if (!a || !b) return;
-    const startLine = Math.min(Number(a.dataset.reviewStart), Number(b.dataset.reviewStart));
-    const endLine = Math.max(Number(a.dataset.reviewEnd), Number(b.dataset.reviewEnd));
-    review.edit({ side: "source", startLine, endLine }, b);
+    if (!selection?.rangeCount || selection.isCollapsed || !selection.toString().trim()) return;
+    const range = selection.getRangeAt(0);
+    const root = range.commonAncestorContainer;
+    if (!markdownArea.current?.contains(root)) return;
+    const text = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let startLine = Infinity;
+    let endLine = 0;
+    let anchor: HTMLElement | null = null;
+    for (let node = root.nodeType === Node.TEXT_NODE ? root : text.nextNode(); node; node = text.nextNode()) {
+      if (!range.intersectsNode(node) || node.parentElement?.closest("[data-review-ui]")) continue;
+      const selected = node.textContent?.slice(
+        node === range.startContainer ? range.startOffset : 0,
+        node === range.endContainer ? range.endOffset : undefined,
+      );
+      if (!selected?.trim()) continue;
+      const part = node.parentElement?.closest<HTMLElement>("[data-review-start]");
+      if (!part || !markdownArea.current.contains(part)) continue;
+      startLine = Math.min(startLine, Number(part.dataset.reviewStart));
+      endLine = Math.max(endLine, Number(part.dataset.reviewEnd));
+      anchor = part;
+    }
+    if (anchor && info && startLine > 0 && endLine <= info.lastLine) {
+      review.edit({ side: "source", startLine, endLine }, anchor, range.cloneRange());
+    }
   }
 
   return (
@@ -123,13 +124,13 @@ function WorkspaceText({ result, cwd, path, line, language, mode, toSource }: {
         toSource();
         setNoteJump((previous) => ({ index: note.startLine - 1, request: (previous?.request ?? 0) + 1 }));
       }} />
-      {markdown ? (
-        <div ref={markdownArea} className="min-h-0 flex-1 overflow-auto px-5 py-4 text-sm leading-relaxed" onMouseUp={selectRenderedLines}>
-          <ReviewMarkdown text={content.text} review={{
+      {content.language === "markdown" ? (
+        <div ref={markdownArea} hidden={!markdown} className="min-h-0 flex-1 overflow-auto px-5 py-4 text-sm leading-relaxed" onMouseUp={selectRenderedLines}>
+          <ReviewMarkdown text={content.text} visible={markdown} review={{
             page,
             wrap: (block, start, end, key) => {
               if (!info || !start || end > info.lastLine) return <div key={key}>{block}</div>;
-              const active = overlaps(review.active, "source", start, end);
+              const active = !textRange && overlaps(review.active, "source", start, end);
               const marked = review.saved.some((note) => note.snapshot === review.snapshot && overlaps(note, "source", start, end));
               return (
                 <div key={key} data-review-start={start} data-review-end={end}
@@ -148,7 +149,11 @@ function WorkspaceText({ result, cwd, path, line, language, mode, toSource }: {
             },
             footer: (pages) => {
               if (pages < 2) return null;
-              const go = (next: number) => { setPage(next); markdownArea.current?.scrollTo(0, 0); };
+              const go = (next: number) => {
+                if (textRange) cancel();
+                setPage(next);
+                markdownArea.current?.scrollTo(0, 0);
+              };
               return (
                 <div className="mt-4 flex items-center justify-between gap-2 border-t pt-2 text-xs text-muted-foreground">
                   <Button variant="ghost" size="xs" disabled={page === 0} onClick={() => go(page - 1)}>{t("files.previous")}</Button>
@@ -159,10 +164,11 @@ function WorkspaceText({ result, cwd, path, line, language, mode, toSource }: {
             },
           }} />
         </div>
-      ) : (
+      ) : null}
+      {!markdown ? (
         <SourceView text={content.text} language={language} line={noteJump ? noteJump.index + 1 : line}
           jump={noteJump ?? lineJump} area={review.area} lastLine={info?.lastLine ?? 0} review={review} />
-      )}
+      ) : null}
       {content.truncated ? (
         <p className="shrink-0 border-t bg-background/95 px-4 py-1.5 text-xs text-muted-foreground">{t("preview.truncated")}</p>
       ) : null}

@@ -1,10 +1,11 @@
-import { AlertTriangleIcon, FileIcon, ImagePlusIcon, PlusIcon, SlashIcon, SlidersHorizontalIcon, SparklesIcon, XIcon } from "lucide-react";
+import { AlertTriangleIcon, ArrowUpIcon, FileIcon, GaugeIcon, ImagePlusIcon, PlusIcon, SlashIcon, SlidersHorizontalIcon, SparklesIcon, XIcon } from "lucide-react";
 import { Fragment, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { client } from "~/api/client";
-import type { AgentInfo, ConfigOption, ContentBlock, MentionKind, MentionTarget, QueuedMessage, SlashCommand, ThreadUsage } from "~/api/types";
-import { useT } from "~/i18n";
+import type { AgentInfo, ConfigOption, ContentBlock, MentionKind, MentionTarget, QueuedMessage, SlashCommand, ThreadSendMode, ThreadUsage } from "~/api/types";
+import { htmlLangTag, useLang, useT } from "~/i18n";
 import { basename, formatTokens } from "~/lib/format";
 import { getDesktopChrome, listenFileDrops, pickSystemFiles } from "~/lib/desktopChrome";
+import { quoteBlock } from "~/lib/quote";
 import { cn } from "~/lib/utils";
 import { usePrefs } from "~/state/prefs";
 import { type DraftAttachment, actions, emptyDraft, nextAttachmentId, useStore } from "~/state/store";
@@ -15,6 +16,8 @@ import { Spinner } from "../ui/primitives";
 import { OptionPicker, composerControlClass, isDangerChoice } from "./OptionPicker";
 import { RateLimitBadge, type UsageTone, rateLimitSource, usageChipClass, usageValueClass } from "./RateLimits";
 import { VoiceButton } from "./VoiceButton";
+import { ComposerReplies } from "./ComposerReplies";
+import { ComposerSendButton } from "./ComposerSendButton";
 
 /** `@` offers files and the agent's own mention targets, such as Codex skills. */
 type Trigger = { kind: "mention" | "command"; query: string; start: number; end: number };
@@ -134,10 +137,11 @@ export interface ComposerProps {
   defaultOptions?: Record<string, string>;
   commands: SlashCommand[];
   onOptionChange: (optionId: string, value: string) => void;
-  onSubmit: (content: ContentBlock[]) => Promise<void>;
+  onSubmit: (content: ContentBlock[], mode: ThreadSendMode) => Promise<void>;
   onStop?: () => void;
   queue?: QueuedMessage[];
   onCancelQueued?: (queueId: string) => void;
+  onSteerQueued?: (queueId: string) => Promise<void>;
   running?: boolean;
   midTurnInput?: boolean;
   imageInput: boolean;
@@ -154,13 +158,14 @@ export interface ComposerProps {
 
 export function Composer(props: ComposerProps) {
   const t = useT();
-  const { text: draft, attachments, mentioned, reviews } = useStore((s) => s.drafts[props.draftKey] ?? emptyDraft);
+  const { text: draft, attachments, mentioned, reviews, replies } = useStore((s) => s.drafts[props.draftKey] ?? emptyDraft);
   const [trigger, setTrigger] = useState<Trigger | null>(null);
   const [highlightKey, setHighlightKey] = useState<string | null>(null);
   const [files, setFiles] = useState<{ cwd: string; paths: string[] }>({ cwd: "", paths: [] });
   const fileRequest = useRef(0);
   const [targets, setTargets] = useState<{ key: string; list: MentionTarget[] }>({ key: "", list: [] });
   const [sending, setSending] = useState(false);
+  const [steeringQueued, setSteeringQueued] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -409,34 +414,43 @@ export function Composer(props: ComposerProps) {
     }
   };
 
-  const hasContent = draft.trim().length > 0 || attachments.length > 0 || reviews.length > 0;
+  const hasContent = draft.trim().length > 0 || attachments.length > 0 || reviews.length > 0 || replies.length > 0;
   const canSend = hasContent && !props.readOnly && !props.sendBlocked && !sending;
   const unconfirmed = useStore((s) => !!s.unconfirmedDrafts[props.draftKey]);
+  const runningSendMode = usePrefs((s) => s.runningSendMode);
+  const canSteer = !!props.running && !!props.midTurnInput;
+  const defaultSendMode = canSteer ? runningSendMode : "queue";
+  const alternateSendMode = canSteer ? (defaultSendMode === "queue" ? "steer" : "queue") : null;
 
   const reviewLabel = (note: (typeof reviews)[number]) => {
     const end = note.startLine === note.endLine ? "" : `–${note.endLine}`;
     const side = note.side === "source" ? "" : ` · ${t(note.side === "old" ? "review.old" : "review.new")}`;
     return `${note.path}:${note.startLine}${end}${side}`;
   };
-  const submit = async () => {
+  const submit = async (mode: ThreadSendMode = defaultSendMode) => {
     if (!canSend) return;
     const text = draft;
     const content: ContentBlock[] = [];
-    const message = [text, ...reviews.map((note) => `${reviewLabel(note)}\n${note.text}`)].filter((part) => part.trim()).join("\n\n");
+    const message = [
+      ...replies.map((reply) => `${quoteBlock(reply.quote)}\n\n${reply.text}`),
+      text,
+      ...reviews.map((note) => `${reviewLabel(note)}\n${note.text}`),
+    ].filter((part) => part.trim()).join("\n\n");
     if (message) content.push({ type: "text", text: message });
     for (const image of attachments) content.push({ type: "image", mimeType: image.mimeType, data: image.data, uri: null });
     for (const path of mentioned) if (text.includes(`@${path}`)) content.push({ type: "file", path, name: basename(path) });
     setSending(true);
     try {
-      await props.onSubmit(content);
+      await props.onSubmit(content, mode);
       actions.updateDraft(props.draftKey, (current) => {
         const keptAttachments = current.attachments.filter((attachment) => !attachments.includes(attachment));
         const keptReviews = current.reviews.filter((note) => !reviews.includes(note));
+        const keptReplies = current.replies.filter((reply) => !replies.includes(reply));
         if (current.text === text) {
           if (voiceCaretRef.current?.draftKey === props.draftKey) {
             voiceCaretRef.current = { draftKey: props.draftKey, start: 0, end: 0 };
           }
-          return { text: "", attachments: keptAttachments, mentioned: [], reviews: keptReviews };
+          return { text: "", attachments: keptAttachments, mentioned: [], reviews: keptReviews, replies: keptReplies };
         }
         if (text && current.text.startsWith(text)) {
           const remainder = current.text.slice(text.length).replace(/^\s+/, "");
@@ -446,14 +460,24 @@ export function Composer(props: ComposerProps) {
             const end = Math.max(start, voiceCaretRef.current.end - removed);
             voiceCaretRef.current = { draftKey: props.draftKey, start, end };
           }
-          return { text: remainder, attachments: keptAttachments, mentioned: [], reviews: keptReviews };
+          return { text: remainder, attachments: keptAttachments, mentioned: [], reviews: keptReviews, replies: keptReplies };
         }
-        return { ...current, attachments: keptAttachments, reviews: keptReviews };
+        return { ...current, attachments: keptAttachments, reviews: keptReviews, replies: keptReplies };
       });
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
       setSending(false);
+    }
+  };
+
+  const steerQueued = async (queueId: string) => {
+    if (!props.onSteerQueued || steeringQueued) return;
+    setSteeringQueued(queueId);
+    try {
+      await props.onSteerQueued(queueId);
+    } finally {
+      setSteeringQueued(null);
     }
   };
 
@@ -466,6 +490,7 @@ export function Composer(props: ComposerProps) {
   const limits = useMemo(() => rateLimitSource(props.usage, props.agent), [props.usage, props.agent]);
   const contextVisible = showContext && !!contextUsed && contextUsed > 0 && !!contextWindow && contextWindow > 0;
   const limitsVisible = showLimits && limits.limits.length > 0;
+  const speed = props.usage?.outputSpeed;
   const canMention = Boolean(props.cwd) && !props.readOnly;
   const canCommand = props.commands.length > 0 && !props.readOnly;
 
@@ -517,10 +542,24 @@ export function Composer(props: ComposerProps) {
             >
               <span className="shrink-0 font-medium text-foreground/80">{t("composer.queued")}</span>
               <span className="min-w-0 flex-1 truncate">{queuedPreview(entry.content)}</span>
+              {props.running && props.midTurnInput && props.onSteerQueued ? (
+                <Tip label={t("composer.steer")}>
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={t("composer.steer")}
+                    disabled={steeringQueued !== null}
+                    onClick={() => void steerQueued(entry.id)}
+                  >
+                    {steeringQueued === entry.id ? <Spinner className="size-3.5" /> : <ArrowUpIcon />}
+                  </Button>
+                </Tip>
+              ) : null}
               {props.onCancelQueued ? (
                 <button
                   type="button"
                   aria-label={t("composer.cancelQueued")}
+                  disabled={steeringQueued === entry.id}
                   onClick={() => props.onCancelQueued?.(entry.id)}
                   className="inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground"
                 >
@@ -610,6 +649,7 @@ export function Composer(props: ComposerProps) {
             ))}
           </div>
         ) : null}
+        <ComposerReplies draftKey={props.draftKey} replies={replies} />
         {reviews.length ? (
           <ul data-composer-reviews className="mx-3 mt-2 max-h-32 space-y-1 overflow-auto">
             {reviews.map((note) => (
@@ -697,7 +737,8 @@ export function Composer(props: ComposerProps) {
             }
             if (event.key === "Enter" && !event.shiftKey) {
               event.preventDefault();
-              void submit();
+              const alternate = (event.ctrlKey || event.metaKey) ? alternateSendMode : null;
+              void submit(alternate ?? defaultSendMode);
             }
           }}
           className="block max-h-[calc(var(--verre-viewport-height,100dvh)*0.4)] min-h-[3.25rem] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-base leading-relaxed text-foreground outline-none placeholder:text-placeholder disabled:cursor-not-allowed sm:text-sm"
@@ -795,39 +836,39 @@ export function Composer(props: ComposerProps) {
               </Tip>
             ) : null}
             {!showStop || hasContent ? (
-              <Tip label={props.sendBlocked ?? (props.running ? (props.midTurnInput ? t("composer.steer") : t("composer.queue")) : t("composer.send"))}>
-                <button
-                  type="button"
-                  aria-label={t("composer.send")}
-                  disabled={!canSend}
-                  onClick={() => void submit()}
-                  className="relative flex size-9 shrink-0 items-center justify-center rounded-full bg-message-action text-message-action-foreground shadow-xs shadow-message-action/24 transition-all duration-150 enabled:cursor-pointer enabled:inset-shadow-[0_1px_rgb(255_255_255/16%)] enabled:hover:scale-105 enabled:hover:bg-message-action-hover disabled:bg-foreground/12 disabled:text-muted-foreground disabled:shadow-none sm:size-8"
-                >
-                  {sending ? (
-                    <Spinner className="size-3.5" />
-                  ) : (
-                    <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-                      <path d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
-                  )}
-                </button>
-              </Tip>
+              <ComposerSendButton running={props.running} defaultMode={defaultSendMode} alternateMode={alternateSendMode} disabled={!canSend}
+                sending={sending} blocked={props.sendBlocked} textarea={textareaRef} onSend={(mode) => void submit(mode)} />
             ) : null}
           </div>
         </div>
       </div>
-      {props.below || contextVisible || limitsVisible ? (
+      {props.below || contextVisible || limitsVisible || speed ? (
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-1 pt-1.5 text-muted-foreground">
           <div className="flex min-w-0 items-center gap-1">{props.below}</div>
-          {contextVisible || limitsVisible ? (
+          {contextVisible || limitsVisible || speed ? (
             <div className="ms-auto flex min-w-0 items-center gap-0.5">
               {contextVisible ? <ContextMeter used={contextUsed!} window={contextWindow!} /> : null}
+              {speed ? <OutputSpeedMeter speed={speed} /> : null}
               {limitsVisible ? <RateLimitBadge source={limits} /> : null}
             </div>
           ) : null}
         </div>
       ) : null}
     </div>
+  );
+}
+
+function OutputSpeedMeter({ speed }: { speed: NonNullable<ThreadUsage["outputSpeed"]> }) {
+  const t = useT();
+  const lang = useLang();
+  const rate = (speed.tokens * 1000 / speed.ms).toLocaleString(htmlLangTag(lang), { maximumFractionDigits: 1 });
+  return (
+    <Tip label={t(speed.approximate ? "composer.speedApprox" : "composer.speedStreamed")}>
+      <span role="img" tabIndex={0} aria-label={`${speed.approximate ? "≈" : ""}${rate} tok/s`} className={usageChipClass}>
+        <GaugeIcon className="size-3.5 shrink-0" aria-hidden />
+        <span className="whitespace-nowrap tabular-nums">{speed.approximate ? "≈" : ""}{rate} tok/s</span>
+      </span>
+    </Tip>
   );
 }
 

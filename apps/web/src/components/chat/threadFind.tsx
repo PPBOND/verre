@@ -210,12 +210,16 @@ export function ThreadFindBar({
   // Streaming changes items many times a second: refresh at most once a second instead of
   // restarting the search on every change.
   useEffect(() => {
-    if (resultKeyRef.current === null || refreshTimerRef.current) return;
-    refreshTimerRef.current = window.setTimeout(() => {
-      refreshTimerRef.current = 0;
-      setRefreshTick((tick) => tick + 1);
-    }, 1000);
-  }, [items]);
+    const refresh = () => {
+      if (resultKeyRef.current === null || refreshTimerRef.current) return;
+      refreshTimerRef.current = window.setTimeout(() => {
+        refreshTimerRef.current = 0;
+        setRefreshTick((tick) => tick + 1);
+      }, 1000);
+    };
+    refresh();
+    return subscribeThreadText(threadId, refresh);
+  }, [items, threadId]);
 
   useEffect(() => {
     const request = ++requestRef.current;
@@ -322,3 +326,4 @@ export function ThreadFindBar({
     </div>
   );
 }
+import { subscribeThreadText } from "~/state/liveText";

@@ -14,7 +14,7 @@ export interface DesktopChromeState {
 
 declare global {
   interface Window {
-    __VERRE_DESKTOP__?: { platform?: string; chrome?: string; maximized?: boolean; embeddedCore?: boolean };
+    __VERRE_DESKTOP__?: { platform?: string; chrome?: string; maximized?: boolean; embeddedCore?: boolean; background?: boolean };
     __TAURI_INTERNALS__?: {
       invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
       transformCallback?: (callback: (event: { payload: unknown }) => void, once?: boolean) => number;

@@ -1,5 +1,5 @@
 import { ChevronRightIcon, FileIcon, FolderIcon, SearchIcon, XIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { client } from "~/api/client";
 import type { FsEntry } from "~/api/types";
 import { useT } from "~/i18n";
@@ -15,7 +15,7 @@ import { PreviewPanel } from "./PreviewPanel";
 const ROW = "flex h-8 w-full min-w-0 items-center gap-2 rounded-md px-2 text-start text-xs outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 const FOLDER_PAGE = 200;
 
-function Directory({ cwd, path, openFile, name, activePath }: {
+const Directory = memo(function DirectoryTree({ cwd, path, openFile, name, activePath }: {
   cwd: string; path: string; openFile: (path: string) => void; name?: string; activePath?: string;
 }) {
   const t = useT();
@@ -59,7 +59,8 @@ function Directory({ cwd, path, openFile, name, activePath }: {
           ) : entries.length === 0 ? (
             <p className="px-2 py-2 text-xs text-muted-foreground">{t("files.empty")}</p>
           ) : entries.slice(0, limit).map((entry) => entry.isDir ? (
-            <Directory key={entry.path} cwd={cwd} path={entry.path} name={entry.name} openFile={openFile} activePath={activePath} />
+            <Directory key={entry.path} cwd={cwd} path={entry.path} name={entry.name} openFile={openFile}
+              activePath={activePath?.startsWith(`${entry.path}/`) ? activePath : undefined} />
           ) : (
             <button key={entry.path} type="button" title={entry.path}
               aria-current={activePath === entry.path ? "true" : undefined}
@@ -75,7 +76,7 @@ function Directory({ cwd, path, openFile, name, activePath }: {
       ) : null}
     </>
   );
-}
+});
 
 type SearchState = { query: string; paths: string[]; error?: string };
 
@@ -108,11 +109,11 @@ export function FilesPanel({ cwd, focus, file }: { cwd: string; focus: number; f
     return () => { current = false; window.clearTimeout(timer); };
   }, [cwd, term]);
 
-  const openFile = (path: string) => {
+  const openFile = useCallback((path: string) => {
     setQuery("");
     setActive(0);
     actions.openPreviewDrawer(cwd, path);
-  };
+  }, [cwd]);
   return (
     <div className="flex min-h-0 flex-1">
       {file ? (

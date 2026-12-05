@@ -30,6 +30,7 @@ import type {
   NotificationSettings,
   Pairing,
   Settings,
+  ThreadSendMode,
   VoiceSettings,
 } from "~/api/types";
 import type { RemoteSetParams } from "~/api/bindings/RemoteSetParams";
@@ -70,6 +71,7 @@ import {
   setHideDisabledAgentHistory,
   setLanguage,
   setPaperGrain,
+  setRunningSendMode,
   setSidebarActivityDays,
   setSidebarOrder,
   setTheme,
@@ -1273,6 +1275,7 @@ function SubTitle({ children, first }: { children: ReactNode; first?: boolean })
 
 function ThreadsSection() {
   const t = useT();
+  const runningSendMode = usePrefs((s) => s.runningSendMode);
   const showLimits = usePrefs((s) => s.composerShowLimits);
   const usageDisplay = usePrefs((s) => s.usageDisplay);
   const showContext = usePrefs((s) => s.composerShowContext);
@@ -1283,7 +1286,20 @@ function ThreadsSection() {
   return (
     <section>
       <SectionTitle title={t("settings.threads")} />
-      <SubTitle first>{t("settings.usageLimits")}</SubTitle>
+      <Group>
+        <Row label={t("settings.runningSend")} hint={t("settings.runningSendHint")}>
+          <Segmented<ThreadSendMode>
+            label={t("settings.runningSend")}
+            value={runningSendMode}
+            onChange={setRunningSendMode}
+            options={[
+              { value: "queue", label: t("composer.queue") },
+              { value: "steer", label: t("composer.steer") },
+            ]}
+          />
+        </Row>
+      </Group>
+      <SubTitle>{t("settings.usageLimits")}</SubTitle>
       <Group>
         <Row label={t("settings.composerShowLimits")} hint={t("settings.composerShowLimitsHint")}>
           <Segmented<"off" | UsageDisplay>

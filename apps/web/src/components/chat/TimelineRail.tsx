@@ -29,18 +29,19 @@ export function TimelineRail({ markers, onJump }: { markers: TimelineMarker[]; o
   const [preview, setPreview] = useState<number | null>(null);
   const dragging = useRef(false);
   const last = markers.length - 1;
-  const found = selected === null ? last : markers.findIndex((marker) => marker.id === selected);
-  const index = preview ?? (found < 0 ? last : found);
-  const current = markers[index];
   const paths = useMemo(() => {
     const turns: string[] = [];
     const approvals: string[] = [];
+    const positions = new Map<string, number>();
     markers.forEach((marker, index) => {
+      positions.set(marker.id, index);
       const y = markerY(index, markers.length);
       (marker.approval ? approvals : turns).push(`M${marker.approval ? 1 : 3} ${y}H9`);
     });
-    return { turns: turns.join(""), approvals: approvals.join("") };
+    return { turns: turns.join(""), approvals: approvals.join(""), positions };
   }, [markers]);
+  const index = preview ?? (selected === null ? last : paths.positions.get(selected) ?? last);
+  const current = markers[index];
 
   if (!current || last < 1) return null;
   const label = current.label || t(current.approval ? "thread.railApproval" : "thread.railTurn");

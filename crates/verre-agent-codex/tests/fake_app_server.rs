@@ -38,6 +38,8 @@ fn app_server() {
     let mut started = 0;
     let mut limit_reads = 0;
     let mut initialized = false;
+    let mut saved_archived = true;
+    let mut saved_resume_refused = false;
     let mut cwd = Value::Null;
     for line in io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -54,12 +56,14 @@ fn app_server() {
                 "serverRequest/resolved",
                 json!({"threadId": "thread-1", "requestId": "server-command"}),
             ));
-            send(event(
-                "item/commandExecution/outputDelta",
-                json!({
-                    "threadId": "thread-1", "turnId": "turn-1", "itemId": "command", "delta": "approved\n",
-                }),
-            ));
+            for delta in ["approved", "\n"] {
+                send(event(
+                    "item/commandExecution/outputDelta",
+                    json!({
+                        "threadId": "thread-1", "turnId": "turn-1", "itemId": "command", "delta": delta,
+                    }),
+                ));
+            }
             send(event(
                 "item/completed",
                 json!({"threadId": "thread-1", "turnId": "turn-1", "item":
@@ -311,7 +315,22 @@ fn app_server() {
                 assert_eq!(params["threadId"], "saved");
                 assert_eq!(params["excludeTurns"], true);
                 assert_eq!(params["initialTurnsPage"]["limit"], 1);
+                if saved_archived {
+                    assert!(!saved_resume_refused);
+                    saved_resume_refused = true;
+                    send(json!({"id": message["id"], "error": {
+                        "code": -32600,
+                        "message": "session saved is archived. Run `codex unarchive saved` to unarchive it first."
+                    }}));
+                    continue;
+                }
                 json!({"thread": {"id": "saved", "name": "Renamed", "status": {"type": "idle"}}})
+            }
+            "thread/unarchive" => {
+                assert_eq!(params, &json!({"threadId": "saved"}));
+                assert!(saved_archived && saved_resume_refused);
+                saved_archived = false;
+                json!({"thread": {"id": "saved"}})
             }
             "thread/fork" => {
                 assert_eq!(params["threadId"], "saved");
@@ -581,21 +600,31 @@ async fn test_adapter() {
         .await
         .unwrap();
     let mut running_output = false;
+    let mut output_delta = false;
     loop {
-        if let SessionEvent::Item(item) = recv(&mut events).await {
-            if let ItemKind::ToolCall(tool) = item.kind {
-                if tool.kind == ToolKind::Execute
-                    && matches!(&tool.content[0], ToolContent::Terminal { output, .. } if output == "approved\n")
-                {
+        match recv(&mut events).await {
+            SessionEvent::TextDelta { item_id, delta } if item_id == "command" => {
+                assert_eq!(delta, "\n");
+                output_delta = true;
+            }
+            SessionEvent::Item(item) => {
+                if let ItemKind::ToolCall(tool) = item.kind {
+                    if tool.kind != ToolKind::Execute {
+                        continue;
+                    }
                     if tool.status == ToolStatus::Completed {
+                        assert!(
+                            matches!(&tool.content[0], ToolContent::Terminal { output, .. } if output == "approved\n")
+                        );
                         break;
                     }
-                    running_output = true;
+                    running_output |= matches!(&tool.content[0], ToolContent::Terminal { output, .. } if output == "approved");
                 }
             }
+            _ => {}
         }
     }
-    assert!(running_output);
+    assert!(running_output && output_delta);
     let options = first.set_option("approvalPolicy", "never").await.unwrap();
     assert!(options
         .iter()

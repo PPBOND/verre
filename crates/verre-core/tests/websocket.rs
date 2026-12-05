@@ -548,6 +548,7 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
     let mut second = Client::connect(addr, &session, &origin).await;
     assert_eq!(first.call("app.hello", hello()).await["protocolVersion"], 1);
     second.call("app.hello", hello()).await;
+    first.call("app.presence", json!({"visible": true})).await;
     assert_eq!(first.call("app.ping", json!({})).await, json!({}));
     let agents = first.call("agents.list", json!({})).await;
     assert_eq!(agents["agents"][0]["id"], "fake");
@@ -1266,6 +1267,7 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
         first.call("threads.raw", json!({"threadId": id})).await["entries"],
         json!([])
     );
+    exercise_send_modes(&fake, &mut first, &mut second, id).await;
 
     let page = first
         .call("threads.list", json!({"sources": ["cli"], "limit": 1}))
@@ -1600,6 +1602,72 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
     assert_eq!(fake.option_reads.load(Ordering::Relaxed), 1);
     stop.send(()).unwrap();
     serving.await.unwrap().unwrap();
+}
+
+async fn exercise_send_modes(fake: &Fake, first: &mut Client, second: &mut Client, id: &str) {
+    let before = fake.prompts.lock().unwrap().len();
+    let send = |mode, text| {
+        json!({
+            "threadId": id,
+            "content": [{"type": "text", "text": text}],
+            "mode": mode,
+        })
+    };
+    for text in [
+        "First queued",
+        "Promote this",
+        "Reject queued steering",
+        "Last queued",
+    ] {
+        first.call("threads.send", send("queue", text)).await;
+    }
+    let snapshot = second.call("threads.open", json!({"threadId": id})).await;
+    let queue = snapshot["queue"].as_array().unwrap();
+    assert_eq!(queue.len(), 4);
+    assert_eq!(fake.prompts.lock().unwrap().len(), before);
+    let promoted = json!({"threadId": id, "queueId": queue[1]["id"]});
+    let rejected = json!({"threadId": id, "queueId": queue[2]["id"]});
+    assert_eq!(
+        second
+            .request("threads.steerQueued", rejected.clone())
+            .await["error"]["code"],
+        "bad_request"
+    );
+    assert_eq!(
+        second.call("threads.open", json!({"threadId": id})).await["queue"],
+        json!(queue)
+    );
+    tokio::join!(
+        first.call("threads.steerQueued", promoted.clone()),
+        second.call("threads.steerQueued", promoted),
+    );
+    let snapshot = second.call("threads.open", json!({"threadId": id})).await;
+    assert_eq!(snapshot["queue"], json!([queue[0], queue[2], queue[3]]));
+    assert_eq!(fake.prompts.lock().unwrap().len(), before + 1);
+    first.call("threads.cancelQueued", rejected).await;
+    first
+        .call("threads.send", send("steer", "Finish queue fixture turn"))
+        .await;
+    second
+        .until_event(id, |event| {
+            event["item"]["content"][0]["text"] == "First queued"
+        })
+        .await;
+    let snapshot = second.call("threads.open", json!({"threadId": id})).await;
+    assert_eq!(snapshot["queue"], json!([queue[3]]));
+    let received = serde_json::to_value(&fake.prompts.lock().unwrap()[before..]).unwrap();
+    assert_eq!(
+        received,
+        json!([
+            [{"type":"text", "text":"Promote this"}],
+            [{"type":"text", "text":"Finish queue fixture turn"}],
+            [{"type":"text", "text":"First queued"}],
+        ])
+    );
+    first
+        .call("threads.interrupt", json!({"threadId": id}))
+        .await;
+    println!("Queue ordering, rejection retention and deduplicated steering passed");
 }
 
 fn hello() -> Value {

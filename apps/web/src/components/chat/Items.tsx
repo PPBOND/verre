@@ -11,7 +11,6 @@ import {
   FilePenIcon,
   FileTextIcon,
   FolderInputIcon,
-  GaugeIcon,
   GitForkIcon,
   GlobeIcon,
   HistoryIcon,
@@ -38,7 +37,7 @@ import { Button } from "../ui/button";
 import { Tip } from "../ui/overlay";
 import { Kbd, Spinner } from "../ui/primitives";
 import { ChildOutcome, exitCodeOf } from "./ChildOutcome";
-import { Markdown } from "./Markdown";
+import { Markdown, StreamingMarkdown } from "./Markdown";
 import { useUnobservedBefore } from "./threadContext";
 import { useFindReveal } from "./threadFind";
 import { DiffBlock, JsonBlock, TerminalBlock, TextBlock, diffStats } from "./ToolDetails";
@@ -197,10 +196,12 @@ export const UserMessage = memo(function UserMessage({
   );
 });
 
-export const AgentMessage = memo(function AgentMessage({ item }: { item: ItemOf<"agent_message"> }) {
+export const AgentMessage = memo(function AgentMessage({ item, source }: { item: ItemOf<"agent_message">; source: object }) {
   return (
-    <div data-find-text className="min-w-0 px-0.5 text-sm leading-relaxed text-foreground">
-      {item.text ? <Markdown text={item.text} className={item.streaming ? "streaming" : undefined} /> : null}
+    <div data-find-text data-agent-passage className="min-w-0 px-0.5 text-sm leading-relaxed text-foreground">
+      {item.text ? (item.streaming
+        ? <StreamingMarkdown text={item.text} source={source} className="streaming" />
+        : <Markdown text={item.text} />) : null}
       {item.streaming && !item.text ? <span className="inline-block h-3.5 w-1.5 animate-pulse rounded-[1px] bg-foreground/55" /> : null}
     </div>
   );
@@ -226,12 +227,12 @@ function reasoningPreview(text: string, streaming: boolean) {
   return start > 0 && last.length < 12 ? paragraph.slice(previous).trim() : last;
 }
 
-export const Reasoning = memo(function Reasoning({ item }: { item: ItemOf<"reasoning"> }) {
+export const Reasoning = memo(function Reasoning({ item, source }: { item: ItemOf<"reasoning">; source: object }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const detailsRef = useRef<HTMLDivElement>(null);
   const following = useRef(true);
-  const preview = reasoningPreview(item.text, item.streaming);
+  const preview = reasoningPreview(item.streaming ? item.text.slice(-4096) : item.text, item.streaming);
   useLayoutEffect(() => {
     const details = detailsRef.current;
     if (details && item.streaming && following.current) details.scrollTop = details.scrollHeight;
@@ -267,7 +268,9 @@ export const Reasoning = memo(function Reasoning({ item }: { item: ItemOf<"reaso
           }}
           className="max-h-96 overflow-auto text-sm text-muted-foreground"
         >
-          <Markdown text={item.text} />
+          <div data-agent-passage>
+            {item.streaming ? <StreamingMarkdown text={item.text} source={source} /> : <Markdown text={item.text} />}
+          </div>
         </WorkLogDetails>
       ) : null}
     </WorkLogRow>
@@ -597,7 +600,7 @@ export const NoticeRow = memo(function NoticeRow({ item }: { item: ItemOf<"notic
   );
 });
 
-function CopyAnswerButton({ answerText }: { answerText: string }) {
+function CopyAnswerButton({ readAnswer }: { readAnswer: () => string }) {
   const t = useT();
   const [copied, setCopied] = useState(false);
   return (
@@ -607,7 +610,7 @@ function CopyAnswerButton({ answerText }: { answerText: string }) {
         variant="ghost-muted"
         aria-label={t("item.copyAnswer")}
         onClick={() => {
-          void copyText(answerText).then(() => {
+          void copyText(readAnswer()).then(() => {
             setCopied(true);
             setTimeout(() => setCopied(false), 1200);
           });
@@ -620,11 +623,11 @@ function CopyAnswerButton({ answerText }: { answerText: string }) {
 }
 
 /** Copy for an answer whose native history recorded no turn end. */
-export const AnswerFooter = memo(function AnswerFooter({ answerText }: { answerText: string }) {
+export const AnswerFooter = memo(function AnswerFooter({ readAnswer }: { readAnswer: () => string }) {
   return (
     <div className="group/turn-footer flex items-center gap-2 px-0.5 pt-0.5 text-[11px] text-muted-foreground/75">
       <div className="flex items-center gap-0.5 opacity-60 transition-opacity hover:opacity-100 focus-within:opacity-100 group-hover/turn-footer:opacity-100 pointer-coarse:opacity-100">
-        <CopyAnswerButton answerText={answerText} />
+        <CopyAnswerButton readAnswer={readAnswer} />
       </div>
     </div>
   );
@@ -632,32 +635,26 @@ export const AnswerFooter = memo(function AnswerFooter({ answerText }: { answerT
 
 export const TurnEnd = memo(function TurnEnd({
   item,
-  answerText,
+  readAnswer,
   isLast,
   onFork,
   forkLabel,
 }: {
   item: ItemOf<"turn_end">;
-  answerText?: string;
+  readAnswer?: () => string;
   isLast?: boolean;
   onFork?: () => void;
   forkLabel?: string;
 }) {
   const t = useT();
   const forkText = forkLabel ?? t("item.forkFromHere");
-  const lang = useLang();
   const stopLabel = item.stopReason !== "end_turn" ? t(`item.stop.${item.stopReason}`) : null;
   const duration = item.durationMs != null ? t("item.turnEnd", { duration: formatDuration(item.durationMs) }) : null;
   const tokens =
     item.usage && (item.usage.input != null || item.usage.output != null)
       ? t("item.turnTokens", { input: formatTokens(item.usage.input), output: formatTokens(item.usage.output) })
       : null;
-  const output = item.usage?.output ?? 0;
-  const elapsed = item.durationMs ?? 0;
-  const speed = output >= 50 && elapsed >= 500
-    ? `≈${(output * 1000 / elapsed).toLocaleString(htmlLangTag(lang), { maximumFractionDigits: 1 })} tok/s`
-    : null;
-  const hasCopy = !!answerText?.trim();
+  const hasCopy = !!readAnswer;
   if (!stopLabel && !duration && !tokens && !hasCopy && !onFork) return null;
 
   const meta = duration ?? tokens;
@@ -675,7 +672,7 @@ export const TurnEnd = memo(function TurnEnd({
             isLast ? "opacity-75" : "opacity-60",
           )}
         >
-          {hasCopy ? <CopyAnswerButton answerText={answerText!} /> : null}
+          {readAnswer ? <CopyAnswerButton readAnswer={readAnswer} /> : null}
           {onFork ? (
             <Tip label={forkText}>
               <Button size="icon-xs" variant="ghost-muted" aria-label={forkText} onClick={onFork}>
@@ -693,14 +690,6 @@ export const TurnEnd = memo(function TurnEnd({
         ) : (
           <span className="select-none">{meta}</span>
         )
-      ) : null}
-      {speed ? (
-        <Tip label={t("item.turnSpeed")}>
-          <span className="inline-flex shrink-0 cursor-default select-none items-center gap-1">
-            <GaugeIcon className="size-3.5" aria-hidden />
-            {speed}
-          </span>
-        </Tip>
       ) : null}
     </div>
   );

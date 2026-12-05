@@ -1,11 +1,12 @@
 import { ArrowLeftIcon, CornerDownRightIcon, ExternalLinkIcon, XIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useT } from "~/i18n";
 import { relativeTime } from "~/lib/format";
 import { cn } from "~/lib/utils";
 import { DRAWER_MIN, clampDrawerWidth, setDrawerWidth, usePrefs } from "~/state/prefs";
 import { actions, useStore } from "~/state/store";
 import { AgentIcon } from "./AgentIcon";
+import { PaneResizeHandle } from "./PaneResizeHandle";
 import { ChildOutcome, callOfChild } from "./chat/ChildOutcome";
 import { Timeline } from "./chat/Timeline";
 import { ChangesPanel } from "./drawer/ChangesPanel";
@@ -31,58 +32,24 @@ export function RightDrawer({ threadId }: { threadId: string }) {
   const drawer = useStore((s) => s.rightDrawer);
   const saved = usePrefs((s) => s.drawerWidth);
   const desktop = useMediaQuery("(min-width: 48rem)");
-  const [dragWidth, setDragWidth] = useState<number | null>(null);
-  const drag = useRef<{ x: number; width: number } | null>(null);
-  const t = useT();
   if (!drawer) return null;
 
   const extraWidth = drawer.kind === "files" && drawer.file ? FILE_TREE_WIDTH : 0;
-  const width = Math.min((dragWidth ?? saved) + extraWidth, maxWidth());
-  const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    event.currentTarget.setPointerCapture(event.pointerId);
-    drag.current = { x: event.clientX, width: width - extraWidth };
-    setDragWidth(width - extraWidth);
-  };
-  const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-    const start = drag.current;
-    if (!start) return;
-    setDragWidth(Math.min(maxWidth() - extraWidth, clampDrawerWidth(start.width + start.x - event.clientX)));
-  };
-  const onPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (!drag.current) return;
-    drag.current = null;
-    event.currentTarget.releasePointerCapture(event.pointerId);
-    if (dragWidth !== null) setDrawerWidth(dragWidth);
-    setDragWidth(null);
-  };
 
   return (
     <>
       <div className="fixed inset-0 z-40 bg-black/40 md:hidden" aria-hidden onClick={actions.closeDrawer} />
       <aside
         data-right-drawer={drawer.kind === "files" && drawer.file ? "preview" : drawer.kind}
-        style={desktop ? { width } : undefined}
-        className={cn(
-          "fixed inset-y-0 right-0 z-40 flex min-h-0 w-[min(100vw,32rem)] animate-drawer-in flex-col border-l bg-background pt-[env(safe-area-inset-top)] shadow-xl md:relative md:inset-auto md:z-auto md:shrink-0 md:pt-0 md:shadow-none",
-          dragWidth === null && !extraWidth && "md:transition-[width] md:duration-200 md:ease-(--ease-drawer)",
-          dragWidth !== null && "select-none",
-        )}
+        style={desktop ? { width: saved + extraWidth, maxWidth: `max(${DRAWER_MIN}px, ${MAX_VIEWPORT_SHARE * 100}vw)` } : undefined}
+        className="fixed inset-y-0 right-0 z-40 flex min-h-0 w-[min(100vw,32rem)] animate-drawer-in flex-col border-l bg-background pt-[env(safe-area-inset-top)] shadow-xl md:relative md:inset-auto md:z-auto md:shrink-0 md:pt-0 md:shadow-none"
       >
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label={t("drawer.resize")}
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp}
-          onPointerCancel={onPointerUp}
-          onDoubleClick={() => setDrawerWidth(480)}
-          className={cn(
-            "absolute inset-y-0 -left-0.5 z-10 hidden w-1 cursor-col-resize transition-colors hover:bg-ring/40 md:block",
-            dragWidth !== null && "bg-ring/50",
-          )}
+        <PaneResizeHandle
+          side="right"
+          className="-left-0.5 z-10 w-1"
+          resolveWidth={(width) => Math.min(maxWidth(), clampDrawerWidth(width - extraWidth) + extraWidth)}
+          onResize={(width) => setDrawerWidth(width - extraWidth)}
+          onReset={() => setDrawerWidth(480)}
         />
         {drawer.kind === "raw" ? (
           <RawLogPanel threadId={threadId} />

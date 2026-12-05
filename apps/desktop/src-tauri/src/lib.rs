@@ -2,6 +2,8 @@ mod autostart;
 mod core;
 mod fonts;
 mod updater;
+#[cfg(target_os = "windows")]
+mod webview_memory;
 
 use std::error::Error;
 use std::ffi::OsStr;
@@ -298,6 +300,7 @@ fn core_window(
     {
         watch_window_maximized(&window);
         allow_loopback_microphone(&window, allowed_mic_origin);
+        webview_memory::install(&window);
     }
     if let Some(mut theme) = handle.theme_rx {
         let window = window.clone();
@@ -456,7 +459,10 @@ fn watch_window_close(window: &WebviewWindow, core: Weak<Core>) {
         if let WindowEvent::CloseRequested { api, .. } = event {
             if core.upgrade().is_some_and(|core| core.home.close_to_tray()) {
                 api.prevent_close();
-                let _ = w.hide();
+                if w.hide().is_ok() {
+                    #[cfg(target_os = "windows")]
+                    webview_memory::set_background(&w, true);
+                }
             }
         }
     });
@@ -799,6 +805,8 @@ fn build_tray(
 
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        #[cfg(target_os = "windows")]
+        webview_memory::set_background(&window, false);
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();

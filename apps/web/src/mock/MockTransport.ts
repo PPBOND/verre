@@ -5,6 +5,7 @@ import type {
   Item,
   ItemOf,
   Project,
+  QueuedMessage,
   RawEntry,
   ReviewNote,
   ServerEvent,
@@ -60,7 +61,7 @@ const MOCK_NEW_FILE = `export function ChangesPanel() {
 }
 `;
 
-type Run = { cancelled: boolean; resolveRequest?: (optionId: string) => void };
+type Run = { turnId: string; cancelled: boolean; resolveRequest?: (optionId: string) => void };
 
 const MOCK_VOICE_MODELS: Omit<VoiceModelInfo, "installed" | "installedBytes" | "active">[] = [
   { id: "sense-voice", name: "SenseVoice-Small + Punctuation", description: "", downloadBytes: 227_720_639, nativePunctuation: false },
@@ -125,6 +126,7 @@ export class MockTransport implements Transport {
   private statusListeners = new Set<StatusListener>();
   private current: ConnectionStatus = "closed";
   private threads = new Map<string, MockThread>();
+  private deletedThreads = new Map<string, MockThread>();
   private seq = new Map<string, number>();
   private opened = new Set<string>();
   private agents: AgentInfo[] = structuredClone(agentFixtures);
@@ -137,6 +139,7 @@ export class MockTransport implements Transport {
   );
   private nextOrdinal = new Map<string, number>();
   private runs = new Map<string, Run>();
+  private queues = new Map<string, QueuedMessage[]>();
   private counter = 0;
   private voiceInstalled = new Set<string>();
   private prepared = new Set<string>();
@@ -259,10 +262,28 @@ export class MockTransport implements Transport {
     this.raw(thread, "received", JSON.stringify({ method: "item/completed", params: { item: { type: item.type, text: item.text } } }));
   }
 
+  private setQueue(threadId: string, messages: QueuedMessage[]) {
+    if (messages.length) this.queues.set(threadId, messages);
+    else this.queues.delete(threadId);
+    this.threadEvent(threadId, { type: "queue", messages });
+  }
+
+  private drainQueue(thread: MockThread) {
+    const [next, ...rest] = this.queues.get(thread.summary.id) ?? [];
+    if (!next) return;
+    this.setQueue(thread.summary.id, rest);
+    void this.runTurn(thread, next.content);
+  }
+
+  private canSteer(thread: MockThread) {
+    return thread.summary.status === "running" && this.agents.some((agent) =>
+      agent.id === thread.summary.agentId && agent.capabilities.midTurnInput);
+  }
+
   private async runTurn(thread: MockThread, content: ContentBlock[]) {
-    const run: Run = { cancelled: false };
-    this.runs.set(thread.summary.id, run);
     const turnId = `turn-${++this.counter}`;
+    const run: Run = { turnId, cancelled: false };
+    this.runs.set(thread.summary.id, run);
     const started = Date.now();
     const prompt = content
       .map((block) => (block.type === "text" ? block.text : block.type === "file" ? `@${block.path}` : "[image]"))
@@ -278,6 +299,7 @@ export class MockTransport implements Transport {
       this.updateSummary(thread, { status: "idle" });
       if (stopReason === "end_turn") this.emit({ event: "thread.completed", data: { thread: thread.summary } });
       this.runs.delete(thread.summary.id);
+      this.drainQueue(thread);
     };
 
     await sleep(300);
@@ -522,6 +544,7 @@ export class MockTransport implements Transport {
     this.addItem(thread, { ...this.base(thread, turnId), type: "turn_end", stopReason: "end_turn", usage: null, durationMs: 4200 });
     this.updateSummary(thread, { status: "idle" });
     this.emit({ event: "thread.completed", data: { thread: thread.summary } });
+    this.drainQueue(thread);
     return {};
   }
 
@@ -695,7 +718,7 @@ export class MockTransport implements Transport {
         options: thread.options,
         commands: thread.commands,
         usage: thread.usage,
-        queue: [],
+        queue: this.queues.get(params.threadId) ?? [],
       };
     },
     "threads.close": (params) => {
@@ -721,16 +744,41 @@ export class MockTransport implements Transport {
     "threads.send": (params) => {
       const thread = this.thread(params.threadId);
       if (!thread.summary.resumable) throw new RpcFailure("not_resumable", "This session is read-only history");
-      if (this.runs.has(params.threadId)) throw new RpcFailure("busy", "A turn is already running");
-      setTimeout(() => void this.runTurn(thread, params.content), 10);
+      const run = this.runs.get(params.threadId);
+      const active = !!run || thread.summary.status === "awaiting_input" || thread.summary.status === "running";
+      const queue = this.queues.get(params.threadId) ?? [];
+      if (run && params.mode !== "queue" && this.canSteer(thread) && (params.mode === "steer" || !queue.length)) {
+        this.addItem(thread, { ...this.base(thread, run.turnId), type: "user_message", content: params.content });
+      } else if (active || queue.length) {
+        if (queue.length >= 32) throw new RpcFailure("busy", "Thread input queue is full");
+        this.setQueue(params.threadId, [...queue, { id: `q:${++this.counter}`, content: params.content }]);
+      } else {
+        void this.runTurn(thread, params.content);
+      }
       return {};
     },
-    "threads.cancelQueued": () => ({}),
+    "threads.cancelQueued": (params) => {
+      const messages = this.queues.get(params.threadId) ?? [];
+      this.setQueue(params.threadId, messages.filter((item) => item.id !== params.queueId));
+      return {};
+    },
+    "threads.steerQueued": (params) => {
+      const messages = this.queues.get(params.threadId) ?? [];
+      const item = messages.find((entry) => entry.id === params.queueId);
+      if (!item) return {};
+      const thread = this.thread(params.threadId);
+      const run = this.runs.get(params.threadId);
+      if (!run || !this.canSteer(thread)) throw new RpcFailure("busy", "The current turn cannot receive this message. It remains queued.");
+      this.addItem(thread, { ...this.base(thread, run.turnId), type: "user_message", content: item.content });
+      this.setQueue(params.threadId, messages.filter((entry) => entry !== item));
+      return {};
+    },
     "threads.fork": (params) => {
       const source = this.thread(params.threadId);
       return { thread: source.summary };
     },
     "threads.interrupt": (params) => {
+      if (this.queues.has(params.threadId)) this.setQueue(params.threadId, []);
       const run = this.runs.get(params.threadId);
       if (run) {
         run.cancelled = true;
@@ -761,6 +809,27 @@ export class MockTransport implements Transport {
       this.threadEvent(params.threadId, { type: "summary", thread: thread.summary });
       this.emit({ event: "threads.upserted", data: { threads: [thread.summary] } });
       return { thread: thread.summary };
+    },
+    "threads.setDeleted": ({ threadId, deleted }) => {
+      if (deleted) {
+        if (this.deletedThreads.has(threadId)) return {};
+        const thread = this.thread(threadId);
+        if (thread.summary.status === "running" || thread.summary.status === "awaiting_input")
+          throw new RpcFailure("busy", "Finish the active turn before deleting the conversation");
+        this.threads.delete(threadId);
+        this.deletedThreads.set(threadId, thread);
+        this.emit({ event: "threads.removed", data: { threadIds: [threadId] } });
+      } else {
+        const thread = this.deletedThreads.get(threadId);
+        if (thread) {
+          this.deletedThreads.delete(threadId);
+          this.threads.set(threadId, thread);
+          this.emit({ event: "threads.upserted", data: { threads: [thread.summary] } });
+        } else {
+          this.thread(threadId);
+        }
+      }
+      return {};
     },
     "projects.archiveThreads": (params) => {
       const threads = [...this.threads.values()].filter(({ summary }) =>
@@ -901,6 +970,7 @@ export class MockTransport implements Transport {
     "app.ping": () => ({}),
     "app.notify": () => ({}),
     "app.setBadge": () => ({}),
+    "app.presence": () => ({}),
     "app.checkUpdate": () =>
       new URLSearchParams(location.search).has("update")
         ? {

@@ -43,8 +43,10 @@ tar = "0.4"
 bzip2-rs = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["stream", "multipart", "json", "native-tls"] }
 memchr = "2.8.3"
+arc-swap = "1.7.1"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tokio-tungstenite = "0.29"
 
 [[test]]

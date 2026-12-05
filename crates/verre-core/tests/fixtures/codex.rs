@@ -91,6 +91,42 @@ pub async fn exercise() {
         .unwrap()
         .contains("Codex thread/revert"));
 
+    let send = |text: &str, mode: &str| json!({"threadId": THREAD_ID, "mode": mode, "content": [{"type":"text","text":text}]});
+    client
+        .call("threads.send", send("Hold queue fixture turn", "queue"))
+        .await;
+    client
+        .call("threads.send", send("Reject queued steering", "queue"))
+        .await;
+    let pending = observer.call("threads.open", thread.clone()).await;
+    let queued = &pending["queue"][0];
+    let request = json!({"threadId": THREAD_ID, "queueId": queued["id"]});
+    let failed = client.request("threads.steerQueued", request.clone()).await;
+    assert!(failed["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Steer rejected"));
+    let snapshot = observer.call("threads.open", thread.clone()).await;
+    assert_eq!(snapshot["queue"], pending["queue"]);
+    assert!(snapshot["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["content"][0]["text"] != "Reject queued steering"));
+    client.call("threads.cancelQueued", request).await;
+    client
+        .call("threads.send", send("Finish native queue turn", "steer"))
+        .await;
+    loop {
+        let frame = match client.events.pop_front() {
+            Some(frame) => frame,
+            None => client.recv().await,
+        };
+        if frame["event"] == "thread.completed" {
+            break;
+        }
+    }
+
     client
         .call(
             "threads.send",
@@ -197,6 +233,7 @@ pub fn fake() {
     let saved = env::var_os("VERRE_FAKE_CODEX_REMAINING").unwrap();
     let mut remaining = fs::read_to_string(&saved).map_or(2, |value| value.parse().unwrap());
     let mut loaded = false;
+    let mut active = None;
     let mut stdout = io::stdout().lock();
     let mut send = |response: Value| {
         writeln!(stdout, "{response}").unwrap();
@@ -251,10 +288,34 @@ pub fn fake() {
                         "type":"userMessage","id":format!("user-{remaining}"),"content":params["input"]
                     }}}),
                 );
+                if params["input"][0]["text"] == "Hold queue fixture turn" {
+                    active = Some(turn.clone());
+                    json!({"turn":{"id":turn,"status":"inProgress"}})
+                } else {
+                    send(
+                        json!({"method":"turn/completed","params":{"threadId":NATIVE_ID,"turn":{"id":turn,"status":"completed"}}}),
+                    );
+                    json!({"turn":{"id":turn,"status":"completed"}})
+                }
+            }
+            "turn/steer" => {
+                let turn = active.clone().unwrap();
+                assert_eq!(params["expectedTurnId"], turn);
+                if params["input"][0]["text"] == "Reject queued steering" {
+                    send(
+                        json!({"id": message["id"], "error": {"code": -32602, "message": "Steer rejected"}}),
+                    );
+                    continue;
+                }
+                send(
+                    json!({"method":"item/completed","params":{"threadId":NATIVE_ID,"turnId":turn,
+                    "item":{"type":"userMessage","id":"steered-in-fixture","content":params["input"]}}}),
+                );
                 send(
                     json!({"method":"turn/completed","params":{"threadId":NATIVE_ID,"turn":{"id":turn,"status":"completed"}}}),
                 );
-                json!({"turn":{"id":turn,"status":"completed"}})
+                active = None;
+                json!({"turnId":turn})
             }
             "thread/revert" => {
                 assert!(loaded);

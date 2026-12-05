@@ -1,5 +1,5 @@
 import { MessageSquareIcon } from "lucide-react";
-import { type PointerEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type PointerEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { client } from "~/api/client";
 import type { ReviewNote, ReviewSide } from "~/api/types";
 import { useT } from "~/i18n";
@@ -11,7 +11,7 @@ import { Popover, PopoverPopup } from "../ui/overlay";
 
 export type ReviewRange = { side: ReviewSide; startLine: number; endLine: number; contextLine?: number };
 type Point = { side: ReviewSide; line: number; group: string; contextLine?: number };
-type Draft = ReviewRange & { id: string; text: string; anchor: HTMLElement };
+type Draft = ReviewRange & { id: string; text: string; anchor: HTMLElement; textRange?: Range };
 
 export function useReview({ cwd, path, oldPath, snapshot, notes, blocked }: {
   cwd: string; path: string; oldPath?: string; snapshot: string; notes: ReviewNote[]; blocked?: string;
@@ -26,11 +26,13 @@ export function useReview({ cwd, path, oldPath, snapshot, notes, blocked }: {
   const area = useRef<HTMLDivElement>(null);
   const drag = useRef<{ from: Point; range: ReviewRange | null; anchor: HTMLElement } | null>(null);
 
-  function edit(range: ReviewRange, anchor: HTMLElement) {
+  function edit(range: ReviewRange, anchor: HTMLElement, textRange?: Range) {
     if (pending || blocked) return;
     setError(null);
-    setDraft((previous) => ({ ...range, anchor, id: randomId(), text: previous?.text ?? "" }));
+    setDraft((previous) => ({ ...range, anchor, textRange, id: randomId(), text: previous?.text ?? "" }));
   }
+
+  const cancel = useCallback(() => { setDraft(null); setError(null); }, []);
 
   function move(event: PointerEvent) {
     if (!drag.current) return;
@@ -64,7 +66,7 @@ export function useReview({ cwd, path, oldPath, snapshot, notes, blocked }: {
     setPending(true);
     setError(null);
     try {
-      const { anchor: _anchor, ...fields } = draft;
+      const { anchor: _anchor, textRange: _textRange, ...fields } = draft;
       const note = await client().request("workspace.saveReview", { cwd, path, oldPath, snapshot, ...fields });
       setAdded((current) => current.some((entry) => entry.id === note.id) ? current : [...current, note]);
       setDraft(null);
@@ -81,7 +83,7 @@ export function useReview({ cwd, path, oldPath, snapshot, notes, blocked }: {
     area, draft, edit, saved, snapshot, pending, blocked, error, save, notesOpen, setNotesOpen,
     active: selection ?? draft,
     change: (text: string) => setDraft((current) => current && { ...current, text }),
-    cancel: () => { setDraft(null); setError(null); },
+    cancel,
     stage: (note: ReviewNote) => {
       const route = useStore.getState().route;
       if (route.view === "thread") {
@@ -269,15 +271,18 @@ export function ReviewLines({ count, jump, area, className, renderRow }: {
   renderRow: (index: number, fixed: boolean) => ReactNode;
 }) {
   const fixed = count > REVIEW_WINDOW_THRESHOLD;
-  const [offset, setOffset] = useState(0);
-  const [height, setHeight] = useState(420);
-  const first = fixed ? Math.max(0, Math.floor(offset / ROW_HEIGHT) - OVERSCAN) : 0;
-  const end = fixed ? Math.min(count, Math.ceil((offset + height) / ROW_HEIGHT) + OVERSCAN) : count;
+  const [topRow, setTopRow] = useState(0);
+  const [viewportRows, setViewportRows] = useState(21);
+  const first = fixed ? Math.max(0, topRow - OVERSCAN) : 0;
+  const end = fixed ? Math.min(count, topRow + viewportRows + 1 + OVERSCAN) : count;
 
   useEffect(() => {
     const element = area.current;
     if (!element || !fixed) return;
-    const update = () => setHeight(element.clientHeight);
+    const update = () => {
+      setViewportRows(Math.ceil(element.clientHeight / ROW_HEIGHT));
+      setTopRow(Math.floor(element.scrollTop / ROW_HEIGHT));
+    };
     const observer = new ResizeObserver(update);
     observer.observe(element);
     update();
@@ -289,14 +294,14 @@ export function ReviewLines({ count, jump, area, className, renderRow }: {
     if (!element || !jump || jump.index < 0 || jump.index >= count) return;
     if (fixed) {
       element.scrollTop = Math.max(0, (jump.index + 0.5) * ROW_HEIGHT - element.clientHeight / 2);
-      setOffset(element.scrollTop);
+      setTopRow(Math.floor(element.scrollTop / ROW_HEIGHT));
     } else {
       element.querySelector(`[data-review-row="${jump.index}"]`)?.scrollIntoView({ block: "center" });
     }
   }, [area, fixed, count, jump]);
 
   return (
-    <div ref={area} className={cn("min-h-0 overflow-auto", className)} onScroll={fixed ? (event) => setOffset(event.currentTarget.scrollTop) : undefined}>
+    <div ref={area} className={cn("min-h-0 overflow-auto", className)} onScroll={fixed ? (event) => setTopRow(Math.floor(event.currentTarget.scrollTop / ROW_HEIGHT)) : undefined}>
       <div className={cn("font-mono text-xs leading-5", fixed ? "min-w-max" : "code-wrap-block min-w-max")}
         style={fixed ? { paddingTop: first * ROW_HEIGHT, paddingBottom: (count - end) * ROW_HEIGHT } : undefined}>
         {Array.from({ length: Math.max(0, end - first) }, (_, offset) => {
