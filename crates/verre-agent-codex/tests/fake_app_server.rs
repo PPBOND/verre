@@ -332,6 +332,10 @@ fn app_server() {
                 saved_archived = false;
                 json!({"thread": {"id": "saved"}})
             }
+            "thread/delete" => {
+                assert_eq!(params, &json!({"threadId": "delete-fixture"}));
+                json!({})
+            }
             "thread/fork" => {
                 assert_eq!(params["threadId"], "saved");
                 assert_eq!(params["lastTurnId"], "history-turn");
@@ -684,10 +688,11 @@ async fn test_adapter() {
         Some("saved")
     );
     let history = agent.read("saved", None).await.unwrap();
+    agent.delete_conversation("delete-fixture").await.unwrap();
     assert_eq!(history.items[0].id, "history-user");
     assert!(
         matches!(&history.items[1].kind, ItemKind::ToolCall(tool) if tool.kind == ToolKind::Edit
-            && matches!(&tool.content[0], ToolContent::Diff { new_text: Some(text), unified: None, .. } if text == "added"))
+            && matches!(&tool.content[0], ToolContent::Diff { new_text: Some(text), unified: None, created: Some(true), .. } if text == "added"))
     );
     assert!(
         matches!(&history.items[2].kind, ItemKind::ToolCall(tool) if tool.child_thread_ids == ["codex:child"])

@@ -1,6 +1,6 @@
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
 import { CheckIcon, CopyIcon, DownloadIcon, FileUpIcon, PaintbrushIcon, PencilIcon, PlusIcon, Trash2Icon, TriangleAlertIcon, XIcon } from "lucide-react";
-import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { memo, type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { type Translate, type MessageKey, useT } from "~/i18n";
 import { cn, copyText } from "~/lib/utils";
 import { clearThemePreview, deleteCustomTheme, preferredMode, previewThemeTokens, saveCustomTheme, setThemeId, usePrefs } from "~/state/prefs";
@@ -60,7 +60,7 @@ export function ThemeSwatchDot({ theme, mode, className }: { theme: BuiltInTheme
   );
 }
 
-function MiniApp({ tokens }: { tokens: ThemePaletteTokens }) {
+const MiniApp = memo(function MiniApp({ tokens }: { tokens: ThemePaletteTokens }) {
   const bar = (color: string, width: string, extra?: CSSProperties) => <span className="block h-1 rounded-full" style={{ background: color, width, ...extra }} />;
   return (
     <div className="flex h-[4.5rem] w-full overflow-hidden" style={{ background: tokens.background }}>
@@ -80,7 +80,7 @@ function MiniApp({ tokens }: { tokens: ThemePaletteTokens }) {
       </div>
     </div>
   );
-}
+});
 
 function CardAction({ label, onClick, children, tone }: { label: string; onClick: () => void; children: ReactNode; tone?: "danger" }) {
   return (
@@ -102,7 +102,7 @@ function CardAction({ label, onClick, children, tone }: { label: string; onClick
 
 function ThemeCard({ theme, active, mode, actions }: { theme: BuiltInTheme | CustomTheme; active: boolean; mode: ThemeMode; actions: ReactNode }) {
   const t = useT();
-  const tokens = cardTokens(theme, mode);
+  const tokens = useMemo(() => cardTokens(theme, mode), [theme, mode]);
   const name = themeDisplayName(theme, t);
   const single = !("nameKey" in theme) && theme.appearance !== "both" ? (theme.appearance === "light" ? t("theme.lightOnly") : t("theme.darkOnly")) : null;
   return (
@@ -135,7 +135,10 @@ function exportTheme(theme: CustomTheme | BuiltInTheme, t: Translate) {
   void copyText(exportThemeJson(theme)).then(() => toast.success(t("theme.exported")));
 }
 
-export function ThemeGallery() {
+const paperThemes = BUILT_IN_THEMES.filter((theme) => theme.category === "paper");
+const classicThemes = BUILT_IN_THEMES.filter((theme) => theme.category === "t3");
+
+export const ThemeGallery = memo(function ThemeGallery() {
   const t = useT();
   const themeId = usePrefs((s) => s.themeId);
   const custom = usePrefs((s) => s.customThemes);
@@ -160,8 +163,6 @@ export function ThemeGallery() {
     });
   };
 
-  const paper = BUILT_IN_THEMES.filter((theme) => theme.category === "paper");
-  const classics = BUILT_IN_THEMES.filter((theme) => theme.category === "t3");
   const builtInActions = (theme: BuiltInTheme) => (
     <CardAction label={t("theme.customize")} onClick={() => setEditing(customFromBuiltIn(theme, t("theme.copyName", { name: t(theme.nameKey) })))}>
       <PaintbrushIcon />
@@ -185,12 +186,12 @@ export function ThemeGallery() {
       </div>
       <div className="flex flex-col gap-5 rounded-xl border bg-card/80 p-4">
         <GalleryGroup title={t("theme.category.paper")}>
-          {paper.map((theme) => (
+          {paperThemes.map((theme) => (
             <ThemeCard key={theme.id} theme={theme} active={activeId === theme.id} mode={mode} actions={builtInActions(theme)} />
           ))}
         </GalleryGroup>
         <GalleryGroup title={t("theme.category.t3")}>
-          {classics.map((theme) => (
+          {classicThemes.map((theme) => (
             <ThemeCard key={theme.id} theme={theme} active={activeId === theme.id} mode={mode} actions={builtInActions(theme)} />
           ))}
         </GalleryGroup>
@@ -238,7 +239,7 @@ export function ThemeGallery() {
       <ThemeImportDialog open={importOpen} onOpenChange={setImportOpen} />
     </>
   );
-}
+});
 
 const ACCENTS: { id: "cobalt" | "terracotta" | "amber" | "sage" | "teal" | "rose" | "violet" | "slate"; hex: string }[] = [
   { id: "cobalt", hex: "#2563eb" },

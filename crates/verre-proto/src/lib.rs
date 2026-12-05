@@ -84,6 +84,9 @@ pub struct HistoryEditCapabilities {
     pub rollback_conversation: bool,
     pub rewind_files: bool,
     pub preview_rewind_files: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub delete_conversation: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -404,6 +407,9 @@ pub enum ToolContent {
         old_text: Option<String>,
         new_text: Option<String>,
         unified: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        created: Option<bool>,
     },
     Terminal {
         command: Option<String>,

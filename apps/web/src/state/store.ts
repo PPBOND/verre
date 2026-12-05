@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { shallow } from "zustand/shallow";
 import { authApi, client } from "~/api/client";
 import { type ConnectionStatus, RpcFailure } from "~/api/protocol";
 import { getSession, pairedDraftStorageKey } from "~/api/session";
@@ -44,7 +45,7 @@ import {
 } from "~/lib/notifications";
 import { connectPrefs, type Filters, flushPrefs, getPrefs, getStoredUnreadCompleted, type PrefsData, resolvedLanguage, sanitizeFilters, savePrefs, saveUnreadCompleted, setSidebarCollapsed, usePrefs } from "./prefs";
 import { errorMessage, toast } from "./toast";
-import { emitLiveText, resetThreadEvents, threadEvents } from "./liveText";
+import { emitLiveText, resetThreadEvents, threadEvents, trackTextDelta } from "./liveText";
 import { prependHistory, readOlderBatch, THREAD_PAGE_SIZE } from "./threadHistory";
 
 export interface OpenThread {
@@ -271,7 +272,9 @@ function upsertItem(items: Item[], item: Item) {
 function patchOpen(threadId: string, patch: (thread: OpenThread) => Partial<OpenThread>) {
   const thread = get().open[threadId];
   if (!thread) return;
-  set({ open: { ...get().open, [threadId]: { ...thread, ...patch(thread) } } });
+  const next = { ...thread, ...patch(thread) };
+  set({ open: { ...get().open, [threadId]: next } });
+  if (next.items !== thread.items && recentThreads.has(threadId)) trimRecentThreads();
 }
 
 const BUSY = new Set<ThreadSummary["status"]>(["running", "awaiting_input"]);
@@ -399,6 +402,7 @@ function applyThreadEvent(threadId: string, stream: NonNullable<ReturnType<typeo
           stream.changed.delete(updated.id);
           patchOpen(threadId, (thread) => ({ items: upsertItem(thread.items, updated) }));
         } else {
+          trackTextDelta(item, updated, event.delta);
           emitLiveText(threadId, updated);
         }
       break;
@@ -457,6 +461,9 @@ function handleEvent(event: ServerEvent) {
       }
       set(unreadChanged ? { threads, unreadCompleted } : { threads });
       if (unreadChanged) saveUnreadCompleted(unreadCompleted);
+      for (const id of event.data.threadIds) {
+        if (recentThreads.has(id)) actions.closeThread(id);
+      }
       const { route, rightDrawer } = get();
       if (route.view === "thread" && event.data.threadIds.includes(route.threadId)) {
         actions.navigate({ view: "empty" }, true);
@@ -602,6 +609,13 @@ async function loadThreads(sidebarReady?: Promise<void>) {
 }
 
 let agentsInflight: Promise<AgentInfo[]> | null = null;
+let settingsInflight: Promise<Settings> | null = null;
+
+function fetchSettings(): Promise<Settings> {
+  return settingsInflight ??= client().request("settings.get", {}).finally(() => {
+    settingsInflight = null;
+  });
+}
 
 function fetchAgents(refresh: boolean): Promise<AgentInfo[]> {
   if (!refresh && agentsInflight) return agentsInflight;
@@ -622,11 +636,14 @@ function fetchAgents(refresh: boolean): Promise<AgentInfo[]> {
 
 async function loadLists() {
   const api = client();
+  const previousSettings = get().settings;
   void fetchAgents(false).catch((error) => toast.error(errorMessage(error)));
   const sidebarReady = Promise.all([
     api.request("projects.list", {}),
-    api.request("settings.get", {}).catch(() => null),
-  ]).then(([{ projects }, settings]) => set({ projects, ...(settings ? { settings } : {}) }));
+    fetchSettings().catch(() => null),
+  ]).then(([{ projects }, settings]) =>
+    set({ projects, ...(settings && get().settings === previousSettings ? { settings } : {}) }),
+  );
   await Promise.all([
     sidebarReady,
     loadThreads(sidebarReady),
@@ -930,7 +947,25 @@ function activeThreads() {
 const opening = new Map<string, Promise<void>>();
 const refs = new Map<string, number>();
 const RECENT_THREAD_TTL = 30_000;
-let recentThread: { id: string; timer: ReturnType<typeof setTimeout> } | undefined;
+const RECENT_THREAD_LIMIT = 3;
+const RECENT_ITEM_LIMIT = RECENT_THREAD_LIMIT * THREAD_PAGE_SIZE;
+const recentThreads = new Map<string, ReturnType<typeof setTimeout>>();
+
+function forgetRecentThread(threadId: string) {
+  clearTimeout(recentThreads.get(threadId));
+  recentThreads.delete(threadId);
+}
+
+function trimRecentThreads() {
+  const { open } = get();
+  let items = 0;
+  for (const id of recentThreads.keys()) items += open[id]?.items.length ?? 0;
+  for (const id of recentThreads.keys()) {
+    if (recentThreads.size <= RECENT_THREAD_LIMIT && items <= RECENT_ITEM_LIMIT) break;
+    items -= open[id]?.items.length ?? 0;
+    actions.closeThread(id);
+  }
+}
 const sendAttempts = new Map<string, SendAttempt>();
 let draftStorageKey: string | null = null;
 
@@ -1156,15 +1191,12 @@ export const actions = {
       .request("threads.open", { threadId, limit: THREAD_PAGE_SIZE })
       .then((result) => {
         if (generations.get(threadId) !== generation) return;
-        if (closeAfterOpen.has(threadId)) {
-          closeAfterOpen.delete(threadId);
-          void client().request("threads.close", { threadId }).catch(() => undefined);
-          return;
-        }
+        if (closeAfterOpen.has(threadId)) return;
         resetThreadEvents(threadId, result.items, result.seq);
+        const { open, threads } = get();
         set({
           open: {
-            ...get().open,
+            ...open,
             [threadId]: {
               summary: result.thread,
               items: sortItems(result.items),
@@ -1173,12 +1205,13 @@ export const actions = {
               commands: result.commands,
               usage: result.usage,
               queue: result.queue ?? [],
-              scrollSignal: get().open[threadId]?.scrollSignal ?? 0,
+              scrollSignal: open[threadId]?.scrollSignal ?? 0,
               loadingOlder: false,
             },
           },
-          threads: { ...get().threads, [threadId]: result.thread },
+          ...(shallow(threads[threadId], result.thread) ? {} : { threads: { ...threads, [threadId]: result.thread } }),
         });
+        if (recentThreads.has(threadId)) trimRecentThreads();
         if (result.thread.childCount > 0) void loadChildren(threadId).catch(() => undefined);
       })
       .catch((error) => {
@@ -1186,7 +1219,11 @@ export const actions = {
         throw error;
       })
       .finally(() => {
-        if (opening.get(threadId) === promise) opening.delete(threadId);
+        if (opening.get(threadId) !== promise) return;
+        opening.delete(threadId);
+        if (closeAfterOpen.delete(threadId)) {
+          void client().request("threads.close", { threadId }).catch(() => undefined);
+        }
       });
     opening.set(threadId, promise);
     return promise;
@@ -1195,10 +1232,7 @@ export const actions = {
   /** Keeps a thread open while at least one view shows it. */
   retain(threadId: string) {
     refs.set(threadId, (refs.get(threadId) ?? 0) + 1);
-    if (recentThread?.id === threadId) {
-      clearTimeout(recentThread.timer);
-      recentThread = undefined;
-    }
+    forgetRecentThread(threadId);
     closeAfterOpen.delete(threadId);
     void actions.openThread(threadId).catch(() => undefined);
   },
@@ -1211,13 +1245,13 @@ export const actions = {
     }
     refs.delete(threadId);
     setTimeout(() => {
-      if (refs.has(threadId) || recentThread?.id === threadId) return;
+      if (refs.has(threadId) || recentThreads.has(threadId)) return;
       const { route, open } = get();
       const thread = open[threadId];
       if (keepRecent && route.view === "thread" && route.threadId !== threadId &&
-          thread && thread.items.length <= 2 * THREAD_PAGE_SIZE) {
-        if (recentThread) actions.closeThread(recentThread.id);
-        recentThread = { id: threadId, timer: setTimeout(() => actions.closeThread(threadId), RECENT_THREAD_TTL) };
+          thread && thread.items.length <= RECENT_ITEM_LIMIT) {
+        recentThreads.set(threadId, setTimeout(() => actions.closeThread(threadId), RECENT_THREAD_TTL));
+        trimRecentThreads();
       } else {
         actions.closeThread(threadId);
       }
@@ -1225,20 +1259,15 @@ export const actions = {
   },
 
   closeThread(threadId: string) {
-    if (recentThread?.id === threadId) {
-      clearTimeout(recentThread.timer);
-      recentThread = undefined;
-    }
-    if (opening.has(threadId)) {
-      closeAfterOpen.add(threadId);
-      return;
-    }
+    forgetRecentThread(threadId);
+    const waitingForOpen = opening.has(threadId);
+    if (waitingForOpen) closeAfterOpen.add(threadId);
     if (!get().open[threadId]) return;
     const open = { ...get().open };
     delete open[threadId];
     threadEvents.delete(threadId);
     set({ open });
-    void client().request("threads.close", { threadId }).catch(() => undefined);
+    if (!waitingForOpen) void client().request("threads.close", { threadId }).catch(() => undefined);
   },
 
   /** Reads ahead as one snapshot. A response from before a reopen or rollback is dropped. */
@@ -1362,9 +1391,9 @@ export const actions = {
     }
   },
 
-  async setThreadDeleted(threadId: string, deleted: boolean) {
+  async setThreadDeleted(threadId: string, deleted: boolean, purge?: true) {
     try {
-      await client().request("threads.setDeleted", { threadId, deleted });
+      await client().request("threads.setDeleted", { threadId, deleted, purge });
       return true;
     } catch (error) {
       toast.error(errorMessage(error));
@@ -1603,6 +1632,12 @@ export const actions = {
 
   setSettings(settings: Settings) {
     set({ settings });
+  },
+
+  async ensureSettings() {
+    if (get().settings) return;
+    const settings = await fetchSettings();
+    if (!get().settings) set({ settings });
   },
 
   setFilters(patch: Partial<Filters>) {

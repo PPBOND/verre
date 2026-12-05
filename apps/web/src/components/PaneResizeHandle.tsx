@@ -6,15 +6,16 @@ import { cn } from "~/lib/utils";
 type ResizePointer = React.PointerEvent<HTMLDivElement>;
 
 /** Keep both panes at their current widths until the pointer releases the guide. */
-export function PaneResizeHandle({ side, className, resolveWidth, onResize, onReset }: {
+export function PaneResizeHandle({ side, className, label, resolveWidth, onResize, onReset }: {
   side: "left" | "right";
   className?: string;
-  resolveWidth: (width: number) => number;
+  label?: string;
+  resolveWidth: (width: number, containerWidth: number) => number;
   onResize: (width: number) => void;
   onReset: () => void;
 }) {
   const t = useT();
-  const drag = useRef<{ pointerId: number; x: number; edge: number; width: number } | null>(null);
+  const drag = useRef<{ pointerId: number; x: number; edge: number; width: number; containerWidth: number } | null>(null);
   const guide = useRef<HTMLDivElement>(null);
   const [initialEdge, setInitialEdge] = useState<number | null>(null);
   const direction = side === "left" ? 1 : -1;
@@ -27,14 +28,20 @@ export function PaneResizeHandle({ side, className, resolveWidth, onResize, onRe
     const edge = side === "left" ? right : left;
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
-    drag.current = { pointerId: event.pointerId, x: event.clientX, edge, width };
+    drag.current = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      edge,
+      width,
+      containerWidth: pane.parentElement?.clientWidth ?? width,
+    };
     setInitialEdge(edge);
   };
 
   const onPointerMove = (event: ResizePointer) => {
     const start = drag.current;
     if (!start || start.pointerId !== event.pointerId || !guide.current) return;
-    const width = resolveWidth(start.width + direction * (event.clientX - start.x));
+    const width = resolveWidth(start.width + direction * (event.clientX - start.x), start.containerWidth);
     guide.current.style.transform = `translateX(${start.edge + direction * (width - start.width)}px)`;
   };
 
@@ -45,7 +52,7 @@ export function PaneResizeHandle({ side, className, resolveWidth, onResize, onRe
     setInitialEdge(null);
     // A click on the handle is also the first half of its double-click reset.
     if (event.type === "pointerup" && event.clientX !== start.x) {
-      onResize(resolveWidth(start.width + direction * (event.clientX - start.x)));
+      onResize(resolveWidth(start.width + direction * (event.clientX - start.x), start.containerWidth));
     }
   };
 
@@ -54,7 +61,7 @@ export function PaneResizeHandle({ side, className, resolveWidth, onResize, onRe
       <div
         role="separator"
         aria-orientation="vertical"
-        aria-label={t("drawer.resize")}
+        aria-label={label ?? t("drawer.resize")}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={finish}

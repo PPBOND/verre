@@ -46,6 +46,8 @@ import { FolderBrowser } from "../FolderBrowser";
 import { useNow } from "../hooks";
 import { ProjectMonogram } from "../ProjectMonogram";
 import { RenameDialog } from "../RenameDialog";
+import { DeleteThreadDialog } from "./DeleteThreadDialog";
+import { preloadSettingsView } from "../settings/SettingsRoute";
 import { Button } from "../ui/button";
 import {
   ContextMenu,
@@ -168,7 +170,10 @@ function byPinThenRecent(a: ThreadSummary, b: ThreadSummary) {
   return Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt;
 }
 
-const RenameContext = createContext<(thread: ThreadSummary) => void>(() => undefined);
+const ThreadMenuContext = createContext({
+  rename: (_thread: ThreadSummary) => {},
+  deleteThread: (_thread: ThreadSummary) => {},
+});
 
 function toggleThreadArchive(thread: ThreadSummary, t: ReturnType<typeof useT>) {
   const next = !thread.archived;
@@ -193,7 +198,7 @@ function ThreadMenuItems({ thread }: { thread: ThreadSummary }) {
   const t = useT();
   const local = useIsLocalDesktop();
   const app = useStore((s) => s.app);
-  const rename = useContext(RenameContext);
+  const { rename, deleteThread } = useContext(ThreadMenuContext);
   const cwd = thread.cwd?.trim() ? thread.cwd : null;
   const projects = useStore((s) => s.projects);
   const quick = isQuickChatFolder(cwd, projects, app);
@@ -265,20 +270,7 @@ function ThreadMenuItems({ thread }: { thread: ThreadSummary }) {
       <MenuItem
         destructive
         disabled={thread.status === "running" || thread.status === "awaiting_input"}
-        onClick={() => {
-          const wasUnread = !!useStore.getState().unreadCompleted[thread.id];
-          void actions.setThreadDeleted(thread.id, true).then((deleted) => {
-            if (deleted) {
-              toast.info(t("thread.deletedToast"), {
-                label: t("common.undo"),
-                onClick: () =>
-                  void actions.setThreadDeleted(thread.id, false).then((restored) => {
-                    if (restored && wasUnread) actions.restoreUnread(thread.id);
-                  }),
-              });
-            }
-          });
-        }}
+        onClick={() => deleteThread(thread)}
       >
         <Trash2Icon />
         {t("thread.delete")}
@@ -1044,42 +1036,46 @@ export function SidebarContent() {
   const unreadCompleted = useStore((s) => s.unreadCompleted);
   const worktrees = useStore((s) => s.worktrees);
   const filters = useStore((s) => s.filters);
-  const settings = useStore((s) => s.settings);
   const app = useStore((s) => s.app);
-  const route = useStore((s) => s.route);
+  const activeId = useStore((s) => s.route.view === "thread" ? s.route.threadId : null);
+  const quickStart = useStore((s) => s.route.view === "new" && !s.route.projectPath);
+  const settingsSelected = useStore((s) => s.route.view === "settings");
   const connection = useStore((s) => s.connection);
   const updateCheck = useStore((s) => s.updateCheck);
   const updateInstalling = useStore((s) => s.updateInstalling);
   const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
-  const activeId = route.view === "thread" ? route.threadId : null;
   const openSummary = useStore((s) => (activeId ? s.open[activeId]?.summary : undefined));
   const activityDays = usePrefs((s) => s.sidebarActivityDays);
   const hideDisabled = usePrefs((s) => s.hideDisabledAgentHistory);
+  const agentSettings = useStore((s) => hideDisabled ? s.settings?.agents : undefined);
   const scope = usePrefs((s) => s.sidebarScope);
   const [activityRevision, refreshActivity] = useState(0);
   const [renaming, setRenaming] = useState<ThreadSummary | null>(null);
+  const [deleting, setDeleting] = useState<ThreadSummary | null>(null);
+  const threadMenu = useMemo(() => ({ rename: setRenaming, deleteThread: setDeleting }), []);
 
   const filtering = filters.agentIds.length > 0 || filters.sources.length > 0;
   const scoped = scope === "verre";
   const sidebarOrder = usePrefs((s) => s.sidebarOrder);
+  const explicitProjects = useMemo(() => new Set(projects.filter((project) => project.pinned || project.hidden || project.added)
+    .map((project) => normalize(project.path))), [projects]);
+  const quickKey = useCallback((path: string | null) =>
+    isQuickChatPath(path, app) && !explicitProjects.has(normalize(path)), [app, explicitProjects]);
 
   useEffect(() => {
-    const explicit = new Set(projects.filter((project) => project.pinned || project.hidden || project.added)
-      .map((project) => normalize(project.path)));
     const candidates = projects
-      .filter((project) => project.exists && !project.hidden &&
-        (!isQuickChatPath(project.path, app) || explicit.has(normalize(project.path))))
+      .filter((project) => project.exists && !project.hidden && !quickKey(project.path))
       .slice(0, 24)
       .map((project) => project.path);
     actions.prefetchWorktrees(candidates);
-  }, [projects, app]);
+  }, [projects, quickKey]);
 
-  const groups = useMemo(() => {
+  const catalog = useMemo(() => {
     const all = Object.values(threads)
       .filter((thread) => !thread.parent)
       .sort((a, b) => b.updatedAt - a.updatedAt);
     const disabled = (agentId: string) =>
-      hideDisabled && settings?.agents[agentId]?.enabled === false && !filters.agentIds.includes(agentId);
+      agentSettings?.[agentId]?.enabled === false && !filters.agentIds.includes(agentId);
     const baseMatches = (thread: ThreadSummary) =>
       (scope === "all" || thread.source === "verre") &&
       (filters.agentIds.length === 0 || filters.agentIds.includes(thread.agentId)) &&
@@ -1127,7 +1123,6 @@ export function SidebarContent() {
     }
     for (const list of byProject.values()) list.sort(byPinThenRecent);
     const hiddenPaths = hiddenProjectKeys(projects);
-    const quickKey = (key: string) => isQuickChatFolder(key, projects, app);
     const visiblePath = (key: string) => filters.showHidden || !hiddenPaths.has(key);
 
     const attention = all.filter((thread) => isActiveRootThread(thread, filters, unreadCompleted)).sort(compareActive);
@@ -1176,25 +1171,23 @@ export function SidebarContent() {
       suffixes.set(project.path, parts.at(-2) ?? "");
     }
 
-    const activeThread = activeId ? (threads[activeId] ?? openSummary) : undefined;
-    const rawActiveKey = activeThread ? normalize(activeThread.cwd) : null;
-    const activeKey = rawActiveKey ? (worktreeParent.get(rawActiveKey)?.mainKey ?? rawActiveKey) : null;
     const classifiedAt = Math.floor(Date.now() / 60_000) * 60_000;
     const cutoff = activityDays === 0 ? null : classifiedAt - activityDays * DAY;
     let nextExpiry = Infinity;
     const workspaces: ProjectEntry[] = [];
     const older: ProjectEntry[] = [];
     const missing: ProjectEntry[] = [];
+    const entries = new Map<string, ProjectEntry>();
     for (const project of shown) {
       const key = normalize(project.path);
       const list = byProject.get(key) ?? [];
       const newest = list.reduce<number | null>((max, thread) => Math.max(max ?? 0, thread.updatedAt), null);
       const latest = newest ?? (project.threadCount === 0 ? project.lastActivityAt : project.lastRootActivityAt);
       const busy = list.some((thread) => needsThreadAttention(thread) || !!unreadCompleted[thread.id]);
-      const containsActive = key === activeKey || list.some((thread) => thread.id === activeId);
       // Folders the user added (no sessions of their own yet) or pinned stay listed even when empty.
       const manual = project.pinned || (project.threadCount === 0 && !scoped);
-      const entry = { project, key, list, latest: latest ?? 0, containsActive, manual, sticky: project.pinned || busy || containsActive };
+      const entry = { project, key, list, latest: latest ?? 0, containsActive: false, manual, sticky: project.pinned || busy };
+      entries.set(key, entry);
       if (entry.sticky) workspaces.push(entry);
       else if (!project.exists || isScratchOrTempPath(project.path)) {
         if (list.length > 0) missing.push(entry);
@@ -1206,11 +1199,34 @@ export function SidebarContent() {
         }
       } else older.push(entry);
     }
-    workspaces.sort((a, b) => Number(b.project.pinned) - Number(a.project.pinned) || b.latest - a.latest);
+    workspaces.sort(byProjectActivity);
     older.sort((a, b) => b.latest - a.latest);
     missing.sort((a, b) => b.latest - a.latest);
-    return { workspaces, older, missing, other, quick, attention, pinnedThreads, archivedShelf, worktreeParent, suffixes, loaded, classifiedAt, nextExpiry };
-  }, [threads, projects, worktrees, unreadCompleted, filters, settings, app, hideDisabled, activityDays, activityRevision, activeId, openSummary, scope, scoped]);
+    return { workspaces, older, missing, other, quick, attention, pinnedThreads, archivedShelf, worktreeParent, suffixes, loaded, classifiedAt, nextExpiry, entries };
+  }, [threads, projects, worktrees, unreadCompleted, filters, agentSettings, quickKey, activityDays, activityRevision, scope, scoped]);
+
+  const activeThread = activeId ? (threads[activeId] ?? openSummary) : undefined;
+  const rawActiveKey = activeThread ? normalize(activeThread.cwd) : "";
+  const activeKey = catalog.worktreeParent.get(rawActiveKey)?.mainKey ?? rawActiveKey;
+  const groups = useMemo(() => {
+    const entry = activeKey ? catalog.entries.get(activeKey) : undefined;
+    if (!entry) return catalog;
+    const active = { ...entry, containsActive: true, sticky: true };
+    const index = catalog.workspaces.indexOf(entry);
+    const workspaces = catalog.workspaces.slice();
+    if (index >= 0) {
+      workspaces[index] = active;
+      return { ...catalog, workspaces };
+    }
+    workspaces.push(active);
+    workspaces.sort(byProjectActivity);
+    return {
+      ...catalog,
+      workspaces,
+      older: catalog.older.filter((project) => project !== entry),
+      missing: catalog.missing.filter((project) => project !== entry),
+    };
+  }, [catalog, activeKey]);
 
   useEffect(() => {
     const current = Date.now();
@@ -1272,14 +1288,14 @@ export function SidebarContent() {
     if (groups.attention.length > 0) {
       out.push({ kind: "heading", key: "h:active", heading: "active", count: groups.attention.length });
       for (const thread of groups.attention) {
-        pushThread(thread, "a", isQuickChatFolder(thread.cwd, projects, app) ? t("sidebar.quickChats") : basename(thread.cwd) || undefined);
+        pushThread(thread, "a", quickKey(thread.cwd) ? t("sidebar.quickChats") : basename(thread.cwd) || undefined);
       }
     }
 
     if (groups.pinnedThreads.length > 0) {
       out.push({ kind: "heading", key: "h:pinned", heading: "pinned", count: groups.pinnedThreads.length });
       for (const thread of groups.pinnedThreads) {
-        pushThread(thread, "pin", isQuickChatFolder(thread.cwd, projects, app) ? t("sidebar.quickChats") : basename(thread.cwd) || undefined);
+        pushThread(thread, "pin", quickKey(thread.cwd) ? t("sidebar.quickChats") : basename(thread.cwd) || undefined);
       }
     }
 
@@ -1417,7 +1433,7 @@ export function SidebarContent() {
         const expanded = !!expandedMore["\u0000archived"];
         const limit = expanded ? groups.archivedShelf.length : Math.max(PAGE * 2, groups.archivedShelf.findIndex((th) => th.id === activeId) + 1);
         for (const thread of groups.archivedShelf.slice(0, limit)) {
-          pushThread(thread, "arch", isQuickChatFolder(thread.cwd, projects, app) ? t("sidebar.quickChats") : basename(thread.cwd) || undefined);
+          pushThread(thread, "arch", quickKey(thread.cwd) ? t("sidebar.quickChats") : basename(thread.cwd) || undefined);
         }
         const hidden = groups.archivedShelf.length - Math.min(limit, groups.archivedShelf.length);
         if (hidden > 0 || expanded) out.push({ kind: "more", key: "m:archived", path: "\u0000archived", hidden, remote: 0, expanded, flat: true });
@@ -1441,15 +1457,14 @@ export function SidebarContent() {
     scoped,
     filters.showInternal,
     t,
-    app,
-    projects,
+    quickKey,
     projectCursors,
     threadsCursor,
     sidebarOrder,
   ]);
 
   return (
-    <RenameContext value={setRenaming}>
+    <ThreadMenuContext value={threadMenu}>
       <div className="flex h-full min-h-0 flex-col select-none">
         <div {...drag} className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-1 ps-4 pe-2", chromeClass)}>
           <VerreMark className="size-4.5" />
@@ -1481,7 +1496,7 @@ export function SidebarContent() {
                 size="icon-sm"
                 variant="ghost-muted"
                 aria-label={t("sidebar.newThread")}
-                aria-current={route.view === "new" && !route.projectPath ? "page" : undefined}
+                aria-current={quickStart ? "page" : undefined}
                 onClick={() => actions.navigate({ view: "new", projectPath: null, agentId: null })}
                 className="size-7 shrink-0 text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground active:bg-sidebar-row-active pointer-coarse:after:min-w-9"
               >
@@ -1517,10 +1532,15 @@ export function SidebarContent() {
               <button
                 type="button"
                 aria-label={t("sidebar.settings")}
-                onClick={() => actions.navigate({ view: "settings", section: "general" })}
+                onPointerEnter={preloadSettingsView}
+                onFocus={preloadSettingsView}
+                onClick={() => {
+                  preloadSettingsView();
+                  actions.navigate({ view: "settings", section: "general" });
+                }}
                 className={cn(
                   "inline-flex size-8 shrink-0 cursor-pointer select-none items-center justify-center rounded-(--control-radius) text-sidebar-muted-foreground/80 outline-none transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground active:bg-sidebar-row-active focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                  route.view === "settings" && "bg-sidebar-row-active text-sidebar-foreground",
+                  settingsSelected && "bg-sidebar-row-active text-sidebar-foreground",
                 )}
               >
                 <SettingsIcon className="size-4 shrink-0" />
@@ -1553,8 +1573,13 @@ export function SidebarContent() {
       {renaming ? (
         <RenameDialog open onOpenChange={(open) => !open && setRenaming(null)} threadId={renaming.id} title={renaming.title} />
       ) : null}
-    </RenameContext>
+      {deleting ? <DeleteThreadDialog thread={deleting} onClose={() => setDeleting(null)} /> : null}
+    </ThreadMenuContext>
   );
+}
+
+function byProjectActivity(a: ProjectEntry, b: ProjectEntry) {
+  return Number(b.project.pinned) - Number(a.project.pinned) || b.latest - a.latest;
 }
 
 interface ProjectEntry {

@@ -1125,7 +1125,7 @@ impl Core {
         });
     }
 
-    fn publish_history(&self, changes: Changes) {
+    pub(crate) fn publish_history(&self, changes: Changes) {
         if changes.upserted.is_empty() && changes.removed.is_empty() {
             return;
         }
@@ -1351,6 +1351,13 @@ mod tests {
             Ok((self.id == "antigravity").then(SessionPage::default))
         }
 
+        async fn delete_conversation(&self, native_id: &str) -> Result<()> {
+            let mut listing = self.listing.lock().unwrap();
+            let page = listing.as_mut().map_err(|error| error.clone())?;
+            page.sessions.retain(|record| record.native_id != native_id);
+            Ok(())
+        }
+
         async fn read(&self, _: &str, _: Option<&Path>) -> Result<Transcript> {
             if self.id == "deepseek" {
                 return Err(AgentError::new(
@@ -1432,6 +1439,49 @@ mod tests {
             parent_native_id: None,
             internal: false,
         }
+    }
+
+    #[tokio::test]
+    async fn purge_cleans_local_records_only_after_the_agent_deletes_the_session() {
+        use verre_proto::{rpc::ThreadSetDeletedParams, RawDirection, RawEntry};
+
+        let root = tempfile::tempdir().unwrap();
+        let agent = Arc::new(InventoryAgent {
+            id: "codex",
+            auth: Mutex::new(None),
+            listing: Mutex::new(Err(internal("Native deletion failed"))),
+            initial_usage: None,
+        });
+        let home = Home::open(root.path().join(".verre"), root.path().into()).unwrap();
+        let registry = Registry::new([agent.clone() as Arc<dyn Agent>]).unwrap();
+        let core = Core::new(home, registry);
+        let native = record("purge-fixture");
+        let thread = summary("codex", native.clone());
+        core.store.mark(&thread, None, "mark", &thread.title).unwrap();
+        core.home.write_raw(&thread.id, &[RawEntry {
+            ts: 0,
+            direction: RawDirection::Received,
+            text: "fixture log".into(),
+        }]).unwrap();
+        let actor = core.thread(&thread.id).await.unwrap();
+
+        assert!(actor.purge().await.is_err());
+        assert!(!core.thread_deleted(&thread.id));
+        assert_eq!(core.home.read_raw(&thread.id).unwrap().len(), 1);
+
+        *agent.listing.lock().unwrap() = Ok(SessionPage { sessions: vec![native], ..Default::default() });
+        actor.purge().await.unwrap();
+        assert!(agent.list(None).await.unwrap().sessions.is_empty());
+        assert!(core.store.get(&thread.id).unwrap().is_none());
+        assert!(core.home.read_raw(&thread.id).unwrap().is_empty());
+        assert!(core.sessions.get(&thread.id).is_none());
+
+        core.store.mark(&thread, None, "stale", &thread.title).unwrap();
+        assert!(core.set_thread_deleted(ThreadSetDeletedParams {
+            thread_id: thread.id,
+            deleted: false,
+            purge: None,
+        }).is_err());
     }
 
     #[cfg(feature = "acp")]

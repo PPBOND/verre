@@ -449,6 +449,13 @@ pub trait Agent: Send + Sync + 'static {
     fn history_edit_capabilities(&self) -> HistoryEditCapabilities {
         HistoryEditCapabilities::default()
     }
+
+    async fn delete_conversation(&self, _native_id: &str) -> Result<()> {
+        Err(AgentError::new(
+            ErrorCode::NotResumable,
+            "The agent cannot permanently delete conversations",
+        ))
+    }
     /// Removes the prompt that began `before_turn_id`, and everything after it, from the stored
     /// conversation. Returns only once the agent has saved the change.
     async fn rollback_conversation(

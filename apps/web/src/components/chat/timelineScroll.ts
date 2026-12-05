@@ -6,6 +6,7 @@ export type FollowMode = "following" | "released";
 export interface VisibleAnchor {
   readonly itemId: string;
   readonly offset: number;
+  readonly row?: HTMLElement;
 }
 
 const UP_KEYS = new Set(["PageUp", "Home", "ArrowUp"]);
@@ -112,8 +113,16 @@ export function findRowByItemId(scroller: HTMLElement, itemId: string): HTMLElem
   return scroller.querySelector<HTMLElement>(`[data-row-id="${escaped}"], [data-row-id="group:${escaped}"]`);
 }
 
-export function captureVisibleAnchor(scroller: HTMLElement, content: HTMLElement | null): VisibleAnchor | null {
+export function captureVisibleAnchor(scroller: HTMLElement, content: HTMLElement | null, previous?: HTMLElement): VisibleAnchor | null {
   if (!content) return null;
+  const scrollerTop = scroller.getBoundingClientRect().top;
+  const threshold = scrollerTop + 4;
+  if (previous?.parentElement === content) {
+    const bounds = previous.getBoundingClientRect();
+    if (bounds.top <= threshold && bounds.bottom > threshold) {
+      return anchorForRow(previous, bounds.top - scrollerTop);
+    }
+  }
   const children = content.children;
   let first = 0;
   let last = children.length - 1;
@@ -122,18 +131,20 @@ export function captureVisibleAnchor(scroller: HTMLElement, content: HTMLElement
   while (last > first && !children[last]!.hasAttribute("data-row-id")) last--;
   if (first > last) return null;
 
-  const scrollerTop = scroller.getBoundingClientRect().top;
-  const threshold = scrollerTop + 4;
   while (first < last) {
     const middle = first + Math.floor((last - first) / 2);
     if (children[middle]!.getBoundingClientRect().bottom > threshold) last = middle;
     else first = middle + 1;
   }
-  const row = children[first]!;
-  const rawId = row.getAttribute("data-row-id");
-  if (!rawId) return null;
+  const row = children[first] as HTMLElement;
   const bounds = row.getBoundingClientRect();
   if (bounds.bottom <= threshold || bounds.top >= scrollerTop + scroller.clientHeight) return null;
+  return anchorForRow(row, bounds.top - scrollerTop);
+}
+
+function anchorForRow(row: HTMLElement, offset: number): VisibleAnchor | null {
+  const rawId = row.dataset.rowId;
+  if (!rawId) return null;
   const itemId = rawId.startsWith("group:") ? rawId.slice(6) : rawId;
-  return { itemId, offset: bounds.top - scrollerTop };
+  return { itemId, offset, row };
 }

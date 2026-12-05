@@ -31,6 +31,7 @@ import type { ItemOf, Question, ToolKind } from "~/api/types";
 import { htmlLangTag, type Translate, useLang, useT } from "~/i18n";
 import { clockTime, formatDuration, formatTokens } from "~/lib/format";
 import { cn, copyText } from "~/lib/utils";
+import { streamText } from "~/state/liveText";
 import { actions, useStore } from "~/state/store";
 import { AgentIcon } from "../AgentIcon";
 import { Button } from "../ui/button";
@@ -200,7 +201,7 @@ export const AgentMessage = memo(function AgentMessage({ item, source }: { item:
   return (
     <div data-find-text data-agent-passage className="min-w-0 px-0.5 text-sm leading-relaxed text-foreground">
       {item.text ? (item.streaming
-        ? <StreamingMarkdown text={item.text} source={source} className="streaming" />
+        ? <StreamingMarkdown text={item.text} source={source} append={streamText(item)} className="streaming" />
         : <Markdown text={item.text} />) : null}
       {item.streaming && !item.text ? <span className="inline-block h-3.5 w-1.5 animate-pulse rounded-[1px] bg-foreground/55" /> : null}
     </div>
@@ -232,7 +233,8 @@ export const Reasoning = memo(function Reasoning({ item, source }: { item: ItemO
   const [open, setOpen] = useState(false);
   const detailsRef = useRef<HTMLDivElement>(null);
   const following = useRef(true);
-  const preview = reasoningPreview(item.streaming ? item.text.slice(-4096) : item.text, item.streaming);
+  const append = item.streaming ? streamText(item) : undefined;
+  const preview = reasoningPreview(item.streaming ? append?.tail ?? item.text.slice(-4096) : item.text, item.streaming);
   useLayoutEffect(() => {
     const details = detailsRef.current;
     if (details && item.streaming && following.current) details.scrollTop = details.scrollHeight;
@@ -269,7 +271,7 @@ export const Reasoning = memo(function Reasoning({ item, source }: { item: ItemO
           className="max-h-96 overflow-auto text-sm text-muted-foreground"
         >
           <div data-agent-passage>
-            {item.streaming ? <StreamingMarkdown text={item.text} source={source} /> : <Markdown text={item.text} />}
+            {item.streaming ? <StreamingMarkdown text={item.text} source={source} append={append} /> : <Markdown text={item.text} />}
           </div>
         </WorkLogDetails>
       ) : null}

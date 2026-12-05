@@ -352,8 +352,17 @@ impl Agent for CodexAgent {
     fn history_edit_capabilities(&self) -> HistoryEditCapabilities {
         HistoryEditCapabilities {
             rollback_conversation: true,
+            delete_conversation: Some(true),
             ..Default::default()
         }
+    }
+
+    async fn delete_conversation(&self, native_id: &str) -> Result<()> {
+        self.app()
+            .await?
+            .call("thread/delete", json!({"threadId": native_id}))
+            .await?;
+        Ok(())
     }
 
     async fn rollback_conversation(

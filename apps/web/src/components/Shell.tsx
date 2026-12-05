@@ -12,13 +12,12 @@ import { EmptyState } from "./EmptyState";
 import { PaneResizeHandle } from "./PaneResizeHandle";
 import { NewThread } from "./chat/NewThread";
 import { ThreadView } from "./chat/ThreadView";
+import { SettingsRoute } from "./settings/SettingsRoute";
 import { SidebarContent, isQuickChatFolder, isScratchOrTempPath } from "./sidebar/Sidebar";
 import { Button } from "./ui/button";
 import { Dialog, DialogDescription, DialogPopup, DialogTitle, Tip } from "./ui/overlay";
-import { Spinner } from "./ui/primitives";
 import { WindowControls } from "./WindowChrome";
 
-const SettingsView = lazy(() => import("./settings/SettingsView").then((module) => ({ default: module.SettingsView })));
 const CommandPalette = lazy(() => import("./CommandPalette").then((module) => ({ default: module.CommandPalette })));
 
 function SearchOverlay() {
@@ -148,8 +147,17 @@ function Toasts() {
   );
 }
 
-export function Shell() {
+function MainRoute() {
   const route = useStore((s) => s.route);
+  switch (route.view) {
+    case "thread": return <ThreadView key={route.threadId} threadId={route.threadId} />;
+    case "new": return <NewThread projectPath={route.projectPath} agentId={route.agentId} />;
+    case "settings": return <SettingsRoute section={route.section} />;
+    default: return <EmptyState />;
+  }
+}
+
+export function Shell() {
   const collapsed = useSidebarCollapsed();
   const savedWidth = usePrefs((s) => s.sidebarWidth);
   const shellRef = useRef<HTMLDivElement>(null);
@@ -306,17 +314,7 @@ export function Shell() {
       </aside>
       <MobileSidebar />
       <main className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-background">
-        {route.view === "thread" ? (
-          <ThreadView key={route.threadId} threadId={route.threadId} />
-        ) : route.view === "new" ? (
-          <NewThread projectPath={route.projectPath} agentId={route.agentId} />
-        ) : route.view === "settings" ? (
-          <Suspense fallback={<Spinner className="mx-auto my-8 text-muted-foreground" />}>
-            <SettingsView section={route.section} />
-          </Suspense>
-        ) : (
-          <EmptyState />
-        )}
+        <MainRoute />
       </main>
       <SearchOverlay />
       <WindowControls />

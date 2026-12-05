@@ -109,6 +109,11 @@ impl Connection {
             }
             subscription.seq = *seq;
         }
+        if let ServerEvent::ThreadsRemoved { thread_ids } = event {
+            for id in thread_ids {
+                self.subscriptions.remove(id);
+            }
+        }
         true
     }
 
@@ -230,11 +235,33 @@ async fn call(
         "projects.update" => output(core.update_project(parse(params)?)?),
         "threads.list" => output(core.threads(parse(params)?)?),
         "threads.setDeleted" => {
-            let params = parse(params)?;
-            let core = core.clone();
-            tokio::task::spawn_blocking(move || core.set_thread_deleted(params))
+            let params: ThreadSetDeletedParams = parse(params)?;
+            if params.purge == Some(true) {
+                client.desktop()?;
+                if !params.deleted {
+                    return Err(bad_request("Purge requires deleting the conversation"));
+                }
+                let core = core.clone();
+                tokio::spawn(async move {
+                    let summary = core
+                        .indexed_thread(&params.thread_id)?
+                        .ok_or_else(|| crate::not_found("Unknown thread"))?;
+                    let agent = core.registry().get(&summary.agent_id)?;
+                    if agent.history_edit_capabilities().delete_conversation != Some(true) {
+                        return Err(bad_request(
+                            "The agent cannot permanently delete conversations",
+                        ));
+                    }
+                    core.thread(&params.thread_id).await?.purge().await
+                })
                 .await
                 .map_err(internal)??;
+            } else {
+                let core = core.clone();
+                tokio::task::spawn_blocking(move || core.set_thread_deleted(params))
+                    .await
+                    .map_err(internal)??;
+            }
             empty()
         }
         "threads.active" => output(core.active_threads()?),

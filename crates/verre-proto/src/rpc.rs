@@ -594,6 +594,9 @@ pub struct ThreadUpdateParams {
 pub struct ThreadSetDeletedParams {
     pub thread_id: String,
     pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub purge: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
