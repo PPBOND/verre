@@ -136,7 +136,7 @@ export function FilesPanel({ cwd, focus, file }: { cwd: string; focus: number; f
         {file ? (
           <PaneResizeHandle
             side="right"
-            className="start-0 z-10 w-2 hover:bg-ring/15 active:bg-ring/20 after:pointer-events-none after:absolute after:top-1/2 after:left-1/2 after:h-7 after:w-0.5 after:-translate-1/2 after:rounded-full after:bg-muted-foreground/40 hover:after:bg-ring"
+            className="start-0 z-10 w-1.5 hover:bg-ring/15 active:bg-ring/20 after:pointer-events-none after:absolute after:top-1/2 after:left-1/2 after:h-7 after:w-0.5 after:-translate-1/2 after:rounded-full after:bg-muted-foreground/40 hover:after:bg-ring"
             label={t("files.resizeTree")}
             resolveWidth={(width, containerWidth) =>
               Math.max(FILE_TREE_MIN, Math.min(DRAWER_MAX, containerWidth - FILE_PREVIEW_MIN, width))

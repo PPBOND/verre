@@ -399,6 +399,13 @@ kbd,
   background: transparent;
 }
 
+.file-preview-scrollbar::-webkit-scrollbar {
+  width: 10px;
+}
+
+.thread-scrollbar::-webkit-scrollbar {
+  width: 8px;
+}
 .thread-scrollbar::-webkit-scrollbar-thumb:vertical {
   min-height: 28px;
   border-radius: 999px;
