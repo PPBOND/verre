@@ -69,7 +69,7 @@ export function TimelineRail({ markers, onJump }: { markers: TimelineMarker[]; o
       aria-valuemax={last + 1}
       aria-valuenow={index + 1}
       aria-valuetext={label}
-      className="group/rail absolute inset-y-5 end-3 z-10 w-5 touch-none cursor-ns-resize rounded-md outline-none hover:bg-muted/80 focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+      className="group/rail absolute inset-y-5 end-[var(--thread-rail-end,12px)] z-10 w-[var(--thread-rail-width,20px)] touch-none cursor-ns-resize rounded-md outline-none hover:bg-muted/80 focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       onPointerDown={(event) => {
         if (event.button !== 0) return;
         dragging.current = true;
