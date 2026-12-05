@@ -90,7 +90,12 @@ export function ThreadView({ threadId }: { threadId: string }) {
   return (
     <div className="@container/thread relative flex min-h-0 min-w-0 flex-1">
       <div className={cn("flex min-h-0 min-w-0 flex-1", gitOpen && "@max-[48rem]/thread:flex-col")}>
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <div className={cn(
+          "flex min-h-0 min-w-0 flex-1 flex-col",
+          drawer && (gitOpen
+            ? "@min-[48rem]/thread:[--thread-rail-width:10px] @min-[48rem]/thread:[--thread-rail-end:8px]"
+            : "md:[--thread-rail-width:10px] md:[--thread-rail-end:8px]"),
+        )}>
           {summary ? <ThreadHeader thread={thread} threadId={threadId} gitOpen={gitOpen} /> : <BareHeader />}
           {failure && !thread ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 px-(--workspace-gutter) text-sm text-muted-foreground">

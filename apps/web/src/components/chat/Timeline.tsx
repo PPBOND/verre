@@ -1722,7 +1722,7 @@ function ScrollingTimeline({
           isPrimary && "thread-scrollbar",
         )}
       >
-        <div ref={attachContent} className="mx-auto w-full max-w-(--chat-content-max-width) px-(--workspace-gutter) pt-4 pb-8">
+        <div ref={attachContent} className="mx-auto w-full max-w-(--chat-content-max-width) ps-(--workspace-gutter) pe-[var(--thread-rail-width,var(--workspace-gutter))] pt-4 pb-8">
           {canLoadMore ? (
             <div className="mb-4 flex justify-center">
               <Button
