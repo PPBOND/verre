@@ -626,7 +626,6 @@ impl Builder {
                             old_text,
                             new_text,
                             unified,
-                            created: None,
                         });
                     } else if let Some(stats) = render.msgs(9).find_map(|c| c.path(&[4, 2])) {
                         tool.content.push(ToolContent::Text {

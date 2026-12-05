@@ -129,7 +129,7 @@ export function GitChangesWorkspace({ cwd, active, initialPath }: { cwd: string;
                 <span className="min-w-0 flex-1 truncate font-mono text-xs" title={file.path}>{file.path}</span>
                 {file.status !== "deleted" ? <OpenFileButton cwd={status?.root ?? cwd} path={file.path} /> : null}
               </div>
-              <GitReview key={file.path} cwd={cwd} file={file} revision={revision} visible={active} />
+              <GitReview key={file.path} cwd={cwd} repoRoot={status?.root ?? cwd} file={file} revision={revision} visible={active} />
             </>
           ) : status ? <p className="p-6 text-center text-sm text-muted-foreground">{t("changes.clean")}</p> : <Spinner className="mx-auto mt-6" />}
         </div>

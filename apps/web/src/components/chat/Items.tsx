@@ -73,7 +73,7 @@ const COLLAPSE_HEIGHT_PX = 176;
 function CollapsibleUserText({ itemId, text }: { itemId: string; text: string }) {
   const t = useT();
   const innerRef = useRef<HTMLDivElement>(null);
-  const [overflowing, setOverflowing] = useState(false);
+  const [overflowing, setOverflowing] = useState<boolean | null>(null);
   const [expanded, setExpanded] = useState(false);
   useFindReveal((id) => id === itemId, () => setExpanded(true));
 
@@ -91,6 +91,7 @@ function CollapsibleUserText({ itemId, text }: { itemId: string; text: string })
     <>
       <div
         className={cn(
+          overflowing === null && !expanded && "max-h-[188px] overflow-hidden",
           overflowing &&
             !expanded &&
             "max-h-44 overflow-hidden [mask-image:linear-gradient(to_bottom,black_calc(100%-1.75rem),transparent)]",

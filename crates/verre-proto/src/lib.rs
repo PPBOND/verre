@@ -407,9 +407,6 @@ pub enum ToolContent {
         old_text: Option<String>,
         new_text: Option<String>,
         unified: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        created: Option<bool>,
     },
     Terminal {
         command: Option<String>,

@@ -218,6 +218,7 @@ impl Repository {
             &output.data,
             &[u8::from(output.truncated)],
         ]);
+        let renamed = old.is_some();
         let mut result = GitReviewResult {
             old_path: Some(old.unwrap_or_else(|| path.clone())),
             path,
@@ -241,7 +242,7 @@ impl Repository {
             .take(3)
             .any(|line| line.starts_with("deleted file mode "))
             && absolute.is_file();
-        if patch
+        if !renamed && patch
             .lines()
             .take(3)
             .any(|line| line.starts_with("new file mode "))
@@ -280,7 +281,7 @@ impl Repository {
                     tokio::task::spawn_blocking(move || read_file(Some(&root), &path, false))
                         .await
                         .map_err(crate::internal)??;
-                if !replaced {
+                if !replaced && !renamed {
                     result.old_path = None;
                 }
                 if let (

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { scrollAnchorDelta } from "../src/components/chat/timelineScroll.ts";
 import { lowerBound } from "../src/lib/lowerBound.ts";
 import { prependHistory, readOlderBatch, THREAD_PAGE_SIZE } from "../src/state/threadHistory.ts";
 import { emitLiveText, resetThreadEvents, subscribeThreadText, threadEvents } from "../src/state/liveText.ts";
@@ -76,6 +77,14 @@ test("a jump handles sparse ordinals and overlaps, and discards an abandoned res
   });
   assert.equal(abandoned, null);
   assert(!known.has("stale"));
+});
+
+test("restoring an anchor keeps a collapsed message within the viewport", () => {
+  const scroller = { getBoundingClientRect: () => ({ top: 100 }) };
+  const row = { getBoundingClientRect: () => ({ top: 120, height: 180 }) };
+  assert.equal(scrollAnchorDelta(scroller, row, -3760), 20);
+  assert.equal(scrollAnchorDelta(scroller, row, -20), 40);
+  assert.equal(scrollAnchorDelta(scroller, row, 10), 10);
 });
 
 test("streaming keeps the latest text synchronously and notifies once per frame", () => {

@@ -706,9 +706,8 @@ impl Session for Live {
         let input = mapping::input(content.clone())?;
         let _operation = self.operations.lock().await;
         let active = {
-            let mut state = self.state.lock().unwrap();
+            let state = self.state.lock().unwrap();
             check_open(&state)?;
-            state.cancelling = state.active.is_some();
             state.active.clone()
         };
         if let Some(turn) = active {
@@ -753,8 +752,9 @@ impl Session for Live {
     async fn interrupt(&self) -> Result<()> {
         let _operation = self.operations.lock().await;
         let active = {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             check_open(&state)?;
+            state.cancelling = state.active.is_some();
             state.active.clone()
         };
         if let Some(turn) = active {

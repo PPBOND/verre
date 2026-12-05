@@ -13,8 +13,15 @@ export type ReviewRange = { side: ReviewSide; startLine: number; endLine: number
 type Point = { side: ReviewSide; line: number; group: string; contextLine?: number };
 type Draft = ReviewRange & { id: string; text: string; anchor: HTMLElement; textRange?: Range };
 
-export function useReview({ cwd, path, oldPath, snapshot, notes, blocked }: {
+function workspacePath(root: string, path: string) {
+  if (!root || /^(?:[A-Za-z]:)?[/\\]/.test(path)) return path;
+  const windows = /^[A-Za-z]:|^\\\\/.test(root);
+  return root.replace(/[/\\]+$/, "") + (windows ? "\\" + path.replaceAll("/", "\\") : "/" + path);
+}
+
+export function useReview({ cwd, path, oldPath, snapshot, notes, blocked, repoRoot, resolvedPath }: {
   cwd: string; path: string; oldPath?: string; snapshot: string; notes: ReviewNote[]; blocked?: string;
+  repoRoot?: string; resolvedPath?: string;
 }) {
   const [added, setAdded] = useState<ReviewNote[]>([]);
   const saved = useMemo(() => [...notes, ...added.filter((note) => !notes.some((entry) => entry.id === note.id))], [notes, added]);
@@ -71,7 +78,9 @@ export function useReview({ cwd, path, oldPath, snapshot, notes, blocked }: {
       setAdded((current) => current.some((entry) => entry.id === note.id) ? current : [...current, note]);
       setDraft(null);
       setNotesOpen(false);
-      if (route.view === "thread") actions.stageReview(route.threadId, note);
+      if (route.view === "thread") {
+        actions.stageReview(route.threadId, { ...note, agentPath: workspacePath(repoRoot ?? cwd, resolvedPath ?? note.path) });
+      }
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -87,7 +96,7 @@ export function useReview({ cwd, path, oldPath, snapshot, notes, blocked }: {
     stage: (note: ReviewNote) => {
       const route = useStore.getState().route;
       if (route.view === "thread") {
-        actions.stageReview(route.threadId, note);
+        actions.stageReview(route.threadId, { ...note, agentPath: workspacePath(repoRoot ?? cwd, resolvedPath ?? note.path) });
         setNotesOpen(false);
       }
     },

@@ -422,10 +422,10 @@ export function Composer(props: ComposerProps) {
   const defaultSendMode = canSteer ? runningSendMode : "queue";
   const alternateSendMode = canSteer ? (defaultSendMode === "queue" ? "steer" : "queue") : null;
 
-  const reviewLabel = (note: (typeof reviews)[number]) => {
+  const reviewLabel = (note: (typeof reviews)[number], path = note.path) => {
     const end = note.startLine === note.endLine ? "" : `–${note.endLine}`;
     const side = note.side === "source" ? "" : ` · ${t(note.side === "old" ? "review.old" : "review.new")}`;
-    return `${note.path}:${note.startLine}${end}${side}`;
+    return `${path}:${note.startLine}${end}${side}`;
   };
   const submit = async (mode: ThreadSendMode = defaultSendMode) => {
     if (!canSend) return;
@@ -434,7 +434,7 @@ export function Composer(props: ComposerProps) {
     const message = [
       ...replies.map((reply) => `${quoteBlock(reply.quote)}\n\n${reply.text}`),
       text,
-      ...reviews.map((note) => `${reviewLabel(note)}\n${note.text}`),
+      ...reviews.map((note) => `${reviewLabel(note, note.agentPath)}\n${note.text}`),
     ].filter((part) => part.trim()).join("\n\n");
     if (message) content.push({ type: "text", text: message });
     for (const image of attachments) content.push({ type: "image", mimeType: image.mimeType, data: image.data, uri: null });

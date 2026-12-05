@@ -688,6 +688,7 @@ impl Core {
         }
         let mut entries: Vec<_> = entries.into_values().collect();
         entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.thread.updated_at));
+        let can_purge = agent.history_edit_capabilities().delete_conversation == Some(true);
         for mut entry in entries {
             if self.created_here(&entry.thread.id) {
                 entry.thread.source = verre_proto::ThreadSource::Verre;
@@ -696,6 +697,15 @@ impl Core {
             }
             let previous = known.remove(&entry.thread.id).unwrap_or_default();
             if previous.0.as_ref() != Some(&entry.mark) {
+                let _history_guard = if can_purge {
+                    Some(self.history_edits.read().await)
+                } else {
+                    None
+                };
+                if can_purge && self.thread_purged(&entry.thread.id) {
+                    synced.scanned += 1;
+                    continue;
+                }
                 let title = self.overlay(entry.thread.clone()).title;
                 let store = self.store.clone();
                 let mark = entry.mark.clone();
@@ -764,6 +774,8 @@ impl Core {
         budget: Option<Duration>,
     ) -> Result<()> {
         let id = agent.id();
+        let capabilities = agent.history_edit_capabilities();
+        let can_purge = capabilities.delete_conversation == Some(true);
         if synced.queue.is_empty() {
             self.progress(id, synced.total, synced.total, true);
             return Ok(());
@@ -781,15 +793,16 @@ impl Core {
             }
             let (thread, mark) = synced.queue.pop().unwrap();
             first = false;
-            let _history_guard = if agent.history_edit_capabilities().rollback_conversation {
+            let _history_guard = if can_purge || capabilities.rollback_conversation {
                 Some(self.history_edits.read().await)
             } else {
                 None
             };
-            if self
-                .sessions
-                .get(&thread.id)
-                .is_some_and(|thread| thread.is_live() || thread.history_reload_needed())
+            if (can_purge && self.thread_purged(&thread.id))
+                || self
+                    .sessions
+                    .get(&thread.id)
+                    .is_some_and(|thread| thread.is_live() || thread.history_reload_needed())
             {
                 synced.scanned += 1;
                 continue;
@@ -813,7 +826,13 @@ impl Core {
                     let saved = thread.clone();
                     let (changes, transcript) = blocking(move || {
                         let projection = Projection::from_history(&saved, &transcript.items);
-                        let changes = store.index(&saved, Some(&mark), &projection, &title)?;
+                        let changes = store.index_history(
+                            &saved,
+                            &mark,
+                            &projection,
+                            &transcript.usage,
+                            &title,
+                        )?;
                         Ok((changes, transcript))
                     })
                     .await?;
@@ -941,6 +960,38 @@ impl Core {
         blocking(move || native::codex_fallback(&root, &id, paths)).await
     }
 
+    #[cfg(feature = "codex")]
+    fn history_projection_root(&self, summary: &ThreadSummary) -> Option<std::path::PathBuf> {
+        if summary.agent_id != "codex" || summary.live || self.history_rolled_back(summary) {
+            return None;
+        }
+        let registry = self.registry();
+        let root = registry.history_paths.get("codex")?.first()?;
+        let compressed = {
+            let paths = self.codex_rollouts.read().unwrap();
+            paths
+                .as_ref()
+                .filter(|paths| &paths.root == root)
+                .and_then(|paths| paths.paths.get(&summary.native_id))
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .any(|path| path.extension().is_some_and(|ext| ext == "zst"))
+                })
+        };
+        if compressed.or_else(|| {
+            self.store
+                .history_mark(&summary.id)
+                .ok()
+                .flatten()
+                .map(|mark| mark.contains(":compressed"))
+        }) != Some(false)
+        {
+            return None;
+        }
+        Some(root.clone())
+    }
+
     pub(crate) async fn read_history_page(
         &self,
         summary: &ThreadSummary,
@@ -949,34 +1000,7 @@ impl Core {
     ) -> Option<ThreadItemsResult> {
         #[cfg(feature = "codex")]
         {
-            if summary.agent_id != "codex" || summary.live || self.history_rolled_back(summary) {
-                return None;
-            }
-            let registry = self.registry();
-            let root = registry.history_paths.get("codex")?.first()?;
-            let compressed = {
-                let paths = self.codex_rollouts.read().unwrap();
-                paths
-                    .as_ref()
-                    .filter(|paths| &paths.root == root)
-                    .and_then(|paths| paths.paths.get(&summary.native_id))
-                    .map(|parts| {
-                        parts
-                            .iter()
-                            .any(|path| path.extension().is_some_and(|ext| ext == "zst"))
-                    })
-            };
-            if compressed.or_else(|| {
-                self.store
-                    .history_mark(&summary.id)
-                    .ok()
-                    .flatten()
-                    .map(|mark| mark.contains(":compressed"))
-            }) != Some(false)
-            {
-                return None;
-            }
-            let root = root.clone();
+            let root = self.history_projection_root(summary)?;
             let id = summary.native_id.clone();
             blocking(move || native::codex_projection_page(&root, &id, before, limit))
                 .await
@@ -986,6 +1010,67 @@ impl Core {
         #[cfg(not(feature = "codex"))]
         {
             let _ = (summary, before, limit);
+            None
+        }
+    }
+
+    pub(crate) async fn find_history_projection(
+        &self,
+        summary: &ThreadSummary,
+        query: &str,
+    ) -> Option<verre_proto::rpc::ThreadFindResult> {
+        #[cfg(feature = "codex")]
+        {
+            let root = self.history_projection_root(summary)?;
+            let id = summary.native_id.clone();
+            let query = query.to_owned();
+            blocking(move || native::codex_projection_find(&root, &id, &query))
+                .await
+                .ok()
+                .flatten()
+        }
+        #[cfg(not(feature = "codex"))]
+        {
+            let _ = (summary, query);
+            None
+        }
+    }
+
+    pub(crate) async fn fetch_projection_usage(
+        &self,
+        summary: &ThreadSummary,
+    ) -> Option<verre_proto::ThreadUsage> {
+        #[cfg(feature = "codex")]
+        {
+            let root = self.history_projection_root(summary)?;
+            let parts = self
+                .codex_rollouts
+                .read()
+                .unwrap()
+                .as_ref()
+                .filter(|cached| cached.root == root)
+                .and_then(|cached| cached.paths.get(&summary.native_id))
+                .cloned();
+            let native_id = summary.native_id.clone();
+            let usage = blocking(move || native::codex_usage(&root, &native_id, parts))
+                .await
+                .ok()?;
+            if usage == verre_proto::ThreadUsage::default() {
+                return None;
+            }
+            let _history_guard = self.history_edits.read().await;
+            if self.thread_purged(&summary.id) {
+                return None;
+            }
+            let store = self.store.clone();
+            let id = summary.id.clone();
+            blocking(move || store.remember_history_usage(&id, usage))
+                .await
+                .ok()
+        }
+        #[cfg(not(feature = "codex"))]
+        {
+            let _ = summary;
             None
         }
     }
@@ -1080,12 +1165,13 @@ impl Core {
         loop {
             self.index_requested.notified().await;
             time::sleep(Duration::from_millis(500)).await;
-            for actor in self
-                .sessions
-                .snapshot()
-                .into_iter()
-                .filter(|actor| actor.needs_indexing())
-            {
+            let mut waiting_for_text = false;
+            for actor in self.sessions.snapshot() {
+                let (ready, pending_text) = actor.index_readiness();
+                waiting_for_text |= pending_text;
+                if !ready {
+                    continue;
+                }
                 let _history_guard = self.history_edits.read().await;
                 let store = self.store.clone();
                 let core = self.clone();
@@ -1101,6 +1187,9 @@ impl Core {
                     Ok(changes) => self.publish_history(changes),
                     Err(error) => self.home.log(&format!("Indexing live history: {error}")),
                 }
+            }
+            if waiting_for_text {
+                self.index_requested.notify_one();
             }
             if self
                 .project_refresh_requested
@@ -1358,6 +1447,13 @@ mod tests {
             Ok(())
         }
 
+        fn history_edit_capabilities(&self) -> verre_proto::HistoryEditCapabilities {
+            verre_proto::HistoryEditCapabilities {
+                delete_conversation: (self.id == "codex").then_some(true),
+                ..Default::default()
+            }
+        }
+
         async fn read(&self, _: &str, _: Option<&Path>) -> Result<Transcript> {
             if self.id == "deepseek" {
                 return Err(AgentError::new(
@@ -1443,7 +1539,7 @@ mod tests {
 
     #[tokio::test]
     async fn purge_cleans_local_records_only_after_the_agent_deletes_the_session() {
-        use verre_proto::{rpc::ThreadSetDeletedParams, RawDirection, RawEntry};
+        use verre_proto::{RawDirection, RawEntry, rpc::ThreadSetDeletedParams};
 
         let root = tempfile::tempdir().unwrap();
         let agent = Arc::new(InventoryAgent {
@@ -1457,31 +1553,54 @@ mod tests {
         let core = Core::new(home, registry);
         let native = record("purge-fixture");
         let thread = summary("codex", native.clone());
-        core.store.mark(&thread, None, "mark", &thread.title).unwrap();
-        core.home.write_raw(&thread.id, &[RawEntry {
-            ts: 0,
-            direction: RawDirection::Received,
-            text: "fixture log".into(),
-        }]).unwrap();
+        core.store
+            .mark(&thread, None, "mark", &thread.title)
+            .unwrap();
+        core.home
+            .write_raw(
+                &thread.id,
+                &[RawEntry {
+                    ts: 0,
+                    direction: RawDirection::Received,
+                    text: "fixture log".into(),
+                }],
+            )
+            .unwrap();
         let actor = core.thread(&thread.id).await.unwrap();
 
         assert!(actor.purge().await.is_err());
         assert!(!core.thread_deleted(&thread.id));
         assert_eq!(core.home.read_raw(&thread.id).unwrap().len(), 1);
 
-        *agent.listing.lock().unwrap() = Ok(SessionPage { sessions: vec![native], ..Default::default() });
+        *agent.listing.lock().unwrap() = Ok(SessionPage {
+            sessions: vec![native],
+            ..Default::default()
+        });
         actor.purge().await.unwrap();
         assert!(agent.list(None).await.unwrap().sessions.is_empty());
         assert!(core.store.get(&thread.id).unwrap().is_none());
         assert!(core.home.read_raw(&thread.id).unwrap().is_empty());
         assert!(core.sessions.get(&thread.id).is_none());
 
-        core.store.mark(&thread, None, "stale", &thread.title).unwrap();
-        assert!(core.set_thread_deleted(ThreadSetDeletedParams {
-            thread_id: thread.id,
-            deleted: false,
-            purge: None,
-        }).is_err());
+        *agent.listing.lock().unwrap() = Ok(SessionPage {
+            sessions: vec![record("purge-fixture")],
+            ..Default::default()
+        });
+        core.refresh_history().await;
+        core.thread_changed(thread.clone());
+        assert!(core.store.get(&thread.id).unwrap().is_none());
+
+        core.store
+            .mark(&thread, None, "stale", &thread.title)
+            .unwrap();
+        assert!(
+            core.set_thread_deleted(ThreadSetDeletedParams {
+                thread_id: thread.id,
+                deleted: false,
+                purge: None,
+            })
+            .is_err()
+        );
     }
 
     #[cfg(feature = "acp")]
@@ -1803,8 +1922,19 @@ mod tests {
         core.store
             .mark(&summary, None, "indexed:source", "Local")
             .unwrap();
+        let usage = ThreadUsage {
+            last_turn: Some(verre_proto::TokenUsage {
+                context_used: Some(120),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        core.store
+            .remember_history_usage(&summary.id, usage.clone())
+            .unwrap();
 
         let opened = core.open_thread(&summary.id, Some(2)).await.unwrap();
+        assert_eq!(opened.usage, usage);
         assert_eq!(
             opened
                 .items
@@ -1819,6 +1949,7 @@ mod tests {
                 thread_id: summary.id.clone(),
                 before: opened.items[0].ordinal,
                 limit: Some(2),
+                snapshot_seq: Some(opened.seq),
             })
             .await
             .unwrap();
@@ -1844,6 +1975,16 @@ mod tests {
         let snapshot = actor.snapshot(None);
         assert_eq!(snapshot.items.len(), 4);
         assert!(snapshot.seq > opened.seq + 1);
+        let stale = core
+            .thread_page(ThreadItemsParams {
+                thread_id: summary.id,
+                before: opened.items[0].ordinal,
+                limit: Some(2),
+                snapshot_seq: Some(opened.seq),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code, ErrorCode::HistoryChanged);
     }
 
     #[cfg(feature = "codex")]

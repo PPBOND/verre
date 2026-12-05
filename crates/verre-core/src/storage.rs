@@ -7,11 +7,11 @@ use std::{
 };
 
 use rusqlite::{
-    params, Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction,
-    TransactionBehavior,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
+    params,
 };
-use verre_agent_api::{session_is_internal, Result};
-use verre_proto::{rpc::SearchHit, ThreadParent, ThreadSource, ThreadStatus, ThreadSummary};
+use verre_agent_api::{Result, session_is_internal};
+use verre_proto::{ThreadParent, ThreadSource, ThreadStatus, ThreadSummary, rpc::SearchHit};
 
 use crate::{
     history::Mark,
@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS documents (thread TEXT NOT NULL, row_id INTEGER NOT N
 CREATE TABLE IF NOT EXISTS message_items (row_id INTEGER PRIMARY KEY, thread TEXT NOT NULL, item TEXT NOT NULL, mark TEXT);
 CREATE INDEX IF NOT EXISTS message_items_thread ON message_items(thread);
 CREATE TABLE IF NOT EXISTS thread_options (thread TEXT PRIMARY KEY, options TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS thread_usage (thread TEXT PRIMARY KEY, usage TEXT NOT NULL);
 ";
 
 const SUMMARY: &str = "coalesce((SELECT json_set(summary,'$.archived',json(iif(t.archived,'true','false'))) FROM attached WHERE id=t.id),t.summary), l.data,
@@ -399,7 +400,38 @@ impl Index {
         projection: &Projection,
         title: &str,
     ) -> Result<Changes> {
-        self.change(thread, None, Some((mark, projection)), title)
+        self.change(thread, None, Some((mark, projection, None)), title)
+    }
+
+    pub fn index_history(
+        &self,
+        thread: &ThreadSummary,
+        mark: &str,
+        projection: &Projection,
+        usage: &verre_proto::ThreadUsage,
+        title: &str,
+    ) -> Result<Changes> {
+        let usage = (*usage != verre_proto::ThreadUsage::default()).then_some(usage);
+        self.change(thread, None, Some((Some(mark), projection, usage)), title)
+    }
+
+    pub fn history_usage(&self, id: &str) -> Result<Option<verre_proto::ThreadUsage>> {
+        let conn = self.0.lock().unwrap();
+        stored_history_usage(&conn, id)
+    }
+
+    pub fn remember_history_usage(
+        &self,
+        id: &str,
+        usage: verre_proto::ThreadUsage,
+    ) -> Result<verre_proto::ThreadUsage> {
+        let conn = self.0.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO thread_usage SELECT id,?2 FROM threads WHERE id=?1",
+            params![id, json(&usage)?],
+        )
+        .map_err(internal)?;
+        Ok(stored_history_usage(&conn, id)?.unwrap_or(usage))
     }
 
     pub fn attached(&self, thread: &ThreadSummary, title: &str) -> Result<()> {
@@ -410,7 +442,7 @@ impl Index {
         &self,
         thread: &ThreadSummary,
         native: Option<(Option<&str>, &str)>,
-        projection: Option<(Option<&str>, &Projection)>,
+        projection: Option<(Option<&str>, &Projection, Option<&verre_proto::ThreadUsage>)>,
         title: &str,
     ) -> Result<Changes> {
         let mut conn = self.0.lock().unwrap();
@@ -435,8 +467,8 @@ impl Index {
             });
         let chosen = deepseek.as_ref().unwrap_or(chosen);
         let new_calls = projection
-            .filter(|(mark, _)| mark.is_none() || !chosen.live)
-            .map(|(_, projection)| call_rows(&projection.calls))
+            .filter(|(mark, _, _)| mark.is_none() || !chosen.live)
+            .map(|(_, projection, _)| call_rows(&projection.calls))
             .transpose()?;
         // Re-projecting an unchanged transcript leaves every link as it was; skipping the relink
         // keeps bulk reindexing from rescanning all possible children of each parent. A workspace
@@ -476,7 +508,7 @@ impl Index {
             )
             .map_err(internal)?;
         }
-        if let Some((mark, projection)) = projection {
+        if let Some((mark, projection, usage)) = projection {
             if mark.is_none() || !chosen.live {
                 tx.execute(
                     "UPDATE threads SET prompt=?2, indexed=?3 WHERE id=?1",
@@ -484,6 +516,13 @@ impl Index {
                 )
                 .map_err(internal)?;
                 replace_documents(&tx, &thread.id, mark, &projection.messages)?;
+                if let Some(usage) = usage {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO thread_usage VALUES (?1,?2)",
+                        params![thread.id, json(usage)?],
+                    )
+                    .map_err(internal)?;
+                }
                 if let Some(rows) = new_calls.as_ref().filter(|_| calls_changed) {
                     tx.execute("DELETE FROM calls WHERE parent=?1", [&thread.id])
                         .map_err(internal)?;
@@ -561,6 +600,7 @@ impl Index {
                 "DELETE FROM documents WHERE thread=?1",
                 "DELETE FROM message_items WHERE thread=?1",
                 "DELETE FROM thread_options WHERE thread=?1",
+                "DELETE FROM thread_usage WHERE thread=?1",
             ] {
                 tx.execute(sql, [&id]).map_err(internal)?;
             }
@@ -697,6 +737,18 @@ impl Index {
     }
 }
 
+fn stored_history_usage(conn: &Connection, id: &str) -> Result<Option<verre_proto::ThreadUsage>> {
+    conn.query_row(
+        "SELECT usage FROM thread_usage WHERE thread=?1",
+        [id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(internal)?
+    .map(|value| serde_json::from_str(&value).map_err(internal))
+    .transpose()
+}
+
 fn migrate_internal(conn: &mut Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let exists: bool = tx.query_row(
@@ -796,6 +848,7 @@ fn migrate_internal(conn: &mut Connection) -> rusqlite::Result<()> {
         "DELETE FROM message_items WHERE NOT EXISTS(SELECT 1 FROM documents d
              WHERE d.thread=message_items.thread AND d.row_id=message_items.row_id);
          DELETE FROM thread_options WHERE thread NOT IN (SELECT id FROM threads);
+         DELETE FROM thread_usage WHERE thread NOT IN (SELECT id FROM threads);
          UPDATE threads SET indexed=NULL WHERE indexed IS NOT NULL AND EXISTS(
              SELECT 1 FROM documents d WHERE d.thread=threads.id AND d.row_id>0
              AND NOT EXISTS(SELECT 1 FROM message_items i WHERE i.row_id=d.row_id
@@ -1327,23 +1380,27 @@ mod tests {
         let child = migrated.get("codex:child").unwrap().unwrap();
         assert!(child.internal);
         assert_eq!(child.parent.unwrap().thread_id, "codex:parent");
-        assert!(migrated
-            .marks("codex")
-            .unwrap()
-            .iter()
-            .any(|(id, mark, _)| {
-                id == "codex:child" && mark.as_deref() == Some("legacy-mark")
-            }));
+        assert!(
+            migrated
+                .marks("codex")
+                .unwrap()
+                .iter()
+                .any(|(id, mark, _)| {
+                    id == "codex:child" && mark.as_deref() == Some("legacy-mark")
+                })
+        );
         let hits = migrated
             .search("Legacy child", 10, "{}", EVERYTHING, |_| true)
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].thread.internal);
-        assert!(migrated
-            .marks("codex")
-            .unwrap()
-            .iter()
-            .all(|(_, _, indexed)| indexed.is_none()));
+        assert!(
+            migrated
+                .marks("codex")
+                .unwrap()
+                .iter()
+                .all(|(_, _, indexed)| indexed.is_none())
+        );
     }
 
     #[test]
@@ -1810,10 +1867,12 @@ mod tests {
                 "parent",
             )
             .unwrap();
-        assert!(changes
-            .upserted
-            .iter()
-            .all(|thread| thread.id != "codex:child"));
+        assert!(
+            changes
+                .upserted
+                .iter()
+                .all(|thread| thread.id != "codex:child")
+        );
         assert_eq!(linked(), [("codex:child".into(), "codex:parent".into())]);
         // Proof that unchanged calls skip the children: a link removed behind the index's back
         // stays removed, where relinking would have restored it.
@@ -1833,10 +1892,12 @@ mod tests {
         let changes = index
             .index(&parent, Some("p4"), &projection(Vec::new()), "parent")
             .unwrap();
-        assert!(changes
-            .upserted
-            .iter()
-            .any(|thread| thread.id == "codex:child"));
+        assert!(
+            changes
+                .upserted
+                .iter()
+                .any(|thread| thread.id == "codex:child")
+        );
         assert!(linked().is_empty());
     }
 
@@ -1909,11 +1970,13 @@ mod tests {
                 .unwrap();
             assert_eq!(columns, 2);
         }
-        assert!(migrated
-            .marks("codex")
-            .unwrap()
-            .iter()
-            .all(|(_, _, indexed)| indexed.is_none()));
+        assert!(
+            migrated
+                .marks("codex")
+                .unwrap()
+                .iter()
+                .all(|(_, _, indexed)| indexed.is_none())
+        );
         let hits = migrated
             .search("older", 10, "{}", EVERYTHING, |_| true)
             .unwrap();
@@ -1926,10 +1989,12 @@ mod tests {
             .search("second", 10, "{}", EVERYTHING, |_| true)
             .unwrap();
         assert_eq!(hits[0].item_id.as_deref(), Some("layout:a"));
-        assert!(migrated
-            .search("first", 10, "{}", EVERYTHING, |_| true)
-            .unwrap()
-            .is_empty());
+        assert!(
+            migrated
+                .search("first", 10, "{}", EVERYTHING, |_| true)
+                .unwrap()
+                .is_empty()
+        );
         let indexed = |index: &Index| {
             index
                 .marks("codex")

@@ -124,8 +124,10 @@ export function SettingsView({ section }: { section: SettingsSection }) {
   const chromeClass = useHeaderChromeClass("main-full");
   const updateAvailable = useStore((s) => !!s.updateCheck?.available);
   useEffect(() => {
-    void actions.ensureSettings().catch((error) => toast.error(errorMessage(error)));
-  }, []);
+    if (section !== "appearance" && section !== "threads" && section !== "about") {
+      void actions.ensureSettings().catch((error) => toast.error(errorMessage(error)));
+    }
+  }, [section]);
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <header {...drag} className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 px-(--workspace-gutter)", chromeClass)}>

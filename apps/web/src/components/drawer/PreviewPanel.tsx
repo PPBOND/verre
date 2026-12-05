@@ -69,7 +69,7 @@ function WorkspaceText({ result, cwd, path, line, language, mode, toSource }: {
 }) {
   const t = useT();
   const { content, review: info } = result;
-  const review = useReview({ cwd, path, snapshot: info?.snapshot ?? "", notes: info?.notes ?? [] });
+  const review = useReview({ cwd, path, resolvedPath: result.resolvedPath, snapshot: info?.snapshot ?? "", notes: info?.notes ?? [] });
   const [noteJump, setNoteJump] = useState<{ index: number; request: number }>();
   const [page, setPage] = useState(0);
   const markdownArea = useRef<HTMLDivElement>(null);

@@ -71,9 +71,9 @@ export function useTimelineWindow(
   const count = rows.keys.length;
   const virtual = count - floor > WINDOW_THRESHOLD;
   const reading = reader.current;
-  const key = reading?.key ?? initialKey;
+  const key = initialKey ?? reading?.key;
   const view = Math.max(floor, key ? layout.positions.get(key) ?? floor : count - MIN_TAIL_ROWS);
-  const viewTop = layout.top(view) + (reading && reading.key === rows.keys[view] ? reading.offset : 0);
+  const viewTop = layout.top(view) + (!initialKey && reading && reading.key === rows.keys[view] ? reading.offset : 0);
   const start = virtual
     ? Math.max(floor, followTail
       ? Math.min(count - MIN_TAIL_ROWS, layout.rowAt(layout.top(count) - height - OVERSCAN))

@@ -2,10 +2,10 @@ use std::{collections::HashSet, io::Read};
 
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde_json::json;
-use verre_agent_api::{codex_internal_source, codex_web_source, ItemDraft, Transcript};
+use verre_agent_api::{ItemDraft, Transcript, codex_internal_source, codex_web_source};
 use verre_proto::{
-    rpc::ThreadItemsResult, ContentBlock, Item, ItemKind, StopReason, ThreadUsage, TokenUsage,
-    ToolCall, ToolContent, ToolKind, ToolStatus,
+    ContentBlock, Item, ItemKind, StopReason, ThreadUsage, TokenUsage, ToolCall, ToolContent,
+    ToolKind, ToolStatus, rpc::ThreadItemsResult,
 };
 use verre_store_antigravity::sqlite::open_readonly;
 
@@ -377,11 +377,7 @@ fn json_lines<Record: serde::de::DeserializeOwned>(
         .filter_map(|line| serde_json::from_slice::<Record>(&line).ok()))
 }
 
-pub(in crate::history) fn fallback(
-    root: &Path,
-    id: &str,
-    cached: Option<Vec<PathBuf>>,
-) -> Result<Option<Transcript>> {
+fn rollout_parts(root: &Path, id: &str, cached: Option<Vec<PathBuf>>) -> Result<Vec<PathBuf>> {
     let mut parts = if let Some(parts) = cached.filter(|parts| {
         parts
             .iter()
@@ -398,6 +394,27 @@ pub(in crate::history) fn fallback(
     if parts.len() > 1 {
         parts.sort_unstable();
     }
+    Ok(parts)
+}
+
+pub(in crate::history) fn usage(
+    root: &Path,
+    id: &str,
+    cached: Option<Vec<PathBuf>>,
+) -> Result<ThreadUsage> {
+    let mut parts = rollout_parts(root, id, cached)?;
+    if parts.is_empty() {
+        parts.extend(state_rollout(root, id)?);
+    }
+    Ok(read_rollouts(&parts, id, false)?.usage)
+}
+
+pub(in crate::history) fn fallback(
+    root: &Path,
+    id: &str,
+    cached: Option<Vec<PathBuf>>,
+) -> Result<Option<Transcript>> {
+    let mut parts = rollout_parts(root, id, cached)?;
     let compressed = parts
         .iter()
         .any(|path| path.extension().is_some_and(|ext| ext == "zst"));
@@ -492,6 +509,54 @@ pub(in crate::history) fn projection_page(
     }
     items.reverse();
     Ok(Some(ThreadItemsResult { items, has_more }))
+}
+
+pub(in crate::history) fn projection_find(
+    root: &Path,
+    id: &str,
+    query: &str,
+) -> Result<Option<verre_proto::rpc::ThreadFindResult>> {
+    use crate::sessions::{match_message, message_text};
+
+    let Some(path) = database(root, "thread_history_") else {
+        return Ok(None);
+    };
+    let needle = query.to_lowercase();
+    let mut matches = Vec::new();
+    if !needle.trim().is_empty() {
+        let conn = open_readonly(&path).map_err(internal)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT item_json, rollout_ordinal FROM thread_items
+             WHERE thread_id=?1 AND rollout_ordinal >= 0
+               AND CASE WHEN json_valid(item_json) THEN json_extract(item_json, '$.type') END
+                    IN ('userMessage', 'agentMessage')
+             ORDER BY rollout_ordinal",
+            )
+            .map_err(internal)?;
+        let mut rows = stmt.query([id]).map_err(internal)?;
+        while let Some(row) = rows.next().map_err(internal)? {
+            let raw = row
+                .get_ref(0)
+                .and_then(|value| Ok(value.as_str()?))
+                .map_err(internal)?;
+            let Ok(raw) = serde_json::from_str::<Value>(raw) else {
+                continue;
+            };
+            let Some(draft) = projected_item(&raw, None, None) else {
+                continue;
+            };
+            let Some(text) = message_text(&draft.kind) else {
+                continue;
+            };
+            let ordinal =
+                u64::try_from(row.get::<_, i64>(1).map_err(internal)?).map_err(internal)? + 1;
+            if let Some(found) = match_message(draft.id, ordinal, &text, &needle) {
+                matches.push(found);
+            }
+        }
+    }
+    Ok(Some(verre_proto::rpc::ThreadFindResult { matches }))
 }
 
 fn state_rollout(root: &Path, id: &str) -> Result<Option<PathBuf>> {

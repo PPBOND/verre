@@ -28,6 +28,7 @@ import {
   isScrollbarHit,
   isTimelineScrollTarget,
   markInteractedScroller,
+  scrollAnchorDelta,
   timelineScrollKeyDirection,
 } from "./timelineScroll";
 import { type FindOccurrence, FindRevealContext, ThreadFindBar, collectFindRanges, useFindHighlights, useFindReveal } from "./threadFind";
@@ -47,7 +48,6 @@ const MAX_ANCHOR_BACKFILL_PAGES = 3;
 
 interface ScrollMemory {
   following: boolean;
-  top: number;
   anchorItemId: string | null;
   anchorOffset: number;
   start: number | null;
@@ -946,9 +946,10 @@ function ScrollingTimeline({
     ? threadEvents.get(threadId)?.items.get(memory.anchorItemId)
     : undefined;
   const savedRow = savedAnchor ? segments[rowContaining(segments, savedAnchor.id, savedAnchor.ordinal)] : undefined;
+  const showingLatestWhileRestoring = !restoredRef.current && !initialFollowing && !savedRow;
   const rowWindow = useTimelineWindow(
     windowRows, firstRow, scrollerRef, contentRef, canLoadMore,
-    followRef.current === "following", savedRow ? rowKey(savedRow) : undefined,
+    followRef.current === "following" || showingLatestWhileRestoring, savedRow ? rowKey(savedRow) : undefined,
   );
   const { start: windowStart, end: windowEnd, reveal: revealWindow } = rowWindow;
   const rows = useMemo(() => segments.slice(windowStart, windowEnd), [segments, windowStart, windowEnd]);
@@ -977,7 +978,6 @@ function ScrollingTimeline({
   const persistMemory = useCallback(
     (scroller: HTMLDivElement | null, following: boolean) => {
       if (!restoredRef.current) return;
-      const top = scroller ? scroller.scrollTop : lastScrollRef.current.top;
       const anchor = following ? null : (
         scroller ? captureVisibleAnchor(scroller, contentRef.current, lastAnchorRef.current?.row) : lastAnchorRef.current
       );
@@ -985,7 +985,6 @@ function ScrollingTimeline({
       else if (following) lastAnchorRef.current = null;
       scrollMemory.set(threadId, {
         following,
-        top,
         anchorItemId: anchor?.itemId ?? null,
         anchorOffset: anchor?.offset ?? 0,
         start: following ? null : startOrdinalRef.current,
@@ -1018,6 +1017,13 @@ function ScrollingTimeline({
     [persistMemory, syncAtBottom],
   );
 
+  const stopRestoring = useCallback((scroller: HTMLDivElement) => {
+    if (restoredRef.current || followRef.current === "following") return;
+    restoredRef.current = true;
+    commitRelease(scroller);
+    setRestoreTick((tick) => tick + 1);
+  }, [commitRelease]);
+
   const pinToBottom = useCallback(() => {
     const scroller = scrollerRef.current;
     if (!scroller) return;
@@ -1041,17 +1047,14 @@ function ScrollingTimeline({
   const enterFollow = useCallback(
     (scrollNow: boolean) => {
       followRef.current = "following";
+      restoredRef.current = true;
       middleAutoscrollRef.current = false;
       syncAtBottom(true);
       const scroller = scrollerRef.current;
       const atExactBottom = !scroller || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 2;
       if ((scrollNow || atExactBottom) && startOrdinalRef.current !== null) setStartOrdinal(null);
-      if (scrollNow) {
-        if (scroller) writeScrollTop(scroller, scroller.scrollHeight);
-        persistMemory(scroller, true);
-      } else {
-        persistMemory(scroller, true);
-      }
+      if (scrollNow && scroller) writeScrollTop(scroller, Infinity);
+      persistMemory(scroller, true);
     },
     [persistMemory, syncAtBottom, writeScrollTop],
   );
@@ -1167,6 +1170,7 @@ function ScrollingTimeline({
         const all = buildRows(current.items, isRunningStatus(current.summary.status), dockRequests).segments;
         const row = rowContaining(all, occurrence.itemId, occurrence.ordinal);
         if (row < 0) return;
+        restoredRef.current = true;
         if (followRef.current === "following") commitRelease(scroller);
         const rowStart = first(all[row]!).ordinal;
         if (rowStart < effectiveStartRef.current) setStartOrdinal(rowStart);
@@ -1187,6 +1191,7 @@ function ScrollingTimeline({
       docked?.focus({ preventScroll: true });
       return;
     }
+    restoredRef.current = true;
     if (followRef.current === "following") commitRelease(scroller);
     const start = first(segments[row]!).ordinal;
     if (start < effectiveStartRef.current) setStartOrdinal(start);
@@ -1198,6 +1203,7 @@ function ScrollingTimeline({
   useLayoutEffect(() => {
     if (!railTarget) return;
     const frame = requestAnimationFrame(() => {
+      if (railTarget.nonce !== revealSeqRef.current) return;
       const scroller = scrollerRef.current;
       if (!scroller) return;
       const element = contentRef.current?.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(railTarget.itemId)}"]`)
@@ -1215,6 +1221,7 @@ function ScrollingTimeline({
   useLayoutEffect(() => {
     if (!findActive) return;
     const frame = requestAnimationFrame(() => {
+      if (findActive.nonce !== revealSeqRef.current) return;
       const scroller = scrollerRef.current;
       const element = contentRef.current?.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(findActive.itemId)}"]`);
       if (!scroller || !element) return;
@@ -1272,8 +1279,11 @@ function ScrollingTimeline({
       if (anchorId) {
         const row = renderedRow(scroller, anchorId);
         if (row) {
+          // Preserve the restored window after the initial anchor stops controlling it.
+          const rowId = row.dataset.rowId;
+          if (rowId) revealWindow(rowId);
           restoredRef.current = true;
-          const delta = row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - (memory?.anchorOffset ?? 0);
+          const delta = scrollAnchorDelta(scroller, row, memory?.anchorOffset ?? 0);
           writeScrollTop(scroller, scroller.scrollTop + delta);
           const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
           syncAtBottom(maxTop - scroller.scrollTop < BOTTOM_SLACK);
@@ -1289,8 +1299,11 @@ function ScrollingTimeline({
             return;
           }
         }
-        if (backfillingRef.current) return;
-        if (thread.hasMore && backfillPagesRef.current < MAX_ANCHOR_BACKFILL_PAGES) {
+        if (!inItems && thread.hasMore &&
+            (backfillingRef.current || backfillPagesRef.current < MAX_ANCHOR_BACKFILL_PAGES)) {
+          // Keep the loaded tail in view while the saved message is still outside the snapshot.
+          writeScrollTop(scroller, Infinity);
+          if (backfillingRef.current) return;
           backfillingRef.current = true;
           backfillPagesRef.current += 1;
           const beforeCount = items.length;
@@ -1310,11 +1323,7 @@ function ScrollingTimeline({
         }
       }
 
-      restoredRef.current = true;
-      const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-      writeScrollTop(scroller, Math.min(memory?.top ?? 0, maxTop));
-      syncAtBottom(maxTop - scroller.scrollTop < BOTTOM_SLACK);
-      persistMemory(scroller, false);
+      enterFollow(true);
       return;
     }
 
@@ -1323,7 +1332,7 @@ function ScrollingTimeline({
       prependAnchorRef.current = null;
       const row = renderedRow(scroller, prependAnchor.itemId);
       if (row) {
-        const delta = row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - prependAnchor.offset;
+        const delta = scrollAnchorDelta(scroller, row, prependAnchor.offset);
         writeScrollTop(scroller, scroller.scrollTop + delta);
         if (followRef.current === "released") persistMemory(scroller, false);
       }
@@ -1335,7 +1344,7 @@ function ScrollingTimeline({
       const anchor = lastAnchorRef.current;
       const row = anchor ? renderedRow(scroller, anchor.itemId) : null;
       if (anchor && row) {
-        const delta = row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - anchor.offset;
+        const delta = scrollAnchorDelta(scroller, row, anchor.offset);
         if (Math.abs(delta) > 0.5) writeScrollTop(scroller, scroller.scrollTop + delta);
       }
       return;
@@ -1372,7 +1381,6 @@ function ScrollingTimeline({
       const following = followRef.current === "following";
       scrollMemory.set(threadId, {
         following,
-        top: lastScrollRef.current.top,
         anchorItemId: following ? null : (lastAnchorRef.current?.itemId ?? null),
         anchorOffset: following ? 0 : (lastAnchorRef.current?.offset ?? 0),
         start: following ? null : startOrdinalRef.current,
@@ -1426,9 +1434,10 @@ function ScrollingTimeline({
     const onWheel = (event: WheelEvent) => {
       if (event.ctrlKey) return;
       markInteractedScroller(scroller);
-      if (event.deltaY < 0 && followRef.current === "following") {
+      if (event.deltaY < 0 && (followRef.current === "following" || !restoredRef.current)) {
         if (hasScrollableHistory(scroller) && isTimelineScrollTarget(event.target, scroller, event.deltaY, event)) {
           userUpUntilRef.current = performance.now() + USER_INTENT_MS;
+          stopRestoring(scroller);
         }
       } else if (event.deltaY > 0 && followRef.current === "released") {
         if (isTimelineScrollTarget(event.target, scroller, event.deltaY, event)) {
@@ -1456,9 +1465,10 @@ function ScrollingTimeline({
       const dx = point.clientX - touch.x;
       if (Math.abs(dy) < TOUCH_DRAG_PX) return;
       if (Math.abs(dy) <= Math.abs(dx) * 1.2) return;
-      if (dy > 0 && followRef.current === "following") {
+      if (dy > 0 && (followRef.current === "following" || !restoredRef.current)) {
         if (hasScrollableHistory(scroller) && isTimelineScrollTarget(touch.target, scroller, -1)) {
           userUpUntilRef.current = performance.now() + USER_INTENT_MS;
+          stopRestoring(scroller);
         }
       } else if (dy < 0 && followRef.current === "released" && isTimelineScrollTarget(touch.target, scroller, 1)) {
         userDownUntilRef.current = performance.now() + USER_INTENT_MS;
@@ -1479,6 +1489,7 @@ function ScrollingTimeline({
         const interactive = event.target instanceof Element && event.target.closest("a, button");
         if (!interactive && hasScrollableHistory(scroller)) {
           middleAutoscrollRef.current = true;
+          stopRestoring(scroller);
         }
         return;
       }
@@ -1486,6 +1497,7 @@ function ScrollingTimeline({
       if (isScrollbarHit(scroller, event.clientX, event.target)) {
         pointerScrollRef.current = true;
         draggedDownRef.current = false;
+        if (event.button === 0) stopRestoring(scroller);
       } else if (event.button === 0) {
         draggingInsideRef.current = true;
       }
@@ -1505,12 +1517,14 @@ function ScrollingTimeline({
       if (event.key === "Escape") middleAutoscrollRef.current = false;
       if (event.key === "Tab" && event.target instanceof Node && scroller.contains(event.target)) {
         userUpUntilRef.current = performance.now() + USER_INTENT_MS;
+        stopRestoring(scroller);
         return;
       }
       const direction = timelineScrollKeyDirection(event, scroller, isPrimary);
       if (direction === "up") {
         if (hasScrollableHistory(scroller)) {
           userUpUntilRef.current = performance.now() + USER_INTENT_MS;
+          stopRestoring(scroller);
         }
       } else if (direction === "down" && followRef.current === "released") {
         userDownUntilRef.current = performance.now() + USER_INTENT_MS;
@@ -1519,12 +1533,12 @@ function ScrollingTimeline({
       }
     };
 
-    scroller.addEventListener("wheel", onWheel, { passive: true });
+    scroller.addEventListener("wheel", onWheel, { passive: true, capture: true });
     scroller.addEventListener("touchstart", onTouchStart, { passive: true });
-    scroller.addEventListener("touchmove", onTouchMove, { passive: true });
+    scroller.addEventListener("touchmove", onTouchMove, { passive: true, capture: true });
     scroller.addEventListener("touchend", onTouchEnd, { passive: true });
     scroller.addEventListener("touchcancel", onTouchEnd, { passive: true });
-    scroller.addEventListener("pointerdown", onPointerDown, { passive: true });
+    scroller.addEventListener("pointerdown", onPointerDown, { passive: true, capture: true });
     scroller.addEventListener("focusin", onFocusIn, { passive: true });
     window.addEventListener("pointerdown", onWindowPointerDown, { passive: true });
     window.addEventListener("pointerup", finishPointerInteraction, { passive: true });
@@ -1537,12 +1551,12 @@ function ScrollingTimeline({
       draggingInsideRef.current = false;
       middleAutoscrollRef.current = false;
       clearInteractedScroller(scroller);
-      scroller.removeEventListener("wheel", onWheel);
+      scroller.removeEventListener("wheel", onWheel, true);
       scroller.removeEventListener("touchstart", onTouchStart);
-      scroller.removeEventListener("touchmove", onTouchMove);
+      scroller.removeEventListener("touchmove", onTouchMove, true);
       scroller.removeEventListener("touchend", onTouchEnd);
       scroller.removeEventListener("touchcancel", onTouchEnd);
-      scroller.removeEventListener("pointerdown", onPointerDown);
+      scroller.removeEventListener("pointerdown", onPointerDown, true);
       scroller.removeEventListener("focusin", onFocusIn);
       window.removeEventListener("pointerdown", onWindowPointerDown);
       window.removeEventListener("pointerup", finishPointerInteraction);
@@ -1550,7 +1564,7 @@ function ScrollingTimeline({
       window.removeEventListener("blur", finishPointerInteraction);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [enterFollow, isPrimary, pinToBottom]);
+  }, [enterFollow, isPrimary, pinToBottom, stopRestoring]);
 
   useEffect(() => {
     if (!canLoadMore || stalled) return;
@@ -1591,7 +1605,12 @@ function ScrollingTimeline({
             downwardAccumRef.current = 0;
           }
 
-          if (!restoredRef.current) return;
+          if (!restoredRef.current) {
+            if (showingLatestWhileRestoring && delta < 0 && maxTop >= prev.maxTop) {
+              stopRestoring(el);
+            }
+            return;
+          }
 
           const now = performance.now();
           if (followRef.current === "following") {
@@ -1683,7 +1702,12 @@ function ScrollingTimeline({
             size="xs"
             variant="outline"
             className="pointer-events-auto rounded-full shadow-md"
-            onClick={() => enterFollow(true)}
+            onClick={() => {
+              revealSeqRef.current += 1;
+              setFindTarget(null);
+              setRailTarget(null);
+              enterFollow(true);
+            }}
           >
             <ArrowDownIcon />
             {t("thread.jumpLatest")}

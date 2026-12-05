@@ -52,6 +52,7 @@ export interface OpenThread {
   summary: ThreadSummary;
   items: Item[];
   hasMore: boolean;
+  snapshotSeq: number;
   options: ConfigOption[];
   commands: SlashCommand[];
   usage: ThreadUsage;
@@ -73,11 +74,13 @@ export interface DraftReply {
   text: string;
 }
 
+type DraftReview = ReviewNote & { agentPath?: string };
+
 interface Draft {
   text: string;
   attachments: DraftAttachment[];
   mentioned: string[];
-  reviews: ReviewNote[];
+  reviews: DraftReview[];
   replies: DraftReply[];
 }
 
@@ -89,7 +92,7 @@ interface SendAttempt {
 
 interface StoredDraft extends Pick<Draft, "text" | "mentioned"> {
   pending?: SendAttempt;
-  reviews?: ReviewNote[];
+  reviews?: DraftReview[];
   replies?: DraftReply[];
 }
 
@@ -288,9 +291,13 @@ export function needsThreadAttention(thread: ThreadSummary) {
   return BUSY.has(thread.status) || hasUnseenFailure(thread);
 }
 
+function pageVisible() {
+  return !document.hidden && !window.__VERRE_DESKTOP__?.background;
+}
+
 function isThreadVisible(threadId: string) {
   const route = get().route;
-  return route.view === "thread" && route.threadId === threadId && !document.hidden;
+  return route.view === "thread" && route.threadId === threadId && pageVisible();
 }
 
 function alertThread(thread: ThreadSummary, kind: NotificationKind, key: "notify.finished" | "notify.needsInput" | "notify.failed") {
@@ -813,10 +820,10 @@ export function startSync() {
   window.addEventListener("popstate", () => {
     const route = routeFromLocation();
     set(routePatch(route));
-    if (route.view === "thread") clearUnread(route.threadId);
+    if (route.view === "thread" && pageVisible()) clearUnread(route.threadId);
   });
   const seen = () => {
-    if (document.hidden) return;
+    if (!pageVisible()) return;
     const notif = resolvedNotificationSettings(get().settings);
     if (notif.badgeClear === "on_window_focus") {
       if (!badgeClearedOnFocus) {
@@ -830,6 +837,7 @@ export function startSync() {
   document.addEventListener("visibilitychange", seen);
   document.addEventListener("visibilitychange", reportPresence);
   window.addEventListener("verre:window-visibility", reportPresence);
+  window.addEventListener("verre:window-visibility", seen);
   window.addEventListener("focus", seen);
 }
 
@@ -838,7 +846,7 @@ let lastReportedPresence: boolean | undefined;
 /** Tells the core whether this page is on screen. */
 function reportPresence() {
   if (get().connection !== "open") return;
-  const visible = document.visibilityState === "visible" && !window.__VERRE_DESKTOP__?.background;
+  const visible = pageVisible();
   if (lastReportedPresence === visible) return;
   lastReportedPresence = visible;
   void client()
@@ -894,6 +902,7 @@ function applySnapshot(threadId: string, result: ThreadOpenResult) {
         summary: result.thread,
         items: sortItems(result.items),
         hasMore: result.hasMore,
+        snapshotSeq: result.seq,
         options: result.options,
         commands: result.commands,
         usage: result.usage,
@@ -1081,7 +1090,7 @@ function fetchOlderHistory(threadId: string, through?: number): Promise<boolean>
     before: thread.items[0]?.ordinal ?? Number.MAX_SAFE_INTEGER,
     loadedCount: thread.items.length,
     through,
-    fetchPage: (before, limit) => client().request("threads.items", { threadId, before, limit }),
+    fetchPage: (before, limit) => client().request("threads.items", { threadId, before, limit, snapshotSeq: thread.snapshotSeq }),
     isCurrent,
     isKnown: (id) => known.has(id),
   }).then((batch) => {
@@ -1092,6 +1101,10 @@ function fetchOlderHistory(threadId: string, through?: number): Promise<boolean>
       loadingOlder: false,
     }));
     return true;
+  }).catch(async (error) => {
+    if (!(error instanceof RpcFailure) || error.code !== "history_changed") throw error;
+    if (isCurrent()) await (opening.get(threadId) ?? actions.openThread(threadId, true));
+    return false;
   }).finally(() => {
     if (olderReads.get(threadId)?.promise !== promise) return;
     olderReads.delete(threadId);
@@ -1110,7 +1123,7 @@ export const actions = {
     if (replace) history.replaceState(null, "", url);
     else if (url !== `${location.pathname}${location.search}`) history.pushState(null, "", url);
     set(routePatch(route));
-    if (route.view === "thread") clearUnread(route.threadId);
+    if (route.view === "thread" && pageVisible()) clearUnread(route.threadId);
   },
 
   /** Alt+ArrowUp/Down: previous/next sidebar-listed thread (Active first, then recent). */
@@ -1201,6 +1214,7 @@ export const actions = {
               summary: result.thread,
               items: sortItems(result.items),
               hasMore: result.hasMore,
+              snapshotSeq: result.seq,
               options: result.options,
               commands: result.commands,
               usage: result.usage,
@@ -1635,9 +1649,9 @@ export const actions = {
   },
 
   async ensureSettings() {
-    if (get().settings) return;
+    const previous = get().settings;
     const settings = await fetchSettings();
-    if (!get().settings) set({ settings });
+    if (get().settings === previous) set({ settings });
   },
 
   setFilters(patch: Partial<Filters>) {
@@ -1670,7 +1684,7 @@ export const actions = {
     }
     persistPairedDrafts();
   },
-  stageReview(key: string, note: ReviewNote) {
+  stageReview(key: string, note: DraftReview) {
     actions.updateDraft(key, (draft) => {
       if (draft.reviews.some((existing) => existing.id === note.id)) return draft;
       return { ...draft, reviews: [...draft.reviews, note] };
