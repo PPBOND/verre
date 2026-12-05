@@ -354,6 +354,7 @@ pub struct ThreadOpenParams {
     pub thread_id: String,
     /// How many of the newest items to return. Default 200.
     pub limit: Option<u32>,
+    pub defer_terminal_output: Option<bool>,
 }
 
 /// Opening a thread also subscribes the connection to its `thread.event`s after `seq`.
@@ -400,8 +401,9 @@ pub struct ThreadItemsParams {
     #[ts(type = "number")]
     pub before: u64,
     pub limit: Option<u32>,
+    pub defer_terminal_output: Option<bool>,
     // The sequence of the open snapshot that supplied the ordinal.
-    #[ts(type = "number")]
+    #[ts(type = "number", optional)]
     pub snapshot_seq: Option<u64>,
 }
 

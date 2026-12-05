@@ -1,4 +1,4 @@
-use std::{collections::HashSet, io::Read};
+use std::{borrow::Cow, collections::HashSet, io::Read};
 
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde_json::json;
@@ -488,7 +488,7 @@ pub(in crate::history) fn projection_page(
     let mut rows = stmt
         .query(rusqlite::params![id, before])
         .map_err(internal)?;
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(limit);
     let mut has_more = false;
     while let Some(row) = rows.next().map_err(internal)? {
         let Some(draft) = projection_item(row)? else {
@@ -511,26 +511,33 @@ pub(in crate::history) fn projection_page(
     Ok(Some(ThreadItemsResult { items, has_more }))
 }
 
+#[derive(serde::Deserialize)]
+struct SearchHeader<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(borrow)]
+    id: Cow<'a, str>,
+    #[serde(borrow, default)]
+    text: Cow<'a, str>,
+}
+
 pub(in crate::history) fn projection_find(
     root: &Path,
     id: &str,
     query: &str,
 ) -> Result<Option<verre_proto::rpc::ThreadFindResult>> {
-    use crate::sessions::{match_message, message_text};
+    use crate::sessions::{MessageSearch, message_text};
 
     let Some(path) = database(root, "thread_history_") else {
         return Ok(None);
     };
-    let needle = query.to_lowercase();
     let mut matches = Vec::new();
-    if !needle.trim().is_empty() {
+    if let Some(mut search) = MessageSearch::new(query) {
         let conn = open_readonly(&path).map_err(internal)?;
         let mut stmt = conn
             .prepare(
                 "SELECT item_json, rollout_ordinal FROM thread_items
              WHERE thread_id=?1 AND rollout_ordinal >= 0
-               AND CASE WHEN json_valid(item_json) THEN json_extract(item_json, '$.type') END
-                    IN ('userMessage', 'agentMessage')
              ORDER BY rollout_ordinal",
             )
             .map_err(internal)?;
@@ -540,18 +547,24 @@ pub(in crate::history) fn projection_find(
                 .get_ref(0)
                 .and_then(|value| Ok(value.as_str()?))
                 .map_err(internal)?;
-            let Ok(raw) = serde_json::from_str::<Value>(raw) else {
-                continue;
-            };
-            let Some(draft) = projected_item(&raw, None, None) else {
-                continue;
-            };
-            let Some(text) = message_text(&draft.kind) else {
-                continue;
-            };
+            // Tool payloads can be much larger than a message. The header skips them
+            // without allocating their contents or making SQLite parse the same JSON.
             let ordinal =
                 u64::try_from(row.get::<_, i64>(1).map_err(internal)?).map_err(internal)? + 1;
-            if let Some(found) = match_message(draft.id, ordinal, &text, &needle) {
+            let found = match serde_json::from_str::<SearchHeader<'_>>(raw) {
+                Ok(header) if header.kind == "agentMessage" && !header.id.trim().is_empty() => {
+                    search.find(&header.id, ordinal, &header.text)
+                }
+                Ok(header) if header.kind != "userMessage" => None,
+                _ => serde_json::from_str(raw)
+                    .ok()
+                    .and_then(|item| projected_item(item, None, None))
+                    .and_then(|item| {
+                        let text = message_text(&item.kind)?;
+                        search.find(&item.id, ordinal, &text)
+                    }),
+            };
+            if let Some(found) = found {
                 matches.push(found);
             }
         }
@@ -672,7 +685,7 @@ fn read_rollouts(parts: &[PathBuf], id: &str, include_items: bool) -> Result<Tra
                         "exitCode": payload["exit_code"],
                         "status": if payload["type"] == "exec_command_begin" { "inProgress" } else { "completed" },
                     });
-                    if let Some(item) = projected_item(&raw, ts, string(payload, "turn_id")) {
+                    if let Some(item) = projected_item(raw, ts, string(payload, "turn_id")) {
                         upsert_rollout_item(&mut items, &mut positions, item);
                     }
                     continue;
@@ -757,7 +770,7 @@ fn rollout_item(event: &Value, ts: Option<i64>) -> Option<ItemDraft> {
             return None;
         }
     };
-    projected_item(&mapped, ts, string(event, "turn_id"))
+    projected_item(mapped, ts, string(event, "turn_id"))
 }
 
 fn upsert_rollout_item(
@@ -838,15 +851,23 @@ fn projection_item(row: &Row<'_>) -> Result<Option<ItemDraft>> {
         raw["completedAtMs"] = json!(completed);
     }
     Ok(projected_item(
-        &raw,
+        raw,
         row.get(2).map_err(internal)?,
         row.get(1).map_err(internal)?,
     ))
 }
 
-fn projected_item(raw: &Value, ts: Option<i64>, turn_id: Option<String>) -> Option<ItemDraft> {
-    let id = string(raw, "id")?;
-    let kind = match raw["type"].as_str()? {
+fn take_text(raw: &mut Value, key: &str) -> Option<String> {
+    match raw.get_mut(key)?.take() {
+        Value::String(text) if !text.trim().is_empty() => Some(text),
+        _ => None,
+    }
+}
+
+fn projected_item(mut raw: Value, ts: Option<i64>, turn_id: Option<String>) -> Option<ItemDraft> {
+    let id = take_text(&mut raw, "id")?;
+    let item_type = raw.get_mut("type")?.take();
+    let kind = match item_type.as_str()? {
         "userMessage" => ItemKind::UserMessage {
             content: raw["content"]
                 .as_array()?
@@ -855,7 +876,7 @@ fn projected_item(raw: &Value, ts: Option<i64>, turn_id: Option<String>) -> Opti
                 .collect(),
         },
         "agentMessage" => ItemKind::AgentMessage {
-            text: string(raw, "text")?,
+            text: take_text(&mut raw, "text")?,
             streaming: false,
         },
         "reasoning" => ItemKind::Reasoning {
@@ -872,7 +893,7 @@ fn projected_item(raw: &Value, ts: Option<i64>, turn_id: Option<String>) -> Opti
             call_id: id.clone(),
             kind: ToolKind::Agent,
             name: None,
-            title: string(raw, "kind")?,
+            title: string(&raw, "kind")?,
             status: ToolStatus::Completed,
             input: None,
             output: Some(json!({ "agentThreadId": raw["agentThreadId"] })),
@@ -881,8 +902,8 @@ fn projected_item(raw: &Value, ts: Option<i64>, turn_id: Option<String>) -> Opti
             child_thread_ids: Vec::new(),
         }),
         "commandExecution" | "collabAgentToolCall" => {
-            let command = string(raw, "command");
-            let collab = raw["type"] == "collabAgentToolCall";
+            let command = string(&raw, "command");
+            let collab = item_type == "collabAgentToolCall";
             ItemKind::ToolCall(ToolCall {
                 call_id: id.clone(),
                 kind: if collab {
@@ -890,7 +911,7 @@ fn projected_item(raw: &Value, ts: Option<i64>, turn_id: Option<String>) -> Opti
                 } else {
                     ToolKind::Execute
                 },
-                name: string(raw, "tool"),
+                name: string(&raw, "tool"),
                 title: command.clone().unwrap_or_else(|| "Codex tool".into()),
                 status: match raw["status"].as_str() {
                     Some("inProgress" | "in_progress") => ToolStatus::InProgress,
@@ -906,8 +927,9 @@ fn projected_item(raw: &Value, ts: Option<i64>, turn_id: Option<String>) -> Opti
                 } else {
                     vec![ToolContent::Terminal {
                         command,
-                        cwd: string(raw, "cwd"),
-                        output: string(raw, "aggregatedOutput").unwrap_or_default(),
+                        cwd: string(&raw, "cwd"),
+                        output: take_text(&mut raw, "aggregatedOutput").unwrap_or_default(),
+                        output_deferred: None,
                         exit_code: raw["exitCode"]
                             .as_i64()
                             .and_then(|code| i32::try_from(code).ok()),
@@ -1241,6 +1263,27 @@ mod tests {
             .unwrap();
         assert_eq!(previous.items[0].ordinal, 4);
         assert!(!previous.has_more);
+        for (ordinal, item) in [
+            (20, json!({"id": "output", "type": "commandExecution", "aggregatedOutput": "ANSWER".repeat(2048)})),
+            (21, json!({"id": "user", "type": "userMessage", "content": [{"text": "ANSWER"}, {"text": "ÄÖ"}]})),
+            (22, json!({"id": "answer", "type": "agentMessage", "text": "ÄÖ äö"})),
+        ] {
+            conn.execute(
+                "INSERT INTO thread_items VALUES ('session', ?1, ?2, 'turn', NULL, 10, NULL)",
+                (ordinal, item.to_string()),
+            )
+            .unwrap();
+        }
+        let visit = projection_find(root.path(), "session", "answer\näö")
+            .unwrap()
+            .unwrap();
+        assert_eq!(visit.matches.len(), 1);
+        assert_eq!(visit.matches[0].item_id, "user");
+        assert_eq!(visit.matches[0].ordinal, 22);
+        let visit = projection_find(root.path(), "session", "Äö").unwrap().unwrap();
+        assert_eq!(visit.matches.len(), 2);
+        assert_eq!(visit.matches[1].item_id, "answer");
+        assert_eq!(visit.matches[1].count, 2);
     }
 
     #[test]

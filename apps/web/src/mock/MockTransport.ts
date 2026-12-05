@@ -637,6 +637,7 @@ export class MockTransport implements Transport {
       this.emit({ event: "agents.updated", data: { agents: this.agents } });
       return { message: null, url: null, code: null };
     },
+    "agents.warmCodex": () => ({}),
     "agents.options": (params) => {
       const options = agentOptions[params.agentId];
       if (!options) throw new RpcFailure("agent_unavailable", "This agent is not available");

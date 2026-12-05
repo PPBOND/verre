@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { client } from "~/api/client";
 import type { FsEntry } from "~/api/types";
 import { useT } from "~/i18n";
-import { pickSystemFolder, useDesktopChrome } from "~/lib/desktopChrome";
+import { getDesktopChrome, pickSystemFolder } from "~/lib/desktopChrome";
 import { cn } from "~/lib/utils";
 import { useIsLocalDesktop } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
@@ -14,7 +14,7 @@ import { Input, Spinner } from "./ui/primitives";
 export function FolderBrowser({ open, onOpenChange, onChoose }: { open: boolean; onOpenChange: (open: boolean) => void; onChoose: (path: string) => void }) {
   const t = useT();
   const local = useIsLocalDesktop();
-  const { chrome } = useDesktopChrome();
+  const { chrome } = getDesktopChrome();
   const [path, setPath] = useState<string | undefined>(undefined);
   const [listing, setListing] = useState<{ path: string; parent: string | null; entries: FsEntry[] } | null>(null);
   const [loading, setLoading] = useState(false);

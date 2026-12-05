@@ -1,6 +1,6 @@
 import type * as React from "react";
 import { useT } from "~/i18n";
-import { closeWindow, minimizeWindow, startWindowDragging, toggleMaximizeWindow, useDesktopChrome } from "~/lib/desktopChrome";
+import { closeWindow, getDesktopChrome, minimizeWindow, startWindowDragging, toggleMaximizeWindow, useWindowMaximized } from "~/lib/desktopChrome";
 import { cn } from "~/lib/utils";
 import { usePrefs } from "~/state/prefs";
 import { useStore } from "~/state/store";
@@ -15,7 +15,8 @@ const captionClass =
 /** Windows caption buttons for the frameless desktop window. Renders nothing anywhere else. */
 export function WindowControls() {
   const t = useT();
-  const { chrome, maximized } = useDesktopChrome();
+  const { chrome } = getDesktopChrome();
+  const maximized = useWindowMaximized();
   if (chrome !== "custom") return null;
   return (
     <div className="fixed top-0 right-0 z-[65] flex h-(--workspace-topbar-height) items-stretch select-none" data-no-drag>
@@ -69,7 +70,7 @@ type DragProps = Pick<React.HTMLAttributes<HTMLElement>, "onMouseDown" | "onDoub
  * Deliberately not `data-tauri-drag-region`: Tauri's built-in drag script would handle the same
  * mouse events, and a second toggle_maximize on double-click undoes the first. */
 export function useWindowDragProps(): DragProps {
-  const { chrome } = useDesktopChrome();
+  const { chrome } = getDesktopChrome();
   if (chrome !== "custom" && chrome !== "overlay") return {};
   return {
     "data-window-drag-region": "",
@@ -90,7 +91,7 @@ const CAPTION_BUTTONS = "pe-[152px]";
 /** Padding that keeps a top bar's own controls clear of the traffic lights or caption buttons.
  * `main` is the thread header beside an optional right drawer; `main-full` spans to the window edge. */
 export function useHeaderChromeClass(slot: "sidebar" | "main" | "main-full" | "drawer"): string {
-  const { chrome } = useDesktopChrome();
+  const { chrome } = getDesktopChrome();
   const collapsed = usePrefs((s) => s.sidebarCollapsed);
   const drawerOpen = useStore((s) => Boolean(s.rightDrawer));
   const desktop = useMediaQuery("(min-width: 48rem)");
@@ -106,6 +107,6 @@ export function useHeaderChromeClass(slot: "sidebar" | "main" | "main-full" | "d
 
 /** True when the window has no native title bar, so every view needs a draggable top strip. */
 export function useIntegratedTitleBar() {
-  const { chrome } = useDesktopChrome();
+  const { chrome } = getDesktopChrome();
   return chrome === "custom" || chrome === "overlay";
 }

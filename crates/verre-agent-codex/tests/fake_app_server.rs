@@ -41,6 +41,7 @@ fn app_server() {
     let mut saved_archived = true;
     let mut saved_resume_refused = false;
     let mut cwd = Value::Null;
+    let mut first_catalog = (scenario.as_deref() == Some("warm-parallel")).then(Vec::new);
     for line in io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         assert!(message.get("jsonrpc").is_none());
@@ -74,6 +75,9 @@ fn app_server() {
             continue;
         }
         assert!(initialized || method == "initialize");
+        if scenario.as_deref() == Some("warm-parallel") {
+            assert!(!method.starts_with("thread/") && !method.starts_with("turn/"));
+        }
         let result = match method {
             "initialize" => {
                 assert_eq!(params["clientInfo"]["name"], "verre");
@@ -401,7 +405,23 @@ fn app_server() {
             "thread/unsubscribe" => json!({"status": "unsubscribed"}),
             _ => panic!("unexpected request: {message}"),
         };
-        send(json!({"id": message["id"], "result": result}));
+        let response = json!({"id": message["id"], "result": result});
+        if let Some(replies) = first_catalog.as_mut().filter(|_| {
+            matches!(
+                method,
+                "model/list" | "collaborationMode/list" | "permissionProfile/list" |
+                "config/read" | "configRequirements/read"
+            )
+        }) {
+            replies.push(response);
+            if replies.len() == 5 {
+                for reply in first_catalog.take().unwrap() {
+                    send(reply);
+                }
+            }
+        } else {
+            send(response);
+        }
     }
 }
 
@@ -419,6 +439,7 @@ fn text(text: &str) -> ContentBlock {
 }
 
 async fn test_adapter() {
+    test_warm_and_parallel_catalog().await;
     test_info_rate_limits().await;
     let agent = CodexAgent::new(Some(env::current_exe().unwrap()));
     let info = agent.info().await;
@@ -726,6 +747,23 @@ async fn test_adapter() {
     assert!(agent.info().await.error.is_none());
     agent.shutdown().await;
     println!("Codex app-server fixture passed");
+}
+
+async fn test_warm_and_parallel_catalog() {
+    let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+    spec.args.push("warm-parallel".into());
+    let agent = CodexAgent::from_spec(Some(spec));
+    assert!(agent.needs_runtime_warmup());
+    tokio::try_join!(agent.warm_runtime(), agent.warm_runtime()).unwrap();
+    assert!(!agent.needs_runtime_warmup());
+    let selected = BTreeMap::new();
+    // The fake server won't answer the first catalog request until it has all five.
+    let catalog = tokio::time::timeout(Duration::from_secs(5), agent.options(None, &selected))
+        .await
+        .expect("Codex catalog reads should overlap")
+        .unwrap();
+    assert!(catalog.options.iter().any(|option| option.id == "model" && option.choices.len() == 2));
+    agent.shutdown().await;
 }
 
 async fn test_info_rate_limits() {

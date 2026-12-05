@@ -4,4 +4,4 @@ export type ThreadItemsParams = { threadId: string,
 /**
  * Return items with an ordinal below this one.
  */
-before: number, limit?: number, snapshotSeq: number, };
+before: number, limit?: number, deferTerminalOutput?: boolean, snapshotSeq?: number, };

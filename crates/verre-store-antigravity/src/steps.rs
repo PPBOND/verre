@@ -588,6 +588,7 @@ impl Builder {
                         command,
                         cwd,
                         output,
+                        output_deferred: None,
                         exit_code,
                     });
                 }

@@ -4,4 +4,4 @@ export type ThreadOpenParams = { threadId: string,
 /**
  * How many of the newest items to return. Default 200.
  */
-limit?: number, };
+limit?: number, deferTerminalOutput?: boolean, };

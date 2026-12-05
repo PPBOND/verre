@@ -644,6 +644,7 @@ fn reads_every_step_kind() {
             command: Some("cargo test".into()),
             cwd: Some("D:\\w".into()),
             output: "1 failed".into(),
+            output_deferred: None,
             exit_code: Some(1)
         }]
     );

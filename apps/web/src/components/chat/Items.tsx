@@ -26,7 +26,8 @@ import {
   WrenchIcon,
   XIcon,
 } from "lucide-react";
-import { memo, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { client } from "~/api/client";
 import type { ItemOf, Question, ToolKind } from "~/api/types";
 import { htmlLangTag, type Translate, useLang, useT } from "~/i18n";
 import { clockTime, formatDuration, formatTokens } from "~/lib/format";
@@ -316,7 +317,58 @@ function toolSummary(item: ItemOf<"tool_call">) {
   );
 }
 
-export const ToolCallRow = memo(function ToolCallRow({ item }: { item: ItemOf<"tool_call"> }) {
+function ToolCallContent({ item, threadId, running }: {
+  item: ItemOf<"tool_call">; threadId: string; running: boolean;
+}) {
+  const t = useT();
+  const deferred = item.content.some((block) => block.type === "terminal" && block.outputDeferred);
+  const [attempt, retry] = useState(0);
+  const [result, setResult] = useState<{
+    item: ItemOf<"tool_call">;
+    attempt: number;
+    full: ItemOf<"tool_call"> | null;
+  }>();
+  useEffect(() => {
+    if (!deferred) return;
+    let cancelled = false;
+    client().request("threads.items", { threadId, before: item.ordinal + 1, limit: 1 })
+      .then(({ items: [full] }) => {
+        if (cancelled) return;
+        const sameItem = full?.type === "tool_call" && full.id === item.id && full.ordinal === item.ordinal;
+        setResult({ item, attempt, full: sameItem ? full : null });
+      })
+      .catch(() => {
+        if (!cancelled) setResult({ item, attempt, full: null });
+      });
+    return () => { cancelled = true; };
+  }, [deferred, item, threadId, attempt]);
+  const loaded = result?.item === item && result.attempt === attempt ? result : undefined;
+  const content = loaded?.full?.content ?? item.content;
+  return (
+    <>
+      {content.map((block, index) => {
+        switch (block.type) {
+          case "terminal":
+            return <TerminalBlock key={index} command={block.command && unwrapShell(block.command)} output={block.output} exitCode={block.exitCode} running={running} />;
+          case "diff":
+            return <DiffBlock key={index} block={block} />;
+          case "text":
+            return <TextBlock key={index} text={block.text} />;
+          case "image":
+            return <img key={index} alt="" src={`data:${block.mimeType};base64,${block.data}`} className="max-h-64 max-w-full rounded-lg border" />;
+        }
+      })}
+      {deferred && !loaded ? <Spinner className="size-3.5" /> : null}
+      {deferred && loaded?.full === null ? (
+        <button type="button" onClick={() => retry((count) => count + 1)} className="self-start text-xs text-muted-foreground hover:text-foreground hover:underline">
+          {t("common.retry")}
+        </button>
+      ) : null}
+    </>
+  );
+}
+
+export const ToolCallRow = memo(function ToolCallRow({ item, threadId }: { item: ItemOf<"tool_call">; threadId: string }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
@@ -350,18 +402,7 @@ export const ToolCallRow = memo(function ToolCallRow({ item }: { item: ItemOf<"t
       >
         {open ? (
           <WorkLogDetails>
-            {item.content.map((block, index) => {
-              switch (block.type) {
-                case "terminal":
-                  return <TerminalBlock key={index} command={block.command && unwrapShell(block.command)} output={block.output} exitCode={block.exitCode} running={running} />;
-                case "diff":
-                  return <DiffBlock key={index} block={block} />;
-                case "text":
-                  return <TextBlock key={index} text={block.text} />;
-                case "image":
-                  return <img key={index} alt="" src={`data:${block.mimeType};base64,${block.data}`} className="max-h-64 max-w-full rounded-lg border" />;
-              }
-            })}
+            <ToolCallContent item={item} threadId={threadId} running={running} />
             {item.input !== null || item.output !== null ? (
               showRaw ? (
                 <>

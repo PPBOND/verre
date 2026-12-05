@@ -1102,6 +1102,17 @@ impl Core {
         Ok(AgentMentionsResult { targets })
     }
 
+    pub(crate) async fn warm_codex(&self) -> Result<()> {
+        self.check_agent_enabled("codex")?;
+        let registry = self.registry();
+        let agent = registry.get("codex")?;
+        if !agent.needs_runtime_warmup() {
+            return Ok(());
+        }
+        let _guard = registry.enter("codex", true).await?;
+        agent.warm_runtime().await
+    }
+
     pub(crate) async fn agent_options(
         &self,
         params: AgentOptionsParams,

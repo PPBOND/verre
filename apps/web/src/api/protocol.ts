@@ -91,6 +91,7 @@ export interface Methods {
   "agents.list": [Empty, AgentsResult];
   "agents.refresh": [Empty, AgentsResult];
   "agents.authenticate": [AuthenticateParams, AuthenticateResult];
+  "agents.warmCodex": [Empty, Empty];
   "agents.options": [AgentOptionsParams, AgentOptionsResult];
   "agents.mentions": [AgentMentionsParams, AgentMentionsResult];
   "projects.list": [Empty, ProjectsResult];

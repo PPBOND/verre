@@ -935,6 +935,7 @@ fn terminal_content(command: String, content: Vec<ToolContent>, failed: bool) ->
         command: Some(command),
         cwd: None,
         output,
+        output_deferred: None,
         exit_code,
     };
     std::iter::once(terminal).chain(rest).collect()

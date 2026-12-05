@@ -412,6 +412,9 @@ pub enum ToolContent {
         command: Option<String>,
         cwd: Option<String>,
         output: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        output_deferred: Option<bool>,
         exit_code: Option<i32>,
     },
     Image {

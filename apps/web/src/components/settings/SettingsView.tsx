@@ -36,7 +36,7 @@ import type {
 import type { RemoteSetParams } from "~/api/bindings/RemoteSetParams";
 import type { TailscaleStatus } from "~/api/bindings/TailscaleStatus";
 import { htmlLangTag, LOCALE_LABELS, LOCALES, useT } from "~/i18n";
-import { getLaunchAtLogin, setLaunchAtLogin, useDesktopChrome } from "~/lib/desktopChrome";
+import { getDesktopChrome, getLaunchAtLogin, setLaunchAtLogin } from "~/lib/desktopChrome";
 import { relativeTime, shortVersion } from "~/lib/format";
 import {
   hasPopup,
@@ -1243,7 +1243,7 @@ function GeneralSection() {
   const language = usePrefs((s) => s.language);
   const { settings, update } = useSettings();
   const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
-  const { embeddedCore } = useDesktopChrome();
+  const { embeddedCore } = getDesktopChrome();
   const idleMinutes = settings?.idleReleaseMinutes;
   const [idle, setIdle] = useState(() => idleMinutes === undefined ? "" : String(idleMinutes));
   useEffect(() => {

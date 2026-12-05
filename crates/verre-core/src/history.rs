@@ -1949,6 +1949,7 @@ mod tests {
                 thread_id: summary.id.clone(),
                 before: opened.items[0].ordinal,
                 limit: Some(2),
+                defer_terminal_output: None,
                 snapshot_seq: Some(opened.seq),
             })
             .await
@@ -1980,6 +1981,7 @@ mod tests {
                 thread_id: summary.id,
                 before: opened.items[0].ordinal,
                 limit: Some(2),
+                defer_terminal_output: None,
                 snapshot_seq: Some(opened.seq),
             })
             .await

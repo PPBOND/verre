@@ -5,10 +5,10 @@ use std::{
 };
 
 use serde::{de::DeserializeOwned, Serialize};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use tokio::sync::watch;
 use verre_agent_api::{AgentError, Result};
-use verre_proto::{rpc::*, PROTOCOL_VERSION};
+use verre_proto::{Item, ItemKind, ToolContent, ToolStatus, rpc::*, PROTOCOL_VERSION};
 
 use super::{
     auth::{self, Client},
@@ -138,20 +138,29 @@ impl Connection {
     }
 }
 
+#[derive(Serialize)]
+pub(super) struct Response {
+    pub(super) id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) result: Option<Box<RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) error: Option<RpcError>,
+}
+
 pub(super) async fn dispatch(
     state: &HttpState,
     client: &Client,
     connection: &mut Connection,
     request: RpcRequest,
-) -> RpcResponse {
+) -> Response {
     let id = request.id;
     match call(state, client, connection, request).await {
-        Ok(result) => RpcResponse {
+        Ok(result) => Response {
             id,
             result: Some(result),
             error: None,
         },
-        Err(error) => RpcResponse {
+        Err(error) => Response {
             id,
             result: None,
             error: Some(error.into()),
@@ -164,7 +173,7 @@ async fn call(
     client: &Client,
     connection: &mut Connection,
     request: RpcRequest,
-) -> Result<Value> {
+) -> Result<Box<RawValue>> {
     let core = &state.core;
     let params = request.params;
     let method = request.method.as_str();
@@ -197,6 +206,12 @@ async fn call(
         "agents.authenticate" => {
             client.desktop()?;
             output(core.authenticate(parse(params)?).await?)
+        }
+        "agents.warmCodex" => {
+            client.desktop()?;
+            let _: Empty = parse(params)?;
+            core.warm_codex().await?;
+            empty()
         }
         "agents.options" => {
             let mut params: AgentOptionsParams = parse(params)?;
@@ -267,7 +282,10 @@ async fn call(
         "threads.active" => output(core.active_threads()?),
         "threads.open" => {
             let params: ThreadOpenParams = parse(params)?;
-            let (snapshot, thread) = core.open(&params.thread_id, params.limit).await?;
+            let (mut snapshot, thread) = core.open(&params.thread_id, params.limit).await?;
+            if params.defer_terminal_output == Some(true) {
+                defer_terminal_output(&mut snapshot.items);
+            }
             connection.subscribe(params.thread_id, thread, snapshot.seq);
             output(snapshot)
         }
@@ -278,7 +296,12 @@ async fn call(
         }
         "threads.items" => {
             let params: ThreadItemsParams = parse(params)?;
-            output(core.thread_page(params).await?)
+            let defer = params.defer_terminal_output == Some(true);
+            let mut page = core.thread_page(params).await?;
+            if defer {
+                defer_terminal_output(&mut page.items);
+            }
+            output(page)
         }
         "threads.find" => {
             let params: ThreadFindParams = parse(params)?;
@@ -426,9 +449,14 @@ async fn call(
                     .map_err(internal)??,
             )
         }
-        "threads.update" => output(ThreadResult {
-            thread: core.update_thread(parse(params)?)?,
-        }),
+        "threads.update" => {
+            let params = parse(params)?;
+            let core = core.clone();
+            let thread = tokio::task::spawn_blocking(move || core.update_thread(params))
+                .await
+                .map_err(internal)??;
+            output(ThreadResult { thread })
+        }
         "threads.acknowledgeFailure" => output(ThreadResult {
             thread: core.acknowledge_failure(parse(params)?)?,
         }),
@@ -702,10 +730,30 @@ fn voice_model_params_allow_legacy_and_targeted_requests() {
     assert_eq!(params.model_id.as_deref(), Some("qwen3-asr"));
 }
 
-fn output(value: impl Serialize) -> Result<Value> {
-    serde_json::to_value(value).map_err(internal)
+fn defer_terminal_output(items: &mut [Item]) {
+    const INLINE_OUTPUT_BYTES: usize = 8 * 1024;
+    for item in items {
+        let ItemKind::ToolCall(tool) = &mut item.kind else {
+            continue;
+        };
+        if !matches!(tool.status, ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Cancelled) {
+            continue;
+        }
+        for block in &mut tool.content {
+            if let ToolContent::Terminal { output, output_deferred, .. } = block {
+                if output.len() > INLINE_OUTPUT_BYTES {
+                    *output = String::new();
+                    *output_deferred = Some(true);
+                }
+            }
+        }
+    }
 }
 
-fn empty() -> Result<Value> {
+fn output(value: impl Serialize) -> Result<Box<RawValue>> {
+    serde_json::value::to_raw_value(&value).map_err(internal)
+}
+
+fn empty() -> Result<Box<RawValue>> {
     output(Empty::default())
 }

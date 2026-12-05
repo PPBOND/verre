@@ -1,4 +1,5 @@
 import { type RefObject, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { pageVisible } from "~/lib/desktopChrome";
 
 const OVERSCAN = 440;
 const WINDOW_MARGIN = OVERSCAN / 2;
@@ -89,18 +90,23 @@ export function useTimelineWindow(
     updateWindow((revision) => revision + 1);
   }, []);
 
-  const update = (element: HTMLDivElement, top: number) => {
-    if (!origin.current || count === 0) return;
+  const update = useCallback((element: HTMLDivElement, top: number, force = false) => {
+    if (!origin.current || count === 0) return false;
+    if (force) originTop.current = null;
     originTop.current ??= top + origin.current.getBoundingClientRect().top - element.getBoundingClientRect().top;
     const position = layout.top(floor) + Math.max(0, top - originTop.current);
-    if (virtual && !followTail &&
+    if (!force && virtual && !followTail &&
         (start === floor || position >= layout.top(start) + WINDOW_MARGIN) &&
-        (end === count || position + height <= layout.top(end) - WINDOW_MARGIN)) return;
+        (end === count || position + height <= layout.top(end) - WINDOW_MARGIN)) return false;
 
     const row = Math.max(floor, layout.rowAt(position));
-    reader.current = { key: rows.keys[row]!, offset: position - layout.top(row) };
-    if (virtual && !followTail) updateWindow((revision) => revision + 1);
-  };
+    const next = { key: rows.keys[row]!, offset: position - layout.top(row) };
+    if (reader.current?.key === next.key && Math.abs(reader.current.offset - next.offset) < 0.5) return false;
+    reader.current = next;
+    if (!virtual || followTail) return false;
+    updateWindow((revision) => revision + 1);
+    return true;
+  }, [count, layout, floor, virtual, followTail, start, end, height, rows.keys]);
 
   useLayoutEffect(() => { originTop.current = null; }, [floor, count, hasOlderControl]);
 
@@ -109,8 +115,9 @@ export function useTimelineWindow(
     if (!element) return;
     const measureViewport = () => {
       originTop.current = null;
-      if (!document.hidden && element.clientHeight > 0) setHeight(element.clientHeight);
+      if (pageVisible() && element.clientHeight > 0) setHeight(element.clientHeight);
     };
+    measureViewport();
     const observer = new ResizeObserver(measureViewport);
     observer.observe(element);
     document.addEventListener("visibilitychange", measureViewport);
@@ -120,7 +127,10 @@ export function useTimelineWindow(
     };
   }, [scroller]);
 
-  const observation = useRef<{ root: HTMLDivElement; observer: ResizeObserver; rows: Set<Element> }>(undefined);
+  const observation = useRef<{
+    root: HTMLDivElement; observer: ResizeObserver; rows: Set<Element>;
+    first?: HTMLElement; last?: HTMLElement;
+  }>(undefined);
   const current = useRef({ layout, virtual });
   useLayoutEffect(() => {
     current.current = { layout, virtual };
@@ -147,8 +157,12 @@ export function useTimelineWindow(
     }
     const { observer, rows: previous } = observation.current;
     const next = new Set<Element>();
+    observation.current.first = undefined;
+    observation.current.last = undefined;
     for (const child of root.children) {
-      if (!(child as HTMLElement).dataset.rowId) continue;
+      if (!(child instanceof HTMLElement) || !child.dataset.rowId) continue;
+      observation.current.first ??= child;
+      observation.current.last = child;
       next.add(child);
       if (!previous.has(child)) observer.observe(child);
     }
@@ -160,8 +174,26 @@ export function useTimelineWindow(
     observation.current = undefined;
   }, []);
 
+  const reconcileViewport = useCallback(() => {
+    const element = scroller.current;
+    const observed = observation.current;
+    if (!virtual || followTail || initialKey || !element?.clientHeight || !pageVisible() ||
+        !observed?.first || !observed.last) return;
+    const viewport = element.getBoundingClientRect();
+    const first = observed.first.getBoundingClientRect();
+    const last = observed.last.getBoundingClientRect();
+    const above = start > floor && first.top >= viewport.bottom;
+    const below = end < count && last.bottom <= viewport.top;
+    if (!above && !below) return;
+    // A scroll correction or a resize can leave the reader in an unmounted spacer
+    // without a scroll event that would otherwise recalculate the window.
+    if (!update(element, element.scrollTop, true)) {
+      element.scrollTop += (above ? first.top : last.top) - viewport.top;
+    }
+  }, [scroller, virtual, followTail, initialKey, start, floor, end, count, update]);
+
   return {
-    origin, start, end, measurements, update, reveal,
+    origin, start, end, measurements, update, reveal, reconcileViewport,
     top: virtual ? layout.top(start) - layout.top(floor) : 0,
     bottom: virtual ? layout.top(count) - layout.top(end) : 0,
   };
