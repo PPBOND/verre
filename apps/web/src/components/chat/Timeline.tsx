@@ -1717,7 +1717,10 @@ function ScrollingTimeline({
           persistMemory(el, false);
           if (delta < 0) continueUpward();
         }}
-        className="min-h-0 flex-1 overflow-y-auto overscroll-contain outline-none [overflow-anchor:none] [scrollbar-gutter:stable]"
+        className={cn(
+          "min-h-0 flex-1 overflow-y-auto overscroll-contain outline-none [overflow-anchor:none] [scrollbar-gutter:stable]",
+          isPrimary && "thread-scrollbar",
+        )}
       >
         <div ref={attachContent} className="mx-auto w-full max-w-(--chat-content-max-width) px-(--workspace-gutter) pt-4 pb-8">
           {canLoadMore ? (
