@@ -224,7 +224,9 @@ pub fn release_highlights(body: &str) -> Option<String> {
         });
     }
     let is_downloads = |title: &str| {
-        title.starts_with("download") || title.starts_with("install") || title == "assets"
+        title.starts_with("download")
+            || title.starts_with("install")
+            || matches!(title, "assets" | "下载")
     };
     let section = lines.iter().enumerate().find_map(|(index, line)| {
         line.heading
@@ -232,7 +234,7 @@ pub fn release_highlights(body: &str) -> Option<String> {
             .filter(|(_, title)| {
                 matches!(
                     title.as_str(),
-                    "whats changed" | "whats new" | "highlights" | "changes" | "changelog"
+                    "whats changed" | "whats new" | "highlights" | "changes" | "changelog" | "更新内容"
                 )
             })
             .map(|(level, _)| (index, *level))
@@ -390,5 +392,7 @@ mod tests {
         let unfilled =
             "## What's changed\n\n<!-- List the user-visible changes here. -->\n\n## Downloads\n| a | b |";
         assert_eq!(release_highlights(unfilled), None);
+        let chinese = "## 更新内容\n\n- 修复会话切换。\n\n## 下载\n- 安装包";
+        assert_eq!(release_highlights(chinese).as_deref(), Some("- 修复会话切换。"));
     }
 }
