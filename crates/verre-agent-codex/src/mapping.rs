@@ -425,7 +425,6 @@ pub(crate) fn diffs(raw: &Value) -> Vec<ToolContent> {
                 old_text,
                 new_text,
                 unified,
-                created: (kind == Some("add")).then_some(true),
             })
         })
         .collect()

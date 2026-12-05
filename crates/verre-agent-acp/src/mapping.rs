@@ -612,7 +612,6 @@ fn tool_content(value: &Value) -> Option<ToolContent> {
             old_text: string(value, "oldText"),
             new_text: string(value, "newText"),
             unified: None,
-            created: None,
         }),
         "content" => match content(&value["content"])? {
             ContentBlock::Text { text } => Some(ToolContent::Text { text }),

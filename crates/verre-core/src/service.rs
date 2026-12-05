@@ -1430,6 +1430,9 @@ impl Core {
     }
 
     pub(crate) fn thread_changed(&self, thread: ThreadSummary) {
+        if self.thread_purged(&thread.id) {
+            return;
+        }
         let overlaid = self.overlay(thread.clone());
         if let Err(error) = self.store.attached(&thread, &overlaid.title) {
             self.home
@@ -1446,6 +1449,11 @@ impl Core {
     pub(crate) fn thread_deleted(&self, id: &str) -> bool {
         self.home
             .read_state(|state| state.threads.get(id).is_some_and(|overlay| overlay.deleted))
+    }
+
+    pub(crate) fn thread_purged(&self, id: &str) -> bool {
+        self.home
+            .read_state(|state| state.threads.get(id).is_some_and(|overlay| overlay.purged))
     }
 
     pub(crate) fn check_thread_visible(&self, id: &str) -> Result<()> {

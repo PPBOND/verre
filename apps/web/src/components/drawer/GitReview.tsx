@@ -25,8 +25,8 @@ function isNoteRow(entry: ContextRow | ContextGap, note: ReviewNote) {
   return "row" in entry && (note.side === "old" ? entry.row.oldLine : entry.row.newLine) === note.startLine;
 }
 
-function GitReviewContent({ cwd, latest, failure, visible }: {
-  cwd: string; latest: GitReviewResult; failure?: string; visible: boolean;
+function GitReviewContent({ cwd, repoRoot, latest, failure, visible }: {
+  cwd: string; repoRoot: string; latest: GitReviewResult; failure?: string; visible: boolean;
 }) {
   const t = useT();
   const highlight = useHighlighter();
@@ -39,7 +39,7 @@ function GitReviewContent({ cwd, latest, failure, visible }: {
   const oldPath = result.oldPath && result.oldPath !== result.path ? result.oldPath : undefined;
   const blocked = failure ?? (latest.snapshot === result.snapshot ? undefined : t("review.staleDraft"));
   const review = useReview({
-    cwd, path: result.path, oldPath, snapshot: result.snapshot,
+    cwd, repoRoot, path: result.path, oldPath, snapshot: result.snapshot,
     notes: latest.snapshot === result.snapshot ? latest.notes : result.notes, blocked,
   });
   useEffect(() => {
@@ -228,8 +228,8 @@ function GitReviewContent({ cwd, latest, failure, visible }: {
   );
 }
 
-export function GitReview({ cwd, file, revision, visible }: {
-  cwd: string; file: GitFileChange; revision: number; visible: boolean;
+export function GitReview({ cwd, repoRoot, file, revision, visible }: {
+  cwd: string; repoRoot: string; file: GitFileChange; revision: number; visible: boolean;
 }) {
   const key = JSON.stringify([cwd, file.path, file.oldPath]);
   const [result, setResult] = useState(() => recentReviews.get(key));
@@ -257,7 +257,7 @@ export function GitReview({ cwd, file, revision, visible }: {
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [cwd, key, file.path, file.oldPath, revision, visible]);
-  if (result) return <GitReviewContent cwd={cwd} latest={result} failure={loading ? t("common.loading") : error} visible={visible} />;
+  if (result) return <GitReviewContent cwd={cwd} repoRoot={repoRoot} latest={result} failure={loading ? t("common.loading") : error} visible={visible} />;
   if (error) return <p className="break-words px-3 py-2 text-xs text-destructive-foreground">{error}</p>;
   return <Spinner className="mx-auto my-3 size-3.5 text-muted-foreground" />;
 }

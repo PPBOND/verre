@@ -42,6 +42,7 @@ pub enum ErrorCode {
     /// Processes started by the thread are still running; retry with `force` to end them.
     BackgroundWork,
     DeliveryUnknown,
+    HistoryChanged,
     Internal,
 }
 
@@ -399,6 +400,9 @@ pub struct ThreadItemsParams {
     #[ts(type = "number")]
     pub before: u64,
     pub limit: Option<u32>,
+    // The sequence of the open snapshot that supplied the ordinal.
+    #[ts(type = "number")]
+    pub snapshot_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

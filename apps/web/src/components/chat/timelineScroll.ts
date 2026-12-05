@@ -12,6 +12,7 @@ export interface VisibleAnchor {
 const UP_KEYS = new Set(["PageUp", "Home", "ArrowUp"]);
 const DOWN_KEYS = new Set(["PageDown", "End", "ArrowDown"]);
 const OVERLAY_SCROLLBAR_HIT_PX = 16;
+const ANCHOR_THRESHOLD_PX = 4;
 
 let lastInteractedScroller: HTMLElement | null = null;
 
@@ -116,7 +117,7 @@ export function findRowByItemId(scroller: HTMLElement, itemId: string): HTMLElem
 export function captureVisibleAnchor(scroller: HTMLElement, content: HTMLElement | null, previous?: HTMLElement): VisibleAnchor | null {
   if (!content) return null;
   const scrollerTop = scroller.getBoundingClientRect().top;
-  const threshold = scrollerTop + 4;
+  const threshold = scrollerTop + ANCHOR_THRESHOLD_PX;
   if (previous?.parentElement === content) {
     const bounds = previous.getBoundingClientRect();
     if (bounds.top <= threshold && bounds.bottom > threshold) {
@@ -140,6 +141,14 @@ export function captureVisibleAnchor(scroller: HTMLElement, content: HTMLElement
   const bounds = row.getBoundingClientRect();
   if (bounds.bottom <= threshold || bounds.top >= scrollerTop + scroller.clientHeight) return null;
   return anchorForRow(row, bounds.top - scrollerTop);
+}
+
+export function scrollAnchorDelta(scroller: HTMLElement, row: HTMLElement, offset: number): number {
+  const { top, height } = row.getBoundingClientRect();
+  const visibleOffset = -Math.max(0, height - ANCHOR_THRESHOLD_PX - 1);
+  // A message that folded on remount may no longer contain the saved reading position.
+  const target = offset < visibleOffset ? 0 : offset;
+  return top - scroller.getBoundingClientRect().top - target;
 }
 
 function anchorForRow(row: HTMLElement, offset: number): VisibleAnchor | null {

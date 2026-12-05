@@ -2,23 +2,24 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use verre_agent_api::{
     AgentError, ItemDraft, Result, Session, SessionEvent, StartRequest, Transcript,
 };
 use verre_proto::{rpc::*, *};
 
-use crate::{bad_request, internal, links::Projection, not_found, now, page_limit, Core};
+use crate::{Core, bad_request, internal, links::Projection, not_found, now, page_limit};
 
 const DORMANT_THREADS: usize = 64;
 const RETAINED_EVENTS: usize = 256;
 const RETAINED_SENDS: usize = 256;
+const INDEX_TEXT_IDLE: Duration = Duration::from_millis(500);
 static NEXT_FAILURE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
@@ -61,12 +62,14 @@ struct Timeline {
     paged_history: bool,
     by_id: HashMap<String, usize>,
     seq: u64,
+    history_since: u64,
     events: VecDeque<Arc<ServerEvent>>,
     children: HashMap<String, Vec<String>>,
     native_children: HashMap<String, Vec<String>>,
     native_user_ids: HashMap<String, String>,
     confirmed_turn_ends: HashSet<String>,
     index_dirty: bool,
+    text_dirty_at: Option<Instant>,
     /// `options` came from the agent's session rather than a cache.
     options_live: bool,
     /// The session's latest options are not yet remembered for this thread.
@@ -234,10 +237,35 @@ impl Core {
         let thread = if let Some(thread) = existing {
             thread
         } else {
+            let original = summary.clone();
             let mut state = Timeline::new(summary);
             state.set_children(self.store.children(id)?);
+            state.usage = self
+                .store
+                .history_usage(id)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let needs_usage = state.usage == ThreadUsage::default();
             state.paged_history = true;
-            self.sessions.insert(Arc::new(Thread::new(self, state)))
+            let candidate = Arc::new(Thread::new(self, state));
+            let thread = self.sessions.insert(candidate.clone());
+            if needs_usage && Arc::ptr_eq(&candidate, &thread) {
+                let core = self.clone();
+                let actor = Arc::downgrade(&thread);
+                tokio::spawn(async move {
+                    let Some(usage) = core.fetch_projection_usage(&original).await else {
+                        return;
+                    };
+                    let Some(actor) = actor.upgrade() else { return };
+                    let mut state = actor.state.lock().unwrap();
+                    if state.paged_history && state.usage == ThreadUsage::default() {
+                        state.usage = usage.clone();
+                        state.emit(&core, ThreadEvent::Usage { usage });
+                    }
+                });
+            }
+            thread
         };
         Ok(Some((thread.snapshot_with_page(limit, Some(page)), thread)))
     }
@@ -249,16 +277,21 @@ impl Core {
         self.check_thread_visible(&params.thread_id)?;
         if let Some(thread) = self.sessions.get(&params.thread_id) {
             if let Some(page) = thread
-                .read_page(params.before, page_limit(params.limit, 200, 2000))
-                .await
+                .read_page(
+                    params.before,
+                    page_limit(params.limit, 200, 2000),
+                    params.snapshot_seq,
+                )
+                .await?
             {
                 return Ok(page);
             }
         }
-        Ok(self
-            .thread(&params.thread_id)
-            .await?
-            .items(params.before, params.limit))
+        self.thread(&params.thread_id).await?.items(
+            params.before,
+            params.limit,
+            params.snapshot_seq,
+        )
     }
 
     pub(crate) async fn find_in_thread(
@@ -267,11 +300,16 @@ impl Core {
     ) -> Result<ThreadFindResult> {
         self.check_thread_visible(&params.thread_id)?;
         if let Some(thread) = self.sessions.get(&params.thread_id) {
-            if let Some(page) = thread.read_page(u64::MAX, usize::MAX).await {
-                return Ok(find_messages(
-                    page.items.iter().filter_map(findable_text),
-                    &params.query,
-                ));
+            let summary = {
+                let state = thread.state.lock().unwrap();
+                state.paged_history.then(|| state.summary.clone())
+            };
+            if let Some(summary) = summary {
+                if let Some(result) = self.find_history_projection(&summary, &params.query).await {
+                    if thread.state.lock().unwrap().paged_history {
+                        return Ok(result);
+                    }
+                }
             }
         }
         Ok(self.thread(&params.thread_id).await?.find(&params.query))
@@ -591,9 +629,11 @@ impl Thread {
 
     pub(crate) fn take_projection(&self) -> Option<(ThreadSummary, Projection)> {
         let mut state = self.state.lock().unwrap();
-        if !std::mem::take(&mut state.index_dirty) {
+        if !state.index_ready() || self.core().thread_purged(&state.summary.id) {
             return None;
         }
+        state.index_dirty = false;
+        state.text_dirty_at = None;
         let projection = Projection::from_items(
             &state.summary,
             state.items.iter().map(|item| {
@@ -609,8 +649,9 @@ impl Thread {
         Some((state.summary.clone(), projection))
     }
 
-    pub(crate) fn needs_indexing(&self) -> bool {
-        self.state.lock().unwrap().index_dirty
+    pub(crate) fn index_readiness(&self) -> (bool, bool) {
+        let state = self.state.lock().unwrap();
+        (state.index_ready(), state.text_dirty_at.is_some())
     }
 
     pub(crate) fn refresh_history(&self, mut summary: ThreadSummary, transcript: Transcript) {
@@ -737,27 +778,33 @@ impl Thread {
         }
     }
 
-    async fn read_page(&self, before: u64, limit: usize) -> Option<ThreadItemsResult> {
+    async fn read_page(
+        &self,
+        before: u64,
+        limit: usize,
+        snapshot_seq: Option<u64>,
+    ) -> Result<Option<ThreadItemsResult>> {
         let summary = {
             let mut state = self.state.lock().unwrap();
+            state.check_history_seq(snapshot_seq)?;
             if !state.paged_history {
-                return None;
+                return Ok(None);
             }
             state.last_access = Instant::now();
             state.summary.clone()
         };
-        let mut page = self
-            .core()
-            .read_history_page(&summary, before, limit)
-            .await?;
+        let Some(mut page) = self.core().read_history_page(&summary, before, limit).await else {
+            return Ok(None);
+        };
         let state = self.state.lock().unwrap();
+        state.check_history_seq(snapshot_seq)?;
         if !state.paged_history {
-            return None;
+            return Ok(None);
         }
         for item in &mut page.items {
             state.decorate(&mut item.kind);
         }
-        Some(page)
+        Ok(Some(page))
     }
 
     async fn materialize_history(&self) -> Result<()> {
@@ -789,13 +836,19 @@ impl Thread {
         Ok(())
     }
 
-    pub(crate) fn items(&self, before: u64, limit: Option<u32>) -> ThreadItemsResult {
+    pub(crate) fn items(
+        &self,
+        before: u64,
+        limit: Option<u32>,
+        snapshot_seq: Option<u64>,
+    ) -> Result<ThreadItemsResult> {
         let mut state = self.state.lock().unwrap();
+        state.check_history_seq(snapshot_seq)?;
         state.last_access = Instant::now();
-        state.page(
+        Ok(state.page(
             state.items.partition_point(|item| item.ordinal < before),
             limit,
-        )
+        ))
     }
 
     pub(crate) fn find(&self, query: &str) -> ThreadFindResult {
@@ -855,6 +908,7 @@ impl Thread {
             return false;
         }
         state.last_activity = Instant::now();
+        let had_pending_text = state.text_dirty_at.is_some();
         let before = state.summary.clone();
         let status_before = state.status;
         let usage_before = state.usage.clone();
@@ -985,7 +1039,7 @@ impl Thread {
             }
         }
         let still_live = state.session.is_some();
-        if state.index_dirty {
+        if state.index_dirty || (!had_pending_text && state.text_dirty_at.is_some()) {
             core.index_requested.notify_one();
         }
         let closed_log = closed_session.map(|session| (state.summary.id.clone(), session));
@@ -1622,6 +1676,7 @@ impl Thread {
             state.summary.updated_at = state.summary.updated_at.max(now());
             state.events.clear();
             state.seq += 1;
+            state.history_since = state.seq;
             core.thread_changed(state.summary.clone());
             core.publish(ServerEvent::AppResync {});
             return error.map_or(Ok(()), Err).map_err(rollback_reload_error);
@@ -1673,7 +1728,7 @@ impl Thread {
     pub(crate) async fn purge(self: &Arc<Self>) -> Result<()> {
         let _operation = self.operations.lock().await;
         let core = self.core();
-        let (summary, files) = {
+        let summary = {
             let state = self.state.lock().unwrap();
             core.check_thread_visible(&state.summary.id)?;
             if !state.can_release_idle(Duration::ZERO) {
@@ -1682,10 +1737,7 @@ impl Thread {
                     "Finish the active turn before deleting the conversation",
                 ));
             }
-            let files = state.summary.cwd.as_deref().map_or_else(Vec::new, |cwd| {
-                crate::session_files::created_files(Path::new(cwd), &state.items)
-            });
-            (state.summary.clone(), files)
+            state.summary.clone()
         };
         self.release(false, Some(Duration::ZERO)).await?;
         let _history = core.history_edits.write().await;
@@ -1711,28 +1763,9 @@ impl Thread {
                 core.publish_history(changes);
             });
             core.sessions.forget(&id);
-            let failed = summary.cwd.map_or(0, |cwd| {
-                let protected = std::iter::once(core.home.root())
-                    .chain(
-                        registry
-                            .history_paths
-                            .values()
-                            .flatten()
-                            .map(|path| path.as_path()),
-                    )
-                    .map(crate::files::normalize)
-                    .collect::<Vec<_>>();
-                crate::session_files::recycle_files(Path::new(&cwd), files, &protected)
-            });
             hidden?;
             raw?;
-            removed?;
-            if failed > 0 {
-                return Err(internal(format!(
-                    "Conversation deleted. {failed} file(s) could not be moved to the trash"
-                )));
-            }
-            Ok(())
+            removed
         })
         .await
         .map_err(internal)?
@@ -1894,19 +1927,29 @@ impl Thread {
 }
 
 fn findable_text(item: &Item) -> Option<(String, u64, String)> {
-    let text = match &item.kind {
-        ItemKind::UserMessage { content } => content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        ItemKind::AgentMessage { text, .. } => text.clone(),
-        _ => return None,
-    };
-    Some((item.id.clone(), item.ordinal, text))
+    Some((
+        item.id.clone(),
+        item.ordinal,
+        message_text(&item.kind)?.into_owned(),
+    ))
+}
+
+pub(crate) fn message_text(kind: &ItemKind) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    match kind {
+        ItemKind::UserMessage { content } => Some(Cow::Owned(
+            content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )),
+        ItemKind::AgentMessage { text, .. } => Some(Cow::Borrowed(text)),
+        _ => None,
+    }
 }
 
 fn find_messages(
@@ -1920,16 +1963,23 @@ fn find_messages(
         };
     }
     let matches = messages
-        .filter_map(|(item_id, ordinal, text)| {
-            let count = text.to_lowercase().matches(&needle).count();
-            (count > 0).then_some(ThreadFindMatch {
-                item_id,
-                ordinal,
-                count: u32::try_from(count).unwrap_or(u32::MAX),
-            })
-        })
+        .filter_map(|(item_id, ordinal, text)| match_message(item_id, ordinal, &text, &needle))
         .collect();
     ThreadFindResult { matches }
+}
+
+pub(crate) fn match_message(
+    item_id: String,
+    ordinal: u64,
+    text: &str,
+    needle: &str,
+) -> Option<ThreadFindMatch> {
+    let count = text.to_lowercase().matches(needle).count();
+    (count > 0).then_some(ThreadFindMatch {
+        item_id,
+        ordinal,
+        count: u32::try_from(count).unwrap_or(u32::MAX),
+    })
 }
 
 fn raw_prefix_len(entries: &[RawEntry]) -> usize {
@@ -2021,12 +2071,14 @@ impl Timeline {
             paged_history: false,
             by_id: HashMap::new(),
             seq: 0,
+            history_since: 0,
             events: VecDeque::new(),
             children: HashMap::new(),
             native_children: HashMap::new(),
             native_user_ids: HashMap::new(),
             confirmed_turn_ends: HashSet::new(),
             index_dirty: false,
+            text_dirty_at: None,
             options_live: false,
             options_dirty: false,
             history_reload_needed: false,
@@ -2148,6 +2200,17 @@ impl Timeline {
         self.update_status();
         self.events.clear();
         self.seq += 1;
+        self.history_since = self.seq;
+    }
+
+    fn check_history_seq(&self, snapshot: Option<u64>) -> Result<()> {
+        if snapshot.is_some_and(|seq| seq < self.history_since) {
+            return Err(AgentError::new(
+                ErrorCode::HistoryChanged,
+                "Reopen the thread before paging",
+            ));
+        }
+        Ok(())
     }
 
     fn merge_history_usage(&mut self, usage: ThreadUsage) {
@@ -2470,15 +2533,27 @@ impl Timeline {
     fn delta(&mut self, item_id: String, delta: String) -> Option<ThreadEvent> {
         let index = *self.by_id.get(&item_id)?;
         match &mut self.items[index].kind {
-            ItemKind::AgentMessage { text, .. } | ItemKind::Reasoning { text, .. } => {
-                text.push_str(&delta)
+            ItemKind::AgentMessage { text, .. } => {
+                let previous_size = text.len().max(32).ilog2();
+                text.push_str(&delta);
+                // Checkpoint at doubling sizes while text is arriving, then flush its final tail.
+                self.index_dirty |= text.len().max(32).ilog2() != previous_size;
+                self.text_dirty_at = Some(Instant::now());
             }
+            ItemKind::Reasoning { text, .. } => text.push_str(&delta),
             ItemKind::ToolCall(call) => {
                 call.append_output(&delta);
             }
             _ => return None,
         }
         Some(ThreadEvent::TextDelta { item_id, delta })
+    }
+
+    fn index_ready(&self) -> bool {
+        self.index_dirty
+            || self
+                .text_dirty_at
+                .is_some_and(|at| at.elapsed() >= INDEX_TEXT_IDLE)
     }
 
     fn remove_queued(&mut self, core: &Core, queue_id: &str) {
@@ -2845,9 +2920,11 @@ mod tests {
         ]);
         assert_eq!(user_count(&state), 2);
         assert_eq!(events.len(), 2);
-        assert!(events
-            .iter()
-            .all(|event| matches!(event, ThreadEvent::ItemUpdated { .. })));
+        assert!(
+            events
+                .iter()
+                .all(|event| matches!(event, ThreadEvent::ItemUpdated { .. }))
+        );
         assert_eq!(state.items[0].id, "local-user:1");
         assert_eq!(state.items[0].turn_id.as_deref(), Some("turn-1"));
     }

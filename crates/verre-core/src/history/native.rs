@@ -343,7 +343,10 @@ fn claude_record(path: &Path, id: String) -> Result<Option<SessionRecord>> {
 }
 
 #[cfg(feature = "codex")]
-pub(super) use codex::{fallback as codex_fallback, projection_page as codex_projection_page};
+pub(super) use codex::{
+    fallback as codex_fallback, projection_find as codex_projection_find,
+    projection_page as codex_projection_page, usage as codex_usage,
+};
 
 #[cfg(feature = "codex")]
 mod codex;

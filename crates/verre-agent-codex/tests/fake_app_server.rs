@@ -692,7 +692,7 @@ async fn test_adapter() {
     assert_eq!(history.items[0].id, "history-user");
     assert!(
         matches!(&history.items[1].kind, ItemKind::ToolCall(tool) if tool.kind == ToolKind::Edit
-            && matches!(&tool.content[0], ToolContent::Diff { new_text: Some(text), unified: None, created: Some(true), .. } if text == "added"))
+            && matches!(&tool.content[0], ToolContent::Diff { new_text: Some(text), unified: None, .. } if text == "added"))
     );
     assert!(
         matches!(&history.items[2].kind, ItemKind::ToolCall(tool) if tool.child_thread_ids == ["codex:child"])
