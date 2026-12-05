@@ -12,5 +12,13 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
-    tauri_build::build()
+    tauri_build::build();
+
+    if cfg!(not(target_os = "windows"))
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && std::env::var("PROFILE").as_deref() == Ok("release")
+    {
+        // Cross release builds strip debug info, so imported CRT PDBs are unnecessary.
+        println!("cargo:rustc-link-arg=/DEBUG:NONE");
+    }
 }
