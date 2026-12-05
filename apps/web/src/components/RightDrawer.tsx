@@ -53,14 +53,14 @@ export function RightDrawer({ threadId, gitCwd, gitOpen }: { threadId: string; g
         className={cn(
           "min-h-0 min-w-0 flex-col bg-background",
           !drawer ? "hidden" : gitOpen
-            ? "relative flex shrink-0 @min-[48rem]/thread:w-(--git-drawer-width) @min-[48rem]/thread:border-l @min-[48rem]/thread:pl-3.5 @max-[48rem]/thread:h-[42%] @max-[48rem]/thread:border-t"
-            : "fixed inset-y-0 right-0 z-40 flex w-[min(100vw,32rem)] animate-drawer-in border-l pt-[env(safe-area-inset-top)] shadow-xl md:relative md:inset-auto md:z-auto md:shrink-0 md:pt-0 md:pl-3.5 md:shadow-none",
+            ? "relative flex shrink-0 @min-[48rem]/thread:w-(--git-drawer-width) @min-[48rem]/thread:border-l @min-[48rem]/thread:pl-[7px] @max-[48rem]/thread:h-[42%] @max-[48rem]/thread:border-t"
+            : "fixed inset-y-0 right-0 z-40 flex w-[min(100vw,32rem)] animate-drawer-in border-l pt-[env(safe-area-inset-top)] shadow-xl md:relative md:inset-auto md:z-auto md:shrink-0 md:pt-0 md:pl-[7px] md:shadow-none",
         )}
       >
         {drawer ? <PaneResizeHandle
           side="right"
           className={cn(
-            "left-0 z-10 w-3.5 hover:bg-ring/15 active:bg-ring/20 after:pointer-events-none after:absolute after:top-1/2 after:left-1/2 after:h-8 after:w-0.5 after:-translate-1/2 after:rounded-full after:bg-muted-foreground/40 hover:after:bg-ring",
+            "left-0 z-10 w-[7px] hover:bg-ring/15 active:bg-ring/20 after:pointer-events-none after:absolute after:top-1/2 after:left-1/2 after:h-8 after:w-0.5 after:-translate-1/2 after:rounded-full after:bg-muted-foreground/40 hover:after:bg-ring",
             gitOpen && "@max-[48rem]/thread:hidden!",
           )}
           resolveWidth={(width, containerWidth) => Math.min(
