@@ -486,6 +486,7 @@ export const fr: Record<MessageKey, string> = {
   "changes.refresh": "Actualiser",
   "changes.workingTree": "Copie de travail · {n} fichiers",
   "changes.clean": "La copie de travail est propre.",
+  "changes.cleanShort": "Propre",
   "changes.cleanEdited": "Copie propre · Modifiés dans ce fil",
   "changes.notRepo": "Modifiés dans ce fil",
   "changes.notRepoEmpty": "Aucun fichier modifié",

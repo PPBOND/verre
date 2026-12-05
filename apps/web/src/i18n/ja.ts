@@ -486,6 +486,7 @@ export const ja: Record<MessageKey, string> = {
   "changes.refresh": "更新",
   "changes.workingTree": "作業ツリー · {n} ファイル",
   "changes.clean": "作業ツリーはクリーンです。",
+  "changes.cleanShort": "クリーン",
   "changes.cleanEdited": "作業ツリーはクリーン · このスレッドで編集",
   "changes.notRepo": "このスレッドで編集したファイル",
   "changes.notRepoEmpty": "編集したファイルはありません",

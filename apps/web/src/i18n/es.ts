@@ -486,6 +486,7 @@ export const es: Record<MessageKey, string> = {
   "changes.refresh": "Actualizar",
   "changes.workingTree": "Árbol de trabajo · {n} archivos",
   "changes.clean": "El árbol de trabajo está limpio.",
+  "changes.cleanShort": "Limpio",
   "changes.cleanEdited": "Árbol limpio · Editado en este hilo",
   "changes.notRepo": "Editado en este hilo",
   "changes.notRepoEmpty": "Sin archivos editados",

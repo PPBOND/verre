@@ -486,6 +486,7 @@ export const ko: Record<MessageKey, string> = {
   "changes.refresh": "새로 고침",
   "changes.workingTree": "작업 트리 · {n}개 파일",
   "changes.clean": "작업 트리가 깨끗합니다.",
+  "changes.cleanShort": "변경 없음",
   "changes.cleanEdited": "작업 트리 깨끗함 · 이 스레드에서 편집됨",
   "changes.notRepo": "이 스레드에서 편집한 파일",
   "changes.notRepoEmpty": "편집한 파일 없음",

@@ -458,6 +458,7 @@ export const zh: Record<MessageKey, string> = {
   "changes.refresh": "刷新",
   "changes.workingTree": "工作区 · {n} 个文件",
   "changes.clean": "工作区没有改动。",
+  "changes.cleanShort": "干净",
   "changes.cleanEdited": "工作区无改动 · 本对话编辑的文件",
   "changes.notRepo": "本对话编辑的文件",
   "changes.notRepoEmpty": "没有编辑过文件",
