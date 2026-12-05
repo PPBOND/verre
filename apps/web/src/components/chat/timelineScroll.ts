@@ -109,30 +109,31 @@ export function timelineScrollKeyDirection(
 
 export function findRowByItemId(scroller: HTMLElement, itemId: string): HTMLElement | null {
   const escaped = CSS.escape(itemId);
-  const direct = scroller.querySelector<HTMLElement>(`[data-row-id="${escaped}"], [data-row-id="group:${escaped}"]`);
-  if (direct) return direct;
-  for (const group of scroller.querySelectorAll<HTMLElement>("[data-group-items]")) {
-    if (group.dataset.groupItems?.split("\n").includes(itemId)) return group;
-  }
-  return null;
+  return scroller.querySelector<HTMLElement>(`[data-row-id="${escaped}"], [data-row-id="group:${escaped}"]`);
 }
 
-export function captureVisibleAnchor(scroller: HTMLElement): VisibleAnchor | null {
-  const rows = scroller.querySelectorAll<HTMLElement>("[data-row-id]");
-  if (rows.length === 0) return null;
+export function captureVisibleAnchor(scroller: HTMLElement, content: HTMLElement | null): VisibleAnchor | null {
+  if (!content) return null;
+  const children = content.children;
+  let first = 0;
+  let last = children.length - 1;
+  // Timeline rows are contiguous, between the older-history control and the footer.
+  while (first <= last && !children[first]!.hasAttribute("data-row-id")) first++;
+  while (last > first && !children[last]!.hasAttribute("data-row-id")) last--;
+  if (first > last) return null;
+
   const scrollerTop = scroller.getBoundingClientRect().top;
-  for (const row of rows) {
-    const rect = row.getBoundingClientRect();
-    if (rect.bottom > scrollerTop + 4) {
-      const rawId = row.dataset.rowId;
-      if (!rawId) continue;
-      const itemId = rawId.startsWith("group:") ? rawId.slice(6) : rawId;
-      return { itemId, offset: rect.top - scrollerTop };
-    }
+  const threshold = scrollerTop + 4;
+  while (first < last) {
+    const middle = first + Math.floor((last - first) / 2);
+    if (children[middle]!.getBoundingClientRect().bottom > threshold) last = middle;
+    else first = middle + 1;
   }
-  const last = rows[rows.length - 1]!;
-  const rawId = last.dataset.rowId;
+  const row = children[first]!;
+  const rawId = row.getAttribute("data-row-id");
   if (!rawId) return null;
+  const bounds = row.getBoundingClientRect();
+  if (bounds.bottom <= threshold || bounds.top >= scrollerTop + scroller.clientHeight) return null;
   const itemId = rawId.startsWith("group:") ? rawId.slice(6) : rawId;
-  return { itemId, offset: last.getBoundingClientRect().top - scrollerTop };
+  return { itemId, offset: bounds.top - scrollerTop };
 }

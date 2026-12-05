@@ -17,6 +17,9 @@ const NO_CONTEXT: Record<number, ExpandedGap> = {};
 const EMPTY_GAP: ExpandedGap = { above: [], below: [], end: false };
 const CONTEXT_PAGE = 100;
 const CONTEXT_BUDGET = 2_000;
+const RECENT_REVIEWS = 3;
+const recentReviews = new Map<string, GitReviewResult>();
+const rowModels = new WeakMap<GitReviewRow[], { gaps: GitReviewGap[]; rows: (ContextRow | ContextGap)[]; width: string }>();
 
 function isNoteRow(entry: ContextRow | ContextGap, note: ReviewNote) {
   return "row" in entry && (note.side === "old" ? entry.row.oldLine : entry.row.newLine) === note.startLine;
@@ -47,6 +50,9 @@ function GitReviewContent({ cwd, latest, failure, visible }: {
   const located = location?.snapshot === result.snapshot ? location : undefined;
   const expandedCount = Object.values(expanded).reduce((sum, detail) => sum + detail.above.length + detail.below.length, 0);
   const { rows, width } = useMemo(() => {
+    const reusable = expanded === NO_CONTEXT && !located;
+    const cached = reusable ? rowModels.get(result.rows) : undefined;
+    if (cached?.gaps === result.gaps) return cached;
     const entries: (ContextRow | ContextGap)[] = [];
     const gaps = new Map((result.gaps ?? []).map((gap) => [gap.beforeRow, gap]));
     let group = 0;
@@ -77,7 +83,9 @@ function GitReviewContent({ cwd, latest, failure, visible }: {
     addGap(result.rows.length);
     const tail = entries.at(-1);
     if (tail && "row" in tail) last = Math.max(last, tail.row.oldLine ?? 0, tail.row.newLine ?? 0);
-    return { rows: entries, width: `${Math.max(3, String(last).length)}ch` };
+    const model = { gaps: result.gaps, rows: entries, width: `${Math.max(3, String(last).length)}ch` };
+    if (reusable) rowModels.set(result.rows, model);
+    return model;
   }, [result.rows, result.gaps, expanded, located]);
 
   const index = useMemo(() => target?.note.snapshot === result.snapshot
@@ -223,7 +231,8 @@ function GitReviewContent({ cwd, latest, failure, visible }: {
 export function GitReview({ cwd, file, revision, visible }: {
   cwd: string; file: GitFileChange; revision: number; visible: boolean;
 }) {
-  const [result, setResult] = useState<GitReviewResult>();
+  const key = JSON.stringify([cwd, file.path, file.oldPath]);
+  const [result, setResult] = useState(() => recentReviews.get(key));
   const [error, setError] = useState<string>();
   const t = useT();
   const [loading, setLoading] = useState(false);
@@ -231,12 +240,23 @@ export function GitReview({ cwd, file, revision, visible }: {
     if (!visible) return;
     let active = true;
     setLoading(true);
-    client().request("workspace.gitReview", { cwd, path: file.path, oldPath: file.oldPath ?? undefined })
-      .then((next) => { if (active) { setResult(next); setError(undefined); } })
+    const cached = recentReviews.get(key);
+    client().request("workspace.gitReview", {
+      cwd, path: file.path, oldPath: file.oldPath ?? undefined, knownSnapshot: cached?.snapshot,
+    })
+      .then((next) => {
+        if (!active) return;
+        if (cached?.snapshot === next.snapshot) next = { ...next, rows: cached.rows, gaps: cached.gaps };
+        recentReviews.delete(key);
+        recentReviews.set(key, next);
+        if (recentReviews.size > RECENT_REVIEWS) recentReviews.delete(recentReviews.keys().next().value!);
+        setResult(next);
+        setError(undefined);
+      })
       .catch((err: unknown) => { if (active) setError(errorMessage(err)); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [cwd, file.path, file.oldPath, revision, visible]);
+  }, [cwd, key, file.path, file.oldPath, revision, visible]);
   if (result) return <GitReviewContent cwd={cwd} latest={result} failure={loading ? t("common.loading") : error} visible={visible} />;
   if (error) return <p className="break-words px-3 py-2 text-xs text-destructive-foreground">{error}</p>;
   return <Spinner className="mx-auto my-3 size-3.5 text-muted-foreground" />;

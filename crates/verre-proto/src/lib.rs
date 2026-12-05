@@ -333,7 +333,7 @@ pub struct ThreadSummary {
 // Timeline items
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
@@ -441,6 +441,27 @@ pub struct ToolCall {
     pub locations: Vec<ToolLocation>,
     /// Sessions of other agents that this call started (for example a `codex exec` run).
     pub child_thread_ids: Vec<String>,
+}
+
+impl ToolCall {
+    pub fn append_output(&mut self, delta: &str) -> (usize, usize) {
+        let text = if let Some(ToolContent::Terminal { output, .. }) = self.content.first_mut() {
+            output
+        } else {
+            if !matches!(self.content.last(), Some(ToolContent::Text { .. })) {
+                self.content.push(ToolContent::Text {
+                    text: String::new(),
+                });
+            }
+            let Some(ToolContent::Text { text }) = self.content.last_mut() else {
+                unreachable!()
+            };
+            text
+        };
+        let before = text.len();
+        text.push_str(delta);
+        (before, text.len())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -662,6 +683,20 @@ pub struct ThreadUsage {
     pub last_turn: Option<TokenUsage>,
     pub total: Option<TokenUsage>,
     pub rate_limits: Vec<RateLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub output_speed: Option<OutputSpeed>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OutputSpeed {
+    #[ts(type = "number")]
+    pub tokens: u64,
+    #[ts(type = "number")]
+    pub ms: u64,
+    pub approximate: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -688,7 +723,7 @@ pub enum ThreadEvent {
     ItemUpdated {
         item: Item,
     },
-    /// Append to the `text` of a streaming agent message or reasoning item.
+    /// Append to a streaming message, reasoning item, or tool output.
     TextDelta {
         item_id: String,
         delta: String,

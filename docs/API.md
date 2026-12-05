@@ -52,6 +52,7 @@ Unknown fields must be ignored by both sides. Timestamps are milliseconds since 
 | `threads.respond` | `ThreadRespondParams` | `Empty` | Answers a permission request or question. |
 | `projects.archiveThreads` | `ProjectAddParams` | `ProjectArchiveResult` | Archives inactive, unpinned root threads in the specified project in one Verre-local state update. |
 | `threads.update` | `ThreadUpdateParams` | `ThreadResult` | Verre-local title, archive and pin flags. Never modifies the agent's own store. |
+| `threads.setDeleted` | `ThreadSetDeletedParams` | `Empty` | Deletes or restores a conversation in Verre's lists and search. This setting is stored in Verre and preserves the agent's history. |
 | `threads.acknowledgeFailure` | `ThreadAcknowledgeFailureParams` | `ThreadResult` | Clears the reminder if the supplied failure ID still matches the thread. The runtime status and conversation are preserved. |
 | `threads.detach` | `ThreadDetachParams` | `Empty` | Detaches this native session and releases its runtime once no other live session or agent operation needs it. Fails with `background_work` while the runtime has live descendants that appeared after it began processing prompts, unless `force` is `true`. |
 | `threads.rollback` | `ThreadRollbackParams` | `ThreadOpenResult` | Requires a resumable, idle thread with `historyEdit.rollbackConversation` support and the last user message ID visible when confirming the edit. Excludes the specified native turn and all later turns from the conversation. Returns a fresh snapshot and subscribes the caller. Other views refresh on `app.resync`. |
@@ -63,7 +64,7 @@ Unknown fields must be ignored by both sides. Timestamps are milliseconds since 
 | `fs.find` | `FsFindParams` | `FsFindResult` | File-name matches rank first. Set `filesOnly` to return only regular files. Git ignore rules apply and hidden entries are included inside Git repositories. The walk skips `.git` and visits up to 100,000 entries. Remote clients are limited to known project roots. |
 | `workspace.gitStatus` | `WorkspacePathParams` | `GitStatusResult` | Read-only Git branch and changed-file summary (`--no-optional-locks`). A staged deletion followed by an untracked file at the same path is a single `replaced` entry. Remote clients are limited to known project roots. |
 | `workspace.gitDiff` | `GitDiffParams` | `GitDiffResult` | Read-only Git diff for one changed file. Remote clients are limited to known project roots. |
-| `workspace.gitReview` | `GitReviewParams` | `GitReviewResult` | Compares HEAD with the working tree and returns the displayed snapshot, old and new line numbers, and saved notes. Pass the rename's `oldPath` from Git status. The patch is capped at 256 KiB and 12,000 rows. Remote clients are limited to known worktrees. |
+| `workspace.gitReview` | `GitReviewParams` | `GitReviewResult` | Compares HEAD with the working tree and returns the displayed snapshot, old and new line numbers, and saved notes. If `knownSnapshot` matches, retain the cached rows and gaps and use the returned notes. Pass the rename's `oldPath` from Git status. The patch is capped at 256 KiB and 12,000 rows. Remote clients are limited to known worktrees. |
 | `workspace.gitReviewContext` | `GitReviewContextParams` | `GitReviewRow[]` | Returns up to 100 unchanged rows from one gap in a Git review snapshot. Supply both line offsets. Context scans up to 8 MiB per side and returns up to 256 KiB of row text. A changed snapshot or mismatched text rejects the request. |
 | `workspace.listFiles` | `WorkspaceFileParams` | `FsEntry[]` | Returns one directory level. Use an empty `path` for the workspace root. Entry paths are relative to `cwd`. Remote clients are limited to known project roots. |
 | `workspace.readFile` | `WorkspaceFileParams` | `WorkspaceFileResult` | Read-only preview of a regular file. UTF-8 source, including SVG, is capped at 256 KiB. A text preview includes its snapshot, last complete reviewable line, and saved notes. Raster images are capped at 4 MiB. Remote clients use a known workspace and relative paths. On desktop, an empty `cwd` allows an absolute or `~`-expanded path. The deepest known project containing the file supplies its review scope when no workspace is supplied. |
@@ -72,6 +73,7 @@ Unknown fields must be ignored by both sides. Timestamps are milliseconds since 
 | `workspace.openExternal` | `OpenExternalParams` | `Empty` | Desktop local client only. Opens a workspace folder, terminal, or file in the user's configured external app. |
 | `app.notify` | `NotifyParams` | `Empty` | Desktop local client only. Requests a native OS desktop notification when enabled in settings. |
 | `app.setBadge` | `BadgeParams` | `Empty` | Desktop local client only. Updates the taskbar overlay or Dock/launcher badge count. |
+| `app.presence` | `PresenceParams` | `Empty` | Reports whether this connection's page is visible. Clients send it after `app.hello` and when visibility changes. Background history refreshes that could launch an agent wait for a visible client. |
 | `app.checkUpdate` | `Empty` | `UpdateCheckResult` | Checks for newer Verre desktop releases (signed Tauri manifest or GitHub Releases). |
 | `app.installUpdate` | `UpdateInstallParams` | `UpdateInstallResult` | Desktop local client only. Fails with `background_work` if sessions or background work are active unless `force` is `true`. Installs a signed desktop update with `update.progress` events and restarts, or opens the release page. |
 | `settings.get` | `Empty` | `Settings` | |
@@ -108,6 +110,6 @@ Listings and searches use the local index immediately. During a rebuild its init
 ## Client rules
 
 - After `threads.open`, apply only events with `seq` greater than the returned `seq`. On a gap or a reconnect, open the thread again and replace the local copy.
-- `text_delta` appends to the `text` of an `agent_message` or `reasoning` item whose `streaming` is true; the final text arrives with `item_updated` and `streaming: false`.
+- `text_delta` appends to the text of a streaming `agent_message` or `reasoning` item. For a `tool_call`, append to the first block's terminal output, or to the final text block if there is no initial terminal block. Create a final text block if needed. A following `item_updated` replaces the entire item, including its output.
 - Items are ordered by `ordinal`. An `item_updated` for an unknown id is treated as `item_added`.
 - A `request` item with `resolution: null` is pending; the thread status is `awaiting_input` while any is pending.

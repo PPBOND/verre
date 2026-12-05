@@ -334,6 +334,16 @@
   }
 }
 
+[data-agent-passage] .chat-file-ref {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+::highlight(verre-reply-selection),
+::highlight(verre-review-selection) {
+  background: color-mix(in srgb, var(--color-info) 22%, transparent);
+}
+
 html,
 body {
   height: 100%;

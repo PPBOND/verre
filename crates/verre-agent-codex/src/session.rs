@@ -1,13 +1,14 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use serde_json::{json, Value};
 use tokio::sync::Mutex as AsyncMutex;
 use verre_agent_api::{
-    async_trait, jsonrpc::Id, AgentError, EventSink, ItemDraft, Result, Session, SessionEvent,
-    WireLog,
+    async_trait, jsonrpc::Id, output_speed, AgentError, EventSink, ItemDraft, Result, Session,
+    SessionEvent, WireLog,
 };
 use verre_proto::{
     rpc::ErrorCode, ConfigOption, ContentBlock, ItemKind, RateLimit, RequestResolution,
@@ -43,12 +44,56 @@ struct State {
     counter: u64,
     usage: ThreadUsage,
     usage_turn: Option<String>,
+    turn_started_at: Option<Instant>,
+    request_sent_at: Option<Instant>,
+    first_output_at: Option<Instant>,
+    cancelling: bool,
     selected: BTreeMap<String, String>,
     items: HashMap<String, ItemDraft>,
     reasoning: HashMap<String, BTreeMap<(bool, u64), String>>,
     pending: HashMap<String, Pending>,
     pending_users: VecDeque<String>,
     user_aliases: HashMap<String, String>,
+}
+
+impl State {
+    fn time_output(&mut self, method: &str, params: &Value, now: Instant) {
+        match method {
+            "item/agentMessage/delta"
+            | "item/plan/delta"
+            | "item/reasoning/summaryTextDelta"
+            | "item/reasoning/textDelta" => {
+                self.first_output_at.get_or_insert(now);
+            }
+            "item/completed" => {
+                if !matches!(
+                    params["item"]["type"].as_str(),
+                    Some("agentMessage" | "reasoning" | "plan")
+                ) {
+                    self.request_sent_at = Some(now);
+                }
+            }
+            "thread/tokenUsage/updated" => {
+                let last = &params["tokenUsage"]["last"];
+                let sent = self.request_sent_at.max(self.turn_started_at);
+                let first = self
+                    .first_output_at
+                    .take()
+                    .filter(|_| last["reasoningOutputTokens"].as_u64().unwrap_or_default() == 0);
+                self.request_sent_at = Some(now);
+                if self.cancelling {
+                    return;
+                }
+                if let Some(sample) = last["outputTokens"]
+                    .as_u64()
+                    .and_then(|tokens| output_speed::sample(tokens, sent, first, now))
+                {
+                    self.usage.output_speed = Some(sample);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Live {
@@ -152,7 +197,11 @@ impl Live {
             let collaboration = mode
                 .map(|mode| self.catalog.collaboration(mode, &state.selected))
                 .transpose()?;
-            let user = self.emit_local_user(&mut state, content, None)?;
+            state.turn_started_at = Some(Instant::now());
+            state.first_output_at = None;
+            state.cancelling = false;
+            let user = Self::reserve_local_user(&mut state, content, None)?;
+            self.emit(SessionEvent::Item(user.clone()));
             (collaboration, user)
         };
         let mut params = extra;
@@ -203,8 +252,7 @@ impl Live {
         Ok(())
     }
 
-    fn emit_local_user(
-        &self,
+    fn reserve_local_user(
         state: &mut State,
         content: Vec<ContentBlock>,
         turn: Option<&str>,
@@ -215,7 +263,6 @@ impl Live {
         let id = format!("local-user:{:032x}", u128::from_le_bytes(nonce));
         let user = draft(&id, turn, ItemKind::UserMessage { content });
         state.pending_users.push_back(id);
-        self.emit(SessionEvent::Item(user.clone()));
         Ok(user)
     }
 
@@ -291,8 +338,10 @@ impl Live {
             return;
         }
         let turn = params["turnId"].as_str();
+        state.time_output(method, params, Instant::now());
         match method {
             "turn/started" => {
+                state.turn_started_at.get_or_insert_with(Instant::now);
                 state.revision += 1;
                 state.active = string(&params["turn"], "id");
                 self.emit(SessionEvent::Status(status(&state, &Value::Null)));
@@ -318,6 +367,9 @@ impl Live {
                 state.revision += 1;
                 if state.active.as_deref() == id {
                     state.active = None;
+                    state.turn_started_at = None;
+                    state.first_output_at = None;
+                    state.cancelling = false;
                 }
                 state.items.retain(|_, item| item.turn_id.as_deref() != id);
                 let State {
@@ -617,6 +669,7 @@ impl Live {
         let Some(delta) = params["delta"]
             .as_str()
             .or_else(|| params["message"].as_str())
+            .filter(|delta| !delta.is_empty())
         else {
             return;
         };
@@ -624,14 +677,16 @@ impl Live {
             return;
         };
         if let ItemKind::ToolCall(tool) = &mut item.kind {
-            if let Some(ToolContent::Terminal { output, .. }) = tool.content.first_mut() {
-                output.push_str(delta);
-            } else if let Some(ToolContent::Text { text }) = tool.content.last_mut() {
-                text.push_str(delta);
+            let (before, after) = tool.append_output(delta);
+            // Older browsers see complete checkpoints with a linear total size.
+            if before.checked_ilog2() != after.checked_ilog2() {
+                self.emit(SessionEvent::Item(item.clone()));
             } else {
-                tool.content.push(ToolContent::Text { text: delta.into() });
+                self.emit(SessionEvent::TextDelta {
+                    item_id: id.into(),
+                    delta: delta.into(),
+                });
             }
-            self.emit(SessionEvent::Item(item.clone()));
         }
     }
 }
@@ -651,23 +706,34 @@ impl Session for Live {
         let input = mapping::input(content.clone())?;
         let _operation = self.operations.lock().await;
         let active = {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             check_open(&state)?;
+            state.cancelling = state.active.is_some();
             state.active.clone()
         };
         if let Some(turn) = active {
-            let local_user_id = {
+            let local_user = {
                 let mut state = self.state.lock().unwrap();
                 check_open(&state)?;
-                self.emit_local_user(&mut state, content, Some(&turn))?.id
+                Self::reserve_local_user(&mut state, content, Some(&turn))?
             };
+            let local_user_id = local_user.id.clone();
+            let live = self.app.live(&self.id).map(|live| Arc::downgrade(&live));
             if let Err(error) = self
                 .app
-                .call(
+                .call_ordered(
                     "turn/steer",
                     json!({
                         "threadId": self.id, "expectedTurnId": turn, "input": input,
                     }),
+                    move |reply| {
+                        if let (Ok(_), Some(live)) = (reply, live.and_then(|live| live.upgrade())) {
+                            let state = live.state.lock().unwrap();
+                            if !state.closed && state.pending_users.contains(&local_user.id) {
+                                live.emit(SessionEvent::Item(local_user));
+                            }
+                        }
+                    },
                 )
                 .await
             {
@@ -692,12 +758,17 @@ impl Session for Live {
             state.active.clone()
         };
         if let Some(turn) = active {
-            self.app
+            if let Err(error) = self
+                .app
                 .call(
                     "turn/interrupt",
                     json!({"threadId": self.id, "turnId": turn}),
                 )
-                .await?;
+                .await
+            {
+                self.state.lock().unwrap().cancelling = false;
+                return Err(error);
+            }
         }
         Ok(())
     }

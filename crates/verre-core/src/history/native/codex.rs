@@ -4,8 +4,8 @@ use rusqlite::{Connection, OptionalExtension, Row};
 use serde_json::json;
 use verre_agent_api::{codex_internal_source, codex_web_source, ItemDraft, Transcript};
 use verre_proto::{
-    ContentBlock, ItemKind, StopReason, ThreadUsage, TokenUsage, ToolCall, ToolContent, ToolKind,
-    ToolStatus,
+    rpc::ThreadItemsResult, ContentBlock, Item, ItemKind, StopReason, ThreadUsage, TokenUsage,
+    ToolCall, ToolContent, ToolKind, ToolStatus,
 };
 use verre_store_antigravity::sqlite::open_readonly;
 
@@ -377,12 +377,27 @@ fn json_lines<Record: serde::de::DeserializeOwned>(
         .filter_map(|line| serde_json::from_slice::<Record>(&line).ok()))
 }
 
-pub(in crate::history) fn fallback(root: &Path, id: &str) -> Result<Option<Transcript>> {
-    let mut parts = Vec::new();
-    for folder in ["sessions", "archived_sessions"] {
-        parts.extend(rollouts(&root.join(folder))?.remove(id).unwrap_or_default());
+pub(in crate::history) fn fallback(
+    root: &Path,
+    id: &str,
+    cached: Option<Vec<PathBuf>>,
+) -> Result<Option<Transcript>> {
+    let mut parts = if let Some(parts) = cached.filter(|parts| {
+        parts
+            .iter()
+            .all(|path| path.is_file() && !path.is_symlink() && rollout_id(path) == Some(id))
+    }) {
+        parts
+    } else {
+        let mut parts = Vec::new();
+        for folder in ["sessions", "archived_sessions"] {
+            parts.extend(rollouts(&root.join(folder))?.remove(id).unwrap_or_default());
+        }
+        parts
+    };
+    if parts.len() > 1 {
+        parts.sort_unstable();
     }
-    parts.sort_unstable();
     let compressed = parts
         .iter()
         .any(|path| path.extension().is_some_and(|ext| ext == "zst"));
@@ -431,6 +446,52 @@ pub(in crate::history) fn fallback(root: &Path, id: &str) -> Result<Option<Trans
         return Ok(Some(transcript));
     }
     projection_error.map_or(Ok(None), Err)
+}
+
+pub(in crate::history) fn projection_page(
+    root: &Path,
+    id: &str,
+    before: u64,
+    limit: usize,
+) -> Result<Option<ThreadItemsResult>> {
+    let Some(path) = database(root, "thread_history_") else {
+        return Ok(None);
+    };
+    let conn = open_readonly(&path).map_err(internal)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT item_json, turn_id, coalesce(started_at_ms,created_at_ms), completed_at_ms,
+                    rollout_ordinal
+             FROM thread_items
+             WHERE thread_id=?1 AND rollout_ordinal >= 0 AND rollout_ordinal < ?2
+             ORDER BY rollout_ordinal DESC",
+        )
+        .map_err(internal)?;
+    let before = i64::try_from(before.saturating_sub(1)).unwrap_or(i64::MAX);
+    let mut rows = stmt
+        .query(rusqlite::params![id, before])
+        .map_err(internal)?;
+    let mut items = Vec::new();
+    let mut has_more = false;
+    while let Some(row) = rows.next().map_err(internal)? {
+        let Some(draft) = projection_item(row)? else {
+            continue;
+        };
+        if items.len() == limit {
+            has_more = true;
+            break;
+        }
+        let ordinal = u64::try_from(row.get::<_, i64>(4).map_err(internal)?).map_err(internal)? + 1;
+        items.push(Item {
+            id: draft.id,
+            ordinal,
+            ts: draft.ts,
+            turn_id: draft.turn_id,
+            kind: draft.kind,
+        });
+    }
+    items.reverse();
+    Ok(Some(ThreadItemsResult { items, has_more }))
 }
 
 fn state_rollout(root: &Path, id: &str) -> Result<Option<PathBuf>> {
@@ -690,21 +751,7 @@ fn read_projection(conn: &Connection, id: &str) -> Result<Transcript> {
     let mut rows = stmt.query([id]).map_err(internal)?;
     let mut items = Vec::new();
     while let Some(row) = rows.next().map_err(internal)? {
-        let raw = row
-            .get_ref(0)
-            .and_then(|value| Ok(value.as_str()?))
-            .map_err(internal)?;
-        let Ok(mut raw) = serde_json::from_str::<Value>(raw) else {
-            continue;
-        };
-        if let Some(completed) = row.get::<_, Option<i64>>(3).map_err(internal)? {
-            raw["completedAtMs"] = json!(completed);
-        }
-        if let Some(item) = projected_item(
-            &raw,
-            row.get(2).map_err(internal)?,
-            row.get(1).map_err(internal)?,
-        ) {
+        if let Some(item) = projection_item(row)? {
             items.push(item);
         }
     }
@@ -712,6 +759,24 @@ fn read_projection(conn: &Connection, id: &str) -> Result<Transcript> {
         items,
         ..Transcript::default()
     })
+}
+
+fn projection_item(row: &Row<'_>) -> Result<Option<ItemDraft>> {
+    let raw = row
+        .get_ref(0)
+        .and_then(|value| Ok(value.as_str()?))
+        .map_err(internal)?;
+    let Ok(mut raw) = serde_json::from_str::<Value>(raw) else {
+        return Ok(None);
+    };
+    if let Some(completed) = row.get::<_, Option<i64>>(3).map_err(internal)? {
+        raw["completedAtMs"] = json!(completed);
+    }
+    Ok(projected_item(
+        &raw,
+        row.get(2).map_err(internal)?,
+        row.get(1).map_err(internal)?,
+    ))
 }
 
 fn projected_item(raw: &Value, ts: Option<i64>, turn_id: Option<String>) -> Option<ItemDraft> {
@@ -919,7 +984,7 @@ mod tests {
             fs::write(path, compressed).unwrap();
         }
         assert_eq!(inventory(root.path()).unwrap().files.len(), 1);
-        let transcript = fallback(root.path(), id).unwrap().unwrap();
+        let transcript = fallback(root.path(), id, None).unwrap().unwrap();
         assert_eq!(transcript.items.len(), 2);
         assert_ne!(transcript.items[0].id, transcript.items[1].id);
         let actual: Vec<_> = transcript
@@ -992,7 +1057,7 @@ mod tests {
 "#,
         )
         .unwrap();
-        let transcript = fallback(root.path(), id).unwrap().unwrap();
+        let transcript = fallback(root.path(), id, None).unwrap().unwrap();
         let [_, end] = transcript.items.as_slice() else {
             panic!("expected a message and its end");
         };
@@ -1022,7 +1087,7 @@ mod tests {
         )
         .unwrap();
 
-        let transcript = fallback(root.path(), id).unwrap().unwrap();
+        let transcript = fallback(root.path(), id, None).unwrap().unwrap();
         assert_eq!(transcript.items.len(), 1);
         assert_eq!(
             transcript.usage,
@@ -1044,6 +1109,7 @@ mod tests {
                     context_window: Some(828_400),
                 }),
                 rate_limits: Vec::new(),
+                output_speed: None,
             }
         );
 
@@ -1061,9 +1127,55 @@ mod tests {
                 (id, item.to_string()),
             )
             .unwrap();
-        let projected = fallback(root.path(), id).unwrap().unwrap();
+        let projected = fallback(root.path(), id, None).unwrap().unwrap();
         assert_eq!(projected.items[0].id, "projected");
         assert_eq!(projected.usage, transcript.usage);
+    }
+
+    #[test]
+    fn projection_pages_keep_sparse_ordinals_and_skip_unsupported_items() {
+        let root = tempfile::tempdir().unwrap();
+        let conn = Connection::open(root.path().join("thread_history_1.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE thread_items(
+            thread_id TEXT, rollout_ordinal INTEGER, item_json TEXT, turn_id TEXT,
+            started_at_ms INTEGER, created_at_ms INTEGER, completed_at_ms INTEGER,
+            PRIMARY KEY(thread_id,rollout_ordinal)
+        )",
+        )
+        .unwrap();
+        for (ordinal, kind) in [
+            (3, "agentMessage"),
+            (5, "unknown"),
+            (9, "agentMessage"),
+            (10, "agentMessage"),
+        ] {
+            conn.execute(
+                "INSERT INTO thread_items VALUES ('session', ?1, ?2, 'turn', NULL, 10, NULL)",
+                (
+                    ordinal,
+                    json!({"id": format!("item-{ordinal}"), "type": kind, "text": "answer"})
+                        .to_string(),
+                ),
+            )
+            .unwrap();
+        }
+        let page = projection_page(root.path(), "session", u64::MAX, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|item| item.ordinal)
+                .collect::<Vec<_>>(),
+            [10, 11]
+        );
+        assert!(page.has_more);
+        let previous = projection_page(root.path(), "session", page.items[0].ordinal, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(previous.items[0].ordinal, 4);
+        assert!(!previous.has_more);
     }
 
     #[test]
@@ -1090,7 +1202,7 @@ mod tests {
         assert_eq!(record.source, ThreadSource::Exec);
         assert!(record.internal);
         assert_eq!(record.updated_at, 1_800_000_003_456);
-        let transcript = fallback(root.path(), id).unwrap().unwrap();
+        let transcript = fallback(root.path(), id, None).unwrap().unwrap();
         let [user, answer, first, second] = transcript.items.as_slice() else {
             panic!("expected the two native completion events");
         };

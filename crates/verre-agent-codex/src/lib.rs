@@ -13,20 +13,19 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use session::Live;
 use tokio::sync::Mutex as AsyncMutex;
 use verre_agent_api::{
-    async_trait, gateway_origin,
+    Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, StartRequest,
+    Transcript, WireLog, async_trait, gateway_origin,
     jsonrpc::{self, Incoming, Peer, RemoteError, Version},
     process::{Process, SpawnSpec},
-    Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, StartRequest,
-    Transcript, WireLog,
 };
 use verre_proto::{
-    rpc::{AuthenticateResult, ErrorCode},
     AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthMethod, AuthState,
     HistoryEditCapabilities, ItemKind, MentionTarget, RateLimit,
+    rpc::{AuthenticateResult, ErrorCode},
 };
 
 pub use binary::resolve_binary;
@@ -311,7 +310,7 @@ impl Agent for CodexAgent {
         let app = self.app().await?;
         let catalog = catalog::Catalog::load(&app, cwd).await?;
         let live = Live::register(Arc::clone(&app), native_id.to_owned(), sink, catalog)?;
-        match app.resume(native_id).await {
+        match app.resume(native_id, true).await {
             Ok(response) => {
                 live.hydrate(&response, 0, &BTreeMap::new());
                 Ok(live)
@@ -374,7 +373,7 @@ impl Agent for CodexAgent {
                 "Detach the Codex thread before rolling it back",
             ));
         }
-        app.resume(native_id).await?;
+        app.resume(native_id, false).await?;
         let result = async {
             let transcript = app.transcript(native_id).await?;
             let latest = transcript
@@ -623,16 +622,33 @@ impl App {
         call(&self.peer, method, params).await
     }
 
-    async fn resume(&self, thread_id: &str) -> Result<Value> {
-        self.call(
-            "thread/resume",
-            json!({
-                "threadId": thread_id,
-                "excludeTurns": true,
-                "initialTurnsPage": {"limit": 1, "itemsView": "notLoaded"}
-            }),
-        )
-        .await
+    async fn resume(&self, thread_id: &str, restore_archived: bool) -> Result<Value> {
+        let resume = || {
+            self.call(
+                "thread/resume",
+                json!({
+                    "threadId": thread_id,
+                    "excludeTurns": true,
+                    "initialTurnsPage": {"limit": 1, "itemsView": "notLoaded"}
+                }),
+            )
+        };
+        match resume().await {
+            Err(error)
+                if restore_archived
+                    && error
+                        .message
+                        .strip_prefix("JSON-RPC error -32600: session ")
+                        .and_then(|message| message.split_once(" is archived."))
+                        .is_some_and(|(id, _)| id == thread_id) =>
+            {
+                self.call("thread/unarchive", json!({"threadId": thread_id}))
+                    .await
+                    .map_err(|restore_error| AgentError::new(error.code, restore_error.message))?;
+                resume().await
+            }
+            result => result,
+        }
     }
 
     async fn call_ordered(

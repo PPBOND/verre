@@ -3,9 +3,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
+use arc_swap::ArcSwap;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -24,7 +25,8 @@ pub struct Home {
     root: PathBuf,
     user_home: PathBuf,
     settings: Mutex<Settings>,
-    state: Mutex<State>,
+    state: ArcSwap<State>,
+    state_writer: Mutex<()>,
     log_lock: Mutex<()>,
     review_lock: Mutex<()>,
     _directory_lock: DirectoryLock,
@@ -77,6 +79,8 @@ pub(crate) struct ThreadOverlay {
     pub archived_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
     #[serde(default)]
     pub options: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -159,7 +163,8 @@ impl Home {
             root,
             user_home,
             settings: Mutex::new(settings),
-            state: Mutex::new(state),
+            state: ArcSwap::from_pointee(state),
+            state_writer: Mutex::new(()),
             log_lock: Mutex::new(()),
             review_lock: Mutex::new(()),
             _directory_lock: directory_lock,
@@ -183,11 +188,11 @@ impl Home {
     }
 
     pub fn local_token(&self) -> String {
-        self.state.lock().unwrap().local_token.clone()
+        self.read_state(|state| state.local_token.clone())
     }
 
     pub(crate) fn check_token(&self, token: &str) -> bool {
-        equal(&self.state.lock().unwrap().local_token, token)
+        self.read_state(|state| equal(&state.local_token, token))
     }
 
     pub fn scratch_root(&self) -> Result<PathBuf> {
@@ -268,7 +273,7 @@ impl Home {
     }
 
     pub(crate) fn read_state<T>(&self, action: impl FnOnce(&State) -> T) -> T {
-        action(&self.state.lock().unwrap())
+        action(&self.state.load())
     }
 
     pub(crate) fn review_notes(&self, key: &str) -> Result<Vec<ReviewNote>> {
@@ -302,11 +307,11 @@ impl Home {
     }
 
     pub(crate) fn change_state<T>(&self, action: impl FnOnce(&mut State) -> T) -> Result<T> {
-        let mut state = self.state.lock().unwrap();
-        let mut next = state.clone();
+        let _writer = self.state_writer.lock().unwrap();
+        let mut next = self.state.load_full().as_ref().clone();
         let result = action(&mut next);
         write(&self.root.join("state.json"), &next)?;
-        *state = next;
+        self.state.store(Arc::new(next));
         Ok(result)
     }
 
@@ -687,6 +692,36 @@ fn data_directory_has_one_owner_until_closed() {
         && state.projects["second"].added
         && state.threads["thread"].pinned == Some(true)));
     assert!(other.read_state(|state| state.projects.is_empty()));
+}
+
+#[cfg(test)]
+#[test]
+fn state_readers_keep_the_committed_snapshot_while_a_write_is_in_progress() {
+    let parent = tempfile::tempdir().unwrap();
+    let home = Home::open(parent.path().join(".verre"), parent.path().into()).unwrap();
+    std::thread::scope(|scope| {
+        let (started, writing) = std::sync::mpsc::channel();
+        let (resume, finish) = std::sync::mpsc::channel();
+        let (result, read) = std::sync::mpsc::channel();
+        let home_ref = &home;
+        scope.spawn(move || {
+            home_ref
+                .change_state(|state| {
+                    state.projects.entry("new".into()).or_default().added = true;
+                    started.send(()).unwrap();
+                    finish.recv().unwrap();
+                })
+                .unwrap();
+        });
+        writing.recv().unwrap();
+        scope.spawn(move || {
+            let _ = result.send(home_ref.read_state(|state| state.projects.contains_key("new")));
+        });
+        let observed = read.recv_timeout(std::time::Duration::from_secs(5));
+        resume.send(()).unwrap();
+        assert!(!observed.expect("reader must not wait for the writer"));
+    });
+    assert!(home.read_state(|state| state.projects.contains_key("new")));
 }
 
 #[cfg(test)]

@@ -30,6 +30,15 @@ pub(crate) struct Thread {
     core: Weak<Core>,
     /// Orders writes of remembered options, so a slower writer never replaces a newer report.
     options_write: Mutex<()>,
+    raw_generation: Mutex<u64>,
+}
+
+struct SteerQueueGuard<'a>(&'a Thread);
+
+impl Drop for SteerQueueGuard<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().steering_queue = None;
+    }
 }
 
 struct Timeline {
@@ -42,12 +51,14 @@ struct Timeline {
     status: ThreadStatus,
     pending: HashMap<String, usize>,
     queue: VecDeque<QueuedMessage>,
+    steering_queue: Option<String>,
     queue_seq: u64,
     accepted_sends: VecDeque<(String, String)>,
     options: Vec<ConfigOption>,
     commands: Vec<SlashCommand>,
     usage: ThreadUsage,
     items: Vec<Item>,
+    paged_history: bool,
     by_id: HashMap<String, usize>,
     seq: u64,
     events: VecDeque<Arc<ServerEvent>>,
@@ -102,7 +113,11 @@ impl Sessions {
 
     pub(crate) async fn maintenance(&self, idle: Option<Duration>) {
         let mut tasks = tokio::task::JoinSet::new();
-        for thread in self.snapshot() {
+        for thread in self
+            .snapshot()
+            .into_iter()
+            .filter(|thread| thread.is_live())
+        {
             tasks.spawn(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(5), thread.maintain(idle)).await;
             });
@@ -154,11 +169,16 @@ impl Core {
         id: &str,
         limit: Option<u32>,
     ) -> Result<(ThreadOpenResult, Arc<Thread>)> {
-        let thread = self.thread(id).await.inspect_err(|error| {
-            self.home
-                .log(&format!("Opening {id} failed ({:?}): {error}", error.code));
-        })?;
-        let mut snapshot = thread.snapshot(limit);
+        self.check_thread_visible(id)?;
+        let (mut snapshot, thread) = if let Some(paged) = self.open_paged(id, limit).await? {
+            paged
+        } else {
+            let thread = self.thread(id).await.inspect_err(|error| {
+                self.home
+                    .log(&format!("Opening {id} failed ({:?}): {error}", error.code));
+            })?;
+            (thread.snapshot(limit), thread)
+        };
         if !snapshot.thread.live && !thread.options_reported() {
             let (cached, own) = self.cached_thread_options(&snapshot.thread);
             if own || !cached.options.is_empty() {
@@ -172,8 +192,91 @@ impl Core {
         Ok((snapshot, thread))
     }
 
+    async fn open_paged(
+        self: &Arc<Self>,
+        id: &str,
+        limit: Option<u32>,
+    ) -> Result<Option<(ThreadOpenResult, Arc<Thread>)>> {
+        if !cfg!(feature = "codex") || !id.starts_with("codex:") {
+            return Ok(None);
+        }
+        let existing = self.sessions.get(id);
+        let summary = if let Some(thread) = &existing {
+            let state = thread.state.lock().unwrap();
+            if !state.paged_history {
+                return Ok(None);
+            }
+            state.summary.clone()
+        } else {
+            let Some(summary) = self.store.get(id)? else {
+                return Ok(None);
+            };
+            if summary.status != ThreadStatus::Idle
+                || self.registry().get(&summary.agent_id).is_err()
+            {
+                return Ok(None);
+            }
+            summary
+        };
+        let Some(page) = self
+            .read_history_page(&summary, u64::MAX, page_limit(limit, 200, 2000))
+            .await
+        else {
+            return Ok(None);
+        };
+        if page.items.is_empty() {
+            return Ok(None);
+        }
+        let thread = if let Some(thread) = existing {
+            thread
+        } else {
+            let mut state = Timeline::new(summary);
+            state.set_children(self.store.children(id)?);
+            state.paged_history = true;
+            self.sessions.insert(Arc::new(Thread::new(self, state)))
+        };
+        Ok(Some((thread.snapshot_with_page(limit, Some(page)), thread)))
+    }
+
+    pub(crate) async fn thread_page(
+        self: &Arc<Self>,
+        params: ThreadItemsParams,
+    ) -> Result<ThreadItemsResult> {
+        self.check_thread_visible(&params.thread_id)?;
+        if let Some(thread) = self.sessions.get(&params.thread_id) {
+            if let Some(page) = thread
+                .read_page(params.before, page_limit(params.limit, 200, 2000))
+                .await
+            {
+                return Ok(page);
+            }
+        }
+        Ok(self
+            .thread(&params.thread_id)
+            .await?
+            .items(params.before, params.limit))
+    }
+
+    pub(crate) async fn find_in_thread(
+        self: &Arc<Self>,
+        params: ThreadFindParams,
+    ) -> Result<ThreadFindResult> {
+        self.check_thread_visible(&params.thread_id)?;
+        if let Some(thread) = self.sessions.get(&params.thread_id) {
+            if let Some(page) = thread.read_page(u64::MAX, usize::MAX).await {
+                return Ok(find_messages(
+                    page.items.iter().filter_map(findable_text),
+                    &params.query,
+                ));
+            }
+        }
+        Ok(self.thread(&params.thread_id).await?.find(&params.query))
+    }
+
     pub(crate) async fn thread(self: &Arc<Self>, id: &str) -> Result<Arc<Thread>> {
+        self.check_thread_visible(id)?;
         if let Some(thread) = self.sessions.get(id) {
+            thread.materialize_history().await?;
             if thread.history_reload_needed() {
                 thread.retry_history_reload().await?;
             }
@@ -202,13 +305,13 @@ impl Core {
         if unknown && !matches!(agent_id, "claude" | "codex") {
             state.summary.resumable = self.agent_info(agent_id).await?.capabilities.resume;
         }
-        for draft in transcript.items {
-            state.item(draft);
-        }
+        state.load_items(transcript.items);
         state.merge_history_usage(transcript.usage);
         state.update_status();
         let candidate = Arc::new(Thread::new(self, state));
-        Ok(self.sessions.insert(candidate))
+        let thread = self.sessions.insert(candidate);
+        thread.materialize_history().await?;
+        Ok(thread)
     }
 
     pub(crate) async fn start(
@@ -439,6 +542,7 @@ impl Thread {
             state: Mutex::new(state),
             core: Arc::downgrade(core),
             options_write: Mutex::new(()),
+            raw_generation: Mutex::new(0),
         }
     }
 
@@ -501,6 +605,10 @@ impl Thread {
         Some((state.summary.clone(), projection))
     }
 
+    pub(crate) fn needs_indexing(&self) -> bool {
+        self.state.lock().unwrap().index_dirty
+    }
+
     pub(crate) fn refresh_history(&self, mut summary: ThreadSummary, transcript: Transcript) {
         let core = self.core();
         let Ok(children) = core.store.children(&summary.id) else {
@@ -523,7 +631,8 @@ impl Thread {
         state.status = summary.status;
         summary.unseen_failure_id.clone_from(&old.unseen_failure_id);
         state.summary = summary;
-        if transcript.store_ids && state.session_items {
+        if std::mem::take(&mut state.paged_history) || (transcript.store_ids && state.session_items)
+        {
             state.rebuild(transcript);
             let thread = core.overlay(state.summary.clone());
             state.emit(&core, ThreadEvent::Summary { thread });
@@ -593,9 +702,25 @@ impl Thread {
     }
 
     pub(crate) fn snapshot(&self, limit: Option<u32>) -> ThreadOpenResult {
+        self.snapshot_with_page(limit, None)
+    }
+
+    fn snapshot_with_page(
+        &self,
+        limit: Option<u32>,
+        stored: Option<ThreadItemsResult>,
+    ) -> ThreadOpenResult {
         let mut state = self.state.lock().unwrap();
         state.last_access = Instant::now();
-        let page = state.page(state.items.len(), limit);
+        let page = match stored.filter(|_| state.paged_history) {
+            Some(mut page) => {
+                for item in &mut page.items {
+                    state.decorate(&mut item.kind);
+                }
+                page
+            }
+            None => state.page(state.items.len(), limit),
+        };
         ThreadOpenResult {
             thread: self.core().overlay(state.summary.clone()),
             items: page.items,
@@ -608,6 +733,58 @@ impl Thread {
         }
     }
 
+    async fn read_page(&self, before: u64, limit: usize) -> Option<ThreadItemsResult> {
+        let summary = {
+            let mut state = self.state.lock().unwrap();
+            if !state.paged_history {
+                return None;
+            }
+            state.last_access = Instant::now();
+            state.summary.clone()
+        };
+        let mut page = self
+            .core()
+            .read_history_page(&summary, before, limit)
+            .await?;
+        let state = self.state.lock().unwrap();
+        if !state.paged_history {
+            return None;
+        }
+        for item in &mut page.items {
+            state.decorate(&mut item.kind);
+        }
+        Some(page)
+    }
+
+    async fn materialize_history(&self) -> Result<()> {
+        if !self.state.lock().unwrap().paged_history {
+            return Ok(());
+        }
+        let _operation = self.operations.lock().await;
+        let summary = {
+            let state = self.state.lock().unwrap();
+            if !state.paged_history {
+                return Ok(());
+            }
+            state.summary.clone()
+        };
+        let core = self.core();
+        let registry = core.registry();
+        let agent = registry.get(&summary.agent_id)?;
+        let transcript = core
+            .user_agent_call_on(&registry, &summary.agent_id, || {
+                core.read_history_items(&agent, &summary)
+            })
+            .await?;
+        let mut state = self.state.lock().unwrap();
+        if std::mem::take(&mut state.paged_history) {
+            state.rebuild(transcript);
+            let thread = core.overlay(state.summary.clone());
+            state.emit(&core, ThreadEvent::Summary { thread });
+        }
+        Ok(())
+    }
+
     pub(crate) fn items(&self, before: u64, limit: Option<u32>) -> ThreadItemsResult {
         let mut state = self.state.lock().unwrap();
         state.last_access = Instant::now();
@@ -618,46 +795,11 @@ impl Thread {
     }
 
     pub(crate) fn find(&self, query: &str) -> ThreadFindResult {
-        let needle = query.to_lowercase();
-        if needle.trim().is_empty() {
-            return ThreadFindResult {
-                matches: Vec::new(),
-            };
-        }
         let messages: Vec<_> = {
             let state = self.state.lock().unwrap();
-            state
-                .items
-                .iter()
-                .filter_map(|item| {
-                    let text = match &item.kind {
-                        ItemKind::UserMessage { content } => content
-                            .iter()
-                            .filter_map(|block| match block {
-                                ContentBlock::Text { text } => Some(text.as_str()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        ItemKind::AgentMessage { text, .. } => text.clone(),
-                        _ => return None,
-                    };
-                    Some((item.id.clone(), item.ordinal, text))
-                })
-                .collect()
+            state.items.iter().filter_map(findable_text).collect()
         };
-        let matches = messages
-            .into_iter()
-            .filter_map(|(item_id, ordinal, text)| {
-                let count = text.to_lowercase().matches(&needle).count();
-                (count > 0).then_some(ThreadFindMatch {
-                    item_id,
-                    ordinal,
-                    count: count as u32,
-                })
-            })
-            .collect();
-        ThreadFindResult { matches }
+        find_messages(messages.into_iter(), query)
     }
 
     fn listen(
@@ -745,10 +887,7 @@ impl Thread {
                 }
                 Some(state.item(draft))
             }
-            SessionEvent::TextDelta { item_id, delta } => {
-                state.index_dirty = true;
-                state.delta(item_id, delta)
-            }
+            SessionEvent::TextDelta { item_id, delta } => state.delta(item_id, delta),
             SessionEvent::UserMessageAlias { item_id, native_id } => {
                 state.native_user_ids.insert(item_id, native_id);
                 None
@@ -795,6 +934,7 @@ impl Thread {
             }
             SessionEvent::AuthRequired => None,
             SessionEvent::Closed { error } => {
+                state.index_dirty = true;
                 let was_active =
                     state.active() || !state.pending.is_empty() || !state.queue.is_empty();
                 let shutting_down = core.is_shutting_down();
@@ -841,10 +981,14 @@ impl Thread {
             }
         }
         let still_live = state.session.is_some();
-        if let Some(session) = closed_session {
-            self.persist_log(&core, &state.summary.id, &session);
+        if state.index_dirty {
+            core.index_requested.notify_one();
         }
+        let closed_log = closed_session.map(|session| (state.summary.id.clone(), session));
         drop(state);
+        if let Some((id, session)) = closed_log {
+            self.persist_log(&core, &id, &session, generation);
+        }
         self.remember_options(&core);
         still_live
     }
@@ -990,12 +1134,12 @@ impl Thread {
             let _ = sink.send(SessionEvent::Options(options));
         }
         drop(sink);
-        let previous = {
+        let (previous, previous_generation) = {
             let mut state = self.state.lock().unwrap();
+            let previous_generation = state.generation;
             let previous = state.session.replace(session.clone());
-            if let Some(previous) = &previous {
+            if previous.is_some() {
                 state.generation += 1;
-                self.persist_log(&core, &summary.id, previous);
             }
             if let Some(options) = requested_options {
                 state.set_options(&options);
@@ -1006,9 +1150,10 @@ impl Thread {
             state.raw_saved_at = None;
             state.changed(&core);
             self.listen(state.generation, events);
-            previous
+            (previous, previous_generation)
         };
         if let Some(previous) = previous {
+            self.persist_log(&core, &summary.id, &previous, previous_generation);
             previous.detach().await;
         }
         self.remember_options(&core);
@@ -1023,6 +1168,7 @@ impl Thread {
     pub(crate) async fn send(
         self: &Arc<Self>,
         content: Vec<ContentBlock>,
+        mode: Option<ThreadSendMode>,
         attempt: Option<(String, String)>,
     ) -> Result<bool> {
         let _operation = self.operations.lock().await;
@@ -1034,18 +1180,21 @@ impl Thread {
         }
         let core = self.core();
         let agent_id = self.state.lock().unwrap().summary.agent_id.clone();
-        let steer = core
-            .agent_info(&agent_id)
-            .await?
-            .capabilities
-            .mid_turn_input;
+        let steer = !matches!(mode, Some(ThreadSendMode::Queue))
+            && core
+                .agent_info(&agent_id)
+                .await?
+                .capabilities
+                .mid_turn_input;
         {
             let mut state = self.state.lock().unwrap();
             let awaiting_input = !state.pending.is_empty();
             let queue = state.session.as_ref().is_some_and(|session| {
-                !state.queue.is_empty()
-                    || ((state.active() || awaiting_input)
-                        && !(steer && session.can_send_during_turn(&content, awaiting_input)))
+                let active = state.active();
+                let can_steer =
+                    active && steer && session.can_send_during_turn(&content, awaiting_input);
+                let jump_queue = can_steer && matches!(mode, Some(ThreadSendMode::Steer));
+                (!state.queue.is_empty() && !jump_queue) || (active && !can_steer)
             });
             if queue {
                 if state.queue.len() >= 32 {
@@ -1138,17 +1287,50 @@ impl Thread {
         }
     }
 
-    pub(crate) fn cancel_queued(&self, queue_id: &str) -> bool {
-        let core = self.core();
+    pub(crate) fn cancel_queued(&self, queue_id: &str) -> Result<()> {
         let mut state = self.state.lock().unwrap();
-        let before = state.queue.len();
-        state.queue.retain(|entry| entry.id != queue_id);
-        let removed = state.queue.len() != before;
-        if removed {
-            let messages = state.queue.iter().cloned().collect();
-            state.emit(&core, ThreadEvent::Queue { messages });
+        if state.steering_queue.as_deref() == Some(queue_id) {
+            return Err(AgentError::new(
+                ErrorCode::Busy,
+                "This message is being sent.",
+            ));
         }
-        removed
+        state.remove_queued(&self.core(), queue_id);
+        Ok(())
+    }
+
+    pub(crate) async fn steer_queued(&self, queue_id: &str) -> Result<()> {
+        let _operation = self.operations.lock().await;
+        let core = self.core();
+        let agent_id = self.state.lock().unwrap().summary.agent_id.clone();
+        let steer = core
+            .agent_info(&agent_id)
+            .await?
+            .capabilities
+            .mid_turn_input;
+        let (session, content) = {
+            let mut state = self.state.lock().unwrap();
+            let Some(entry) = state.queue.iter().find(|item| item.id == queue_id) else {
+                return Ok(());
+            };
+            let Some(session) = state.session.as_ref().filter(|session| {
+                steer
+                    && state.active()
+                    && session.can_send_during_turn(&entry.content, !state.pending.is_empty())
+            }) else {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "The current turn cannot receive this message. It remains queued.",
+                ));
+            };
+            let send = (session.clone(), entry.content.clone());
+            state.steering_queue = Some(queue_id.to_owned());
+            send
+        };
+        let _queued_steer = SteerQueueGuard(self);
+        self.send_now(&core, session, content).await?;
+        self.state.lock().unwrap().remove_queued(&core, queue_id);
+        Ok(())
     }
 
     pub(crate) async fn interrupt(&self) -> Result<()> {
@@ -1419,9 +1601,7 @@ impl Thread {
             state.clear_items();
             let error = match transcript {
                 Ok(transcript) => {
-                    for draft in transcript.items {
-                        state.item(draft);
-                    }
+                    state.load_items(transcript.items);
                     state.merge_history_usage(transcript.usage);
                     None
                 }
@@ -1430,6 +1610,7 @@ impl Thread {
             state.history_reload_needed = error.is_some();
             state.update_status();
             state.index_dirty = true;
+            core.index_requested.notify_one();
             state.summary.updated_at = state.summary.updated_at.max(now());
             state.events.clear();
             state.seq += 1;
@@ -1515,7 +1696,7 @@ impl Thread {
                 "Wait for the agent's background processes before editing history",
             ));
         }
-        let (session, id) = {
+        let (session, id, generation) = {
             let mut state = self.state.lock().unwrap();
             if !force && !state.pending.is_empty() {
                 return Err(AgentError::new(
@@ -1529,6 +1710,7 @@ impl Thread {
             let Some(session) = state.session.take() else {
                 return Ok(());
             };
+            let generation = state.generation;
             state.generation += 1;
             if !state.queue.is_empty() {
                 state.queue.clear();
@@ -1544,7 +1726,7 @@ impl Thread {
             state.status = ThreadStatus::Idle;
             state.update_status();
             state.changed_without_bump(&core);
-            (session, state.summary.id.clone())
+            (session, state.summary.id.clone(), generation)
         };
         let reason = match (force, idle) {
             (true, _) => "shutdown",
@@ -1556,7 +1738,7 @@ impl Thread {
             "Released {id} ({reason}); {background} background process(es) were running"
         ));
         session.detach().await;
-        self.persist_log(&core, &id, &session);
+        self.persist_log(&core, &id, &session, generation);
         registry.request_release(&agent_id);
         Ok(())
     }
@@ -1568,14 +1750,31 @@ impl Thread {
         if let Some(idle) = idle {
             let _ = self.release(false, Some(idle)).await;
         }
-        let mut state = self.state.lock().unwrap();
-        if let Some(session) = &state.session {
-            if state
-                .raw_saved_at
-                .is_none_or(|saved| saved < state.last_activity)
-            {
-                self.persist_log(&self.core(), &state.summary.id, session);
-                state.raw_saved_at = Some(Instant::now());
+        let log = {
+            let state = self.state.lock().unwrap();
+            state
+                .session
+                .as_ref()
+                .filter(|_| {
+                    state
+                        .raw_saved_at
+                        .is_none_or(|saved| saved < state.last_activity)
+                })
+                .map(|session| {
+                    (
+                        session.clone(),
+                        state.summary.id.clone(),
+                        state.generation,
+                        state.last_activity,
+                    )
+                })
+        };
+        if let Some((session, id, generation, activity)) = log {
+            if self.persist_log(&self.core(), &id, &session, generation) {
+                let mut state = self.state.lock().unwrap();
+                if state.generation == generation {
+                    state.raw_saved_at = Some(activity);
+                }
             }
         }
     }
@@ -1586,14 +1785,11 @@ impl Thread {
     }
 
     pub(crate) fn raw(&self, params: ThreadRawParams) -> Result<ThreadRawResult> {
-        let state = self.state.lock().unwrap();
-        let core = self.core();
-        let mut entries = if let Some(session) = &state.session {
-            let entries = session.wire_log().snapshot();
-            core.home.write_raw(&params.thread_id, &entries)?;
-            entries
+        let session = self.state.lock().unwrap().session.clone();
+        let mut entries = if let Some(session) = session {
+            session.wire_log().snapshot()
         } else {
-            core.home.read_raw(&params.thread_id)?
+            self.core().home.read_raw(&params.thread_id)?
         };
         let prefix = raw_prefix_len(&entries);
         let limit = page_limit(params.limit, 500, 5000).max(prefix);
@@ -1601,11 +1797,63 @@ impl Thread {
         Ok(ThreadRawResult { entries })
     }
 
-    fn persist_log(&self, core: &Core, id: &str, session: &Arc<dyn Session>) {
+    fn persist_log(
+        &self,
+        core: &Core,
+        id: &str,
+        session: &Arc<dyn Session>,
+        generation: u64,
+    ) -> bool {
+        let mut previous = self.raw_generation.lock().unwrap();
+        if generation < *previous {
+            return true;
+        }
         if let Err(error) = core.home.write_raw(id, &session.wire_log().snapshot()) {
             core.home.log(&format!("Wire log write failed: {error}"));
+            return false;
         }
+        *previous = generation;
+        true
     }
+}
+
+fn findable_text(item: &Item) -> Option<(String, u64, String)> {
+    let text = match &item.kind {
+        ItemKind::UserMessage { content } => content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        ItemKind::AgentMessage { text, .. } => text.clone(),
+        _ => return None,
+    };
+    Some((item.id.clone(), item.ordinal, text))
+}
+
+fn find_messages(
+    messages: impl Iterator<Item = (String, u64, String)>,
+    query: &str,
+) -> ThreadFindResult {
+    let needle = query.to_lowercase();
+    if needle.trim().is_empty() {
+        return ThreadFindResult {
+            matches: Vec::new(),
+        };
+    }
+    let matches = messages
+        .filter_map(|(item_id, ordinal, text)| {
+            let count = text.to_lowercase().matches(&needle).count();
+            (count > 0).then_some(ThreadFindMatch {
+                item_id,
+                ordinal,
+                count: u32::try_from(count).unwrap_or(u32::MAX),
+            })
+        })
+        .collect();
+    ThreadFindResult { matches }
 }
 
 fn raw_prefix_len(entries: &[RawEntry]) -> usize {
@@ -1687,12 +1935,14 @@ impl Timeline {
             raw_saved_at: None,
             pending: HashMap::new(),
             queue: VecDeque::new(),
+            steering_queue: None,
             queue_seq: 0,
             accepted_sends: VecDeque::new(),
             options: Vec::new(),
             commands: Vec::new(),
             usage: ThreadUsage::default(),
             items: Vec::new(),
+            paged_history: false,
             by_id: HashMap::new(),
             seq: 0,
             events: VecDeque::new(),
@@ -1817,9 +2067,7 @@ impl Timeline {
     /// The sequence number it skips makes clients reopen the thread rather than patch it.
     fn rebuild(&mut self, transcript: Transcript) {
         self.clear_items();
-        for draft in transcript.items {
-            self.item(draft);
-        }
+        self.load_items(transcript.items);
         self.merge_history_usage(transcript.usage);
         self.update_status();
         self.events.clear();
@@ -1844,35 +2092,9 @@ impl Timeline {
         }) {
             self.align_acp_replay(&mut drafts);
         }
-        let history_ids: HashSet<String> = drafts.iter().map(|draft| draft.id.clone()).collect();
-        let history_turn_ids: HashSet<String> = drafts
-            .iter()
-            .filter_map(|draft| draft.turn_id.clone())
-            .collect();
-        let mut claimed: HashSet<String> = HashSet::new();
+        self.reuse_live_user_ids(&mut drafts);
         let mut events = Vec::new();
         for mut draft in drafts {
-            if !self.by_id.contains_key(&draft.id) {
-                if let ItemKind::UserMessage { content } = &draft.kind {
-                    let existing = self.items.iter().find(|item| {
-                        !history_ids.contains(&item.id)
-                            && !claimed.contains(&item.id)
-                            && matches!(&item.kind, ItemKind::UserMessage { content: c } if c == content)
-                            && (item.turn_id.is_none()
-                                || draft.turn_id.is_none()
-                                || item.turn_id == draft.turn_id
-                                || item
-                                    .turn_id
-                                    .as_deref()
-                                    .is_some_and(|tid| !history_turn_ids.contains(tid)))
-                    });
-                    if let Some(existing) = existing {
-                        claimed.insert(existing.id.clone());
-                        draft.id = existing.id.clone();
-                        draft.ts = draft.ts.or(existing.ts);
-                    }
-                }
-            }
             if let Some(existing) = self.by_id.get(&draft.id).map(|&index| &self.items[index]) {
                 draft.ts = draft.ts.or(existing.ts);
                 if self.summary.agent_id == "deepseek" {
@@ -1919,10 +2141,82 @@ impl Timeline {
                 item.kind == draft.kind && item.ts == draft.ts && item.turn_id == draft.turn_id
             });
             if !unchanged {
-                events.push(self.apply_item(draft, true));
+                events.push(self.apply_item(draft, true, true).unwrap());
             }
         }
         events
+    }
+
+    fn reuse_live_user_ids(&self, drafts: &mut [ItemDraft]) {
+        if !drafts.iter().any(|draft| {
+            matches!(draft.kind, ItemKind::UserMessage { .. })
+                && !self.by_id.contains_key(&draft.id)
+        }) {
+            return;
+        }
+        #[derive(Default)]
+        struct Matches<'a> {
+            all: VecDeque<usize>,
+            by_turn: HashMap<Option<&'a str>, VecDeque<usize>>,
+        }
+        fn front(items: &mut VecDeque<usize>, claimed: &HashSet<usize>) -> Option<usize> {
+            while items.front().is_some_and(|index| claimed.contains(index)) {
+                items.pop_front();
+            }
+            items.front().copied()
+        }
+        let history_ids: HashSet<_> = drafts.iter().map(|draft| draft.id.clone()).collect();
+        let turns: HashSet<_> = drafts
+            .iter()
+            .filter_map(|draft| draft.turn_id.clone())
+            .collect();
+        let mut candidates: HashMap<&[ContentBlock], Matches<'_>> = HashMap::new();
+        for (index, item) in self.items.iter().enumerate() {
+            if let ItemKind::UserMessage { content } = &item.kind {
+                if history_ids.contains(&item.id) {
+                    continue;
+                }
+                let matched = candidates.entry(content).or_default();
+                matched.all.push_back(index);
+                let turn = item.turn_id.as_deref().filter(|id| turns.contains(*id));
+                matched.by_turn.entry(turn).or_default().push_back(index);
+            }
+        }
+        let mut claimed = HashSet::new();
+        let mut new_ids = HashSet::new();
+        for draft in drafts {
+            if self.by_id.contains_key(&draft.id) || new_ids.contains(&draft.id) {
+                continue;
+            }
+            let index = match &draft.kind {
+                ItemKind::UserMessage { content } => {
+                    candidates.get_mut(content.as_slice()).and_then(|matched| {
+                        if let Some(turn) = draft.turn_id.as_deref() {
+                            [None, Some(turn)]
+                                .into_iter()
+                                .filter_map(|key| {
+                                    matched
+                                        .by_turn
+                                        .get_mut(&key)
+                                        .and_then(|items| front(items, &claimed))
+                                })
+                                .min()
+                        } else {
+                            front(&mut matched.all, &claimed)
+                        }
+                    })
+                }
+                _ => None,
+            };
+            if let Some(index) = index {
+                claimed.insert(index);
+                let existing = &self.items[index];
+                draft.id.clone_from(&existing.id);
+                draft.ts = draft.ts.or(existing.ts);
+            } else {
+                new_ids.insert(draft.id.clone());
+            }
+        }
     }
 
     fn matches_deepseek_image_message(&self, stored: &ItemKind, live: &ItemKind) -> bool {
@@ -2021,10 +2315,23 @@ impl Timeline {
     }
 
     fn item(&mut self, draft: ItemDraft) -> ThreadEvent {
-        self.apply_item(draft, false)
+        self.apply_item(draft, false, true).unwrap()
     }
 
-    fn apply_item(&mut self, mut draft: ItemDraft, from_history: bool) -> ThreadEvent {
+    fn load_items(&mut self, drafts: Vec<ItemDraft>) {
+        self.items.reserve(drafts.len());
+        self.by_id.reserve(drafts.len());
+        for draft in drafts {
+            self.apply_item(draft, false, false);
+        }
+    }
+
+    fn apply_item(
+        &mut self,
+        mut draft: ItemDraft,
+        from_history: bool,
+        emit: bool,
+    ) -> Option<ThreadEvent> {
         if let ItemKind::ToolCall(call) = &draft.kind {
             if !call.child_thread_ids.is_empty() {
                 self.native_children
@@ -2041,15 +2348,16 @@ impl Timeline {
             turn_id: draft.turn_id,
             kind: draft.kind,
         };
-        let update_turn_status = !from_history
-            || index + 1 >= self.items.len()
-            || !self.items[index + 1..]
-                .iter()
-                .any(|later| matches!(later.kind, ItemKind::TurnEnd { .. }));
         if let ItemKind::TurnEnd {
             stop_reason, usage, ..
         } = &item.kind
         {
+            let update_turn_status = !from_history
+                || !self.items.get(index + 1..).is_some_and(|later| {
+                    later
+                        .iter()
+                        .any(|later| matches!(later.kind, ItemKind::TurnEnd { .. }))
+                });
             if update_turn_status {
                 self.status = if *stop_reason == StopReason::Error {
                     ThreadStatus::Error
@@ -2068,13 +2376,19 @@ impl Timeline {
                 self.pending.remove(&request.request_id);
             }
         }
+        let event = emit.then(|| {
+            if index == next {
+                ThreadEvent::ItemAdded { item: item.clone() }
+            } else {
+                ThreadEvent::ItemUpdated { item: item.clone() }
+            }
+        });
         if index == next {
-            self.items.push(item.clone());
-            ThreadEvent::ItemAdded { item }
+            self.items.push(item);
         } else {
-            self.items[index] = item.clone();
-            ThreadEvent::ItemUpdated { item }
+            self.items[index] = item;
         }
+        event
     }
 
     fn delta(&mut self, item_id: String, delta: String) -> Option<ThreadEvent> {
@@ -2083,9 +2397,25 @@ impl Timeline {
             ItemKind::AgentMessage { text, .. } | ItemKind::Reasoning { text, .. } => {
                 text.push_str(&delta)
             }
+            ItemKind::ToolCall(call) => {
+                call.append_output(&delta);
+            }
             _ => return None,
         }
         Some(ThreadEvent::TextDelta { item_id, delta })
+    }
+
+    fn remove_queued(&mut self, core: &Core, queue_id: &str) {
+        let before = self.queue.len();
+        self.queue.retain(|entry| entry.id != queue_id);
+        if self.queue.len() != before {
+            self.emit(
+                core,
+                ThreadEvent::Queue {
+                    messages: self.queue.iter().cloned().collect(),
+                },
+            );
+        }
     }
 
     fn notice(&mut self, text: String) -> ThreadEvent {

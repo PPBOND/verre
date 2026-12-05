@@ -1,6 +1,6 @@
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
 import { CircleAlertIcon, CircleCheckIcon, InfoIcon, PanelLeftIcon, PanelLeftOpenIcon, WifiOffIcon, XIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef } from "react";
 import { useT } from "~/i18n";
 import { getDesktopChrome } from "~/lib/desktopChrome";
 import { samePath } from "~/lib/format";
@@ -8,15 +8,23 @@ import { cn, isMac, overlayOpen } from "~/lib/utils";
 import { clampSidebarWidth, SIDEBAR_DEFAULT, SIDEBAR_MIN, setSidebarCollapsed, setSidebarWidth, setUiZoom, usePrefs } from "~/state/prefs";
 import { actions, useStore } from "~/state/store";
 import { dismiss, toast, useToasts } from "~/state/toast";
-import { CommandPalette } from "./CommandPalette";
 import { EmptyState } from "./EmptyState";
-import { SettingsView } from "./settings/SettingsView";
+import { PaneResizeHandle } from "./PaneResizeHandle";
 import { NewThread } from "./chat/NewThread";
 import { ThreadView } from "./chat/ThreadView";
 import { SidebarContent, isQuickChatFolder, isScratchOrTempPath } from "./sidebar/Sidebar";
 import { Button } from "./ui/button";
 import { Dialog, DialogDescription, DialogPopup, DialogTitle, Tip } from "./ui/overlay";
+import { Spinner } from "./ui/primitives";
 import { WindowControls } from "./WindowChrome";
+
+const SettingsView = lazy(() => import("./settings/SettingsView").then((module) => ({ default: module.SettingsView })));
+const CommandPalette = lazy(() => import("./CommandPalette").then((module) => ({ default: module.CommandPalette })));
+
+function SearchOverlay() {
+  const open = useStore((s) => s.paletteOpen);
+  return open ? <Suspense fallback={null}><CommandPalette /></Suspense> : null;
+}
 
 /** Whether page headers need to show on desktop to hold the expand-sidebar button. */
 export function useSidebarCollapsed() {
@@ -141,13 +149,9 @@ function Toasts() {
 }
 
 export function Shell() {
-  const t = useT();
   const route = useStore((s) => s.route);
   const collapsed = useSidebarCollapsed();
   const savedWidth = usePrefs((s) => s.sidebarWidth);
-  const [dragWidth, setDragWidth] = useState<number | null>(null);
-  const [previewCollapse, setPreviewCollapse] = useState(false);
-  const dragRef = useRef<{ x: number; width: number } | null>(null);
   const shellRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -155,10 +159,18 @@ export function Shell() {
     const shell = shellRef.current;
     if (!viewport || !shell) return;
 
+    let fittedHeight: number | null = null;
+    let fittedTop = 0;
     const fitViewport = () => {
-      if (viewport.scale === 1 && viewport.height > 0 && viewport.height < window.innerHeight - 1) {
-        shell.style.setProperty("--verre-viewport-height", `${viewport.height}px`);
-        shell.style.setProperty("--verre-viewport-top", `${viewport.offsetTop}px`);
+      if (document.hidden || viewport.height <= 0 || viewport.width <= 0) return;
+      const height = viewport.scale === 1 && viewport.height < window.innerHeight - 1 ? viewport.height : null;
+      const top = height === null ? 0 : viewport.offsetTop;
+      if (height === fittedHeight && top === fittedTop) return;
+      fittedHeight = height;
+      fittedTop = top;
+      if (height !== null) {
+        shell.style.setProperty("--verre-viewport-height", `${height}px`);
+        shell.style.setProperty("--verre-viewport-top", `${top}px`);
       } else {
         shell.style.removeProperty("--verre-viewport-height");
         shell.style.removeProperty("--verre-viewport-top");
@@ -167,9 +179,11 @@ export function Shell() {
     fitViewport();
     viewport.addEventListener("resize", fitViewport);
     viewport.addEventListener("scroll", fitViewport);
+    document.addEventListener("visibilitychange", fitViewport);
     return () => {
       viewport.removeEventListener("resize", fitViewport);
       viewport.removeEventListener("scroll", fitViewport);
+      document.removeEventListener("visibilitychange", fitViewport);
     };
   }, []);
 
@@ -261,77 +275,32 @@ export function Shell() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const effectiveCollapsed = collapsed || previewCollapse;
-  const sidebarWidth = dragWidth ?? savedWidth;
-  const onSidebarPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || collapsed) return;
-    event.preventDefault();
-    event.currentTarget.setPointerCapture(event.pointerId);
-    dragRef.current = { x: event.clientX, width: sidebarWidth };
-    setDragWidth(sidebarWidth);
-    setPreviewCollapse(false);
-  };
-  const onSidebarPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-    const start = dragRef.current;
-    if (!start) return;
-    const raw = start.width + (event.clientX - start.x);
-    if (raw < SIDEBAR_MIN - 48) {
-      setPreviewCollapse(true);
-    } else {
-      setPreviewCollapse(false);
-      setDragWidth(clampSidebarWidth(raw));
-    }
-  };
-  const onSidebarPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragRef.current) return;
-    dragRef.current = null;
-    event.currentTarget.releasePointerCapture(event.pointerId);
-    if (previewCollapse) {
-      setPreviewCollapse(false);
-      setDragWidth(null);
-      setSidebarCollapsed(true);
-      return;
-    }
-    if (dragWidth !== null) setSidebarWidth(dragWidth);
-    setDragWidth(null);
-  };
-
   return (
     <div
       ref={shellRef}
-      className={cn(
-        "relative top-[var(--verre-viewport-top,0px)] flex h-[calc(var(--verre-viewport-height,100dvh)-env(safe-area-inset-top))] min-h-0 w-full",
-        dragWidth !== null && "select-none",
-      )}
+      className="relative top-[var(--verre-viewport-top,0px)] flex h-[calc(var(--verre-viewport-height,100dvh)-env(safe-area-inset-top))] min-h-0 w-full"
     >
       <aside
         data-app-sidebar
-        data-collapsed={effectiveCollapsed || undefined}
-        inert={effectiveCollapsed}
-        style={effectiveCollapsed ? undefined : { width: sidebarWidth }}
+        data-collapsed={collapsed || undefined}
+        inert={collapsed}
+        style={collapsed ? undefined : { width: savedWidth }}
         className={cn(
           "relative hidden h-full shrink-0 overflow-hidden border-sidebar-border bg-sidebar text-sidebar-foreground md:block",
-          dragWidth === null && "transition-[width,border-color] duration-200 ease-out",
-          effectiveCollapsed ? "w-0 border-r-0" : "border-r",
+          "transition-[width,border-color] duration-200 ease-out",
+          collapsed ? "w-0 border-r-0" : "border-r",
         )}
       >
-        <div className="h-full" style={{ width: sidebarWidth }}>
+        <div className="h-full" style={{ width: savedWidth }}>
           <SidebarContent />
         </div>
         {!collapsed ? (
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label={t("drawer.resize")}
-            onPointerDown={onSidebarPointerDown}
-            onPointerMove={onSidebarPointerMove}
-            onPointerUp={onSidebarPointerUp}
-            onPointerCancel={onSidebarPointerUp}
-            onDoubleClick={() => setSidebarWidth(SIDEBAR_DEFAULT)}
-            className={cn(
-              "absolute inset-y-0 -right-0.5 z-20 hidden w-1.5 cursor-col-resize transition-colors hover:bg-ring/40 md:block",
-              dragWidth !== null && "bg-ring/50",
-            )}
+          <PaneResizeHandle
+            side="left"
+            className="-right-0.5 z-20 w-1.5"
+            resolveWidth={(width) => width < SIDEBAR_MIN - 48 ? 0 : clampSidebarWidth(width)}
+            onResize={(width) => width === 0 ? setSidebarCollapsed(true) : setSidebarWidth(width)}
+            onReset={() => setSidebarWidth(SIDEBAR_DEFAULT)}
           />
         ) : null}
       </aside>
@@ -342,12 +311,14 @@ export function Shell() {
         ) : route.view === "new" ? (
           <NewThread projectPath={route.projectPath} agentId={route.agentId} />
         ) : route.view === "settings" ? (
-          <SettingsView section={route.section} />
+          <Suspense fallback={<Spinner className="mx-auto my-8 text-muted-foreground" />}>
+            <SettingsView section={route.section} />
+          </Suspense>
         ) : (
           <EmptyState />
         )}
       </main>
-      <CommandPalette />
+      <SearchOverlay />
       <WindowControls />
       <ConnectionBanner />
       <Toasts />

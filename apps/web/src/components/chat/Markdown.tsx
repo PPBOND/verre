@@ -7,20 +7,35 @@ import { normalizePathKey } from "~/lib/format";
 import { actions, useIsLocalDesktop, useStore } from "~/state/store";
 import { toast } from "~/state/toast";
 import { ContextMenu, MenuItem, MenuSeparator } from "../ui/overlay";
-import { useHighlighter } from "./highlight";
+import { splitHighlighted, useHighlighter } from "./highlight";
 import { type FileRefToken, isClosedFence, isMathCodeLang, lexMarkdown, type MathRenderFn, type MathToken, tokensContainMath, useMathRenderer } from "./math";
 import { useThreadCwd } from "./threadContext";
 import { Spinner } from "../ui/primitives";
-import type { ReviewPage } from "./markdownReviewPages";
+import type { ReviewPage, ReviewSource, SourceRange } from "./markdownReviewPages";
 
-function CodeBlock({ code, lang, plain = false }: { code: string; lang?: string; plain?: boolean }) {
+function reviewAttributes(range?: SourceRange) {
+  return range ? { "data-review-start": range[0], "data-review-end": range[1] } : {};
+}
+
+function CodeBlock({ code, lang, plain = false, sourceLines }: {
+  code: string; lang?: string; plain?: boolean; sourceLines?: number[];
+}) {
   const t = useT();
   const [copied, setCopied] = useState(false);
   const highlight = useHighlighter();
   const html = useMemo(() => plain ? null : highlight?.(code, lang) ?? null, [highlight, code, lang, plain]);
+  const reviewed = useMemo(() => {
+    if (!sourceLines) return undefined;
+    const text = code.split("\n");
+    if (sourceLines.length < text.length) return undefined;
+    const highlighted = html && splitHighlighted(html);
+    return text.map((line, index) => ({
+      line, number: sourceLines[index]!, html: highlighted && highlighted.length === text.length ? highlighted[index] : undefined,
+    }));
+  }, [code, html, sourceLines]);
   return (
     <div className="chat-markdown-codeblock group/code relative">
-      <div className="flex h-8 items-center justify-between border-b ps-3 pe-1 text-muted-foreground text-xs">
+      <div data-review-ui className="flex h-8 items-center justify-between border-b ps-3 pe-1 text-muted-foreground text-xs">
         <span className="font-mono">{lang || "text"}</span>
         <button
           type="button"
@@ -36,7 +51,13 @@ function CodeBlock({ code, lang, plain = false }: { code: string; lang?: string;
           {copied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
         </button>
       </div>
-      <pre>{html ? <code dangerouslySetInnerHTML={{ __html: html }} /> : <code>{code}</code>}</pre>
+      <pre>{reviewed ? <code>{reviewed.map(({ line, number, html }, index) => (
+        <Fragment key={index}>
+          {html === undefined ? <span {...reviewAttributes([number, number])}>{line}</span>
+            : <span {...reviewAttributes([number, number])} dangerouslySetInnerHTML={{ __html: html }} />}
+          {index < reviewed.length - 1 ? "\n" : null}
+        </Fragment>
+      ))}</code> : html ? <code dangerouslySetInnerHTML={{ __html: html }} /> : <code>{code}</code>}</pre>
     </div>
   );
 }
@@ -174,6 +195,10 @@ function ActiveFileRef({ target, variant, children }: { target: FileTarget; vari
   const className = cn("chat-file-ref", variant === "link" && "chat-file-ref-link");
   const copy = () => void copyText(target.path).then(() => toast.success(t("common.copied")));
   const previewable = !NO_PREVIEW.test(target.path);
+  const isSelecting = (event: MouseEvent) => {
+    const selection = window.getSelection();
+    return event.detail > 0 && !!selection && !selection.isCollapsed && selection.containsNode(event.currentTarget, true);
+  };
   if (!local) {
     const preview = !!cwd && previewable && !isAbsolutePath(target.path);
     return (
@@ -181,7 +206,11 @@ function ActiveFileRef({ target, variant, children }: { target: FileTarget; vari
         type="button"
         title={label}
         className={className}
-        onClick={preview && cwd ? () => actions.openPreviewDrawer(cwd, target.path, target.line) : copy}
+        onClick={(event) => {
+          if (isSelecting(event)) return;
+          if (preview && cwd) actions.openPreviewDrawer(cwd, target.path, target.line);
+          else copy();
+        }}
       >
         {children}
       </button>
@@ -209,6 +238,7 @@ function ActiveFileRef({ target, variant, children }: { target: FileTarget; vari
   const reveal = () => void actions.openExternal(openCwd, "folder", path);
   const edit = () => void actions.openExternal(openCwd, "editor", path, target.line);
   const open = (event: MouseEvent) => {
+    if (isSelecting(event)) return;
     if (network) copy();
     else if (previewable && (event.ctrlKey || event.metaKey)) edit();
     else if (previewable && !directory && hasExtension(name)) preview();
@@ -345,6 +375,13 @@ function inline(tokens: Token[] | undefined, renderMath: MathRenderFn | null, ke
   if (!tokens) return null;
   return tokens.map((token, index) => {
     const key = `${keyPrefix}${index}`;
+    const range = (token as Token & ReviewSource).reviewRange;
+    const node = inlineContent(token, renderMath, key, plain);
+    return range && token.type !== "br" ? <span key={key} {...reviewAttributes(range)}>{node}</span> : node;
+  });
+}
+
+function inlineContent(token: Token, renderMath: MathRenderFn | null, key: string, plain: boolean): ReactNode {
     switch (token.type) {
       case "text":
         return "tokens" in token && token.tokens ? <Fragment key={key}>{inline(token.tokens, renderMath, `${key}.`, plain)}</Fragment> : <Fragment key={key}>{decode(token.text)}</Fragment>;
@@ -401,7 +438,6 @@ function inline(tokens: Token[] | undefined, renderMath: MathRenderFn | null, ke
       default:
         return <Fragment key={key}>{token.raw}</Fragment>;
     }
-  });
 }
 
 const entities: Record<string, string> = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'" };
@@ -432,7 +468,7 @@ function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = ""
         );
       }
       case "code": {
-        const code = token as Tokens.Code & { reviewPlain?: true };
+        const code = token as Tokens.Code & ReviewSource & { reviewPlain?: true };
         const lang = code.lang?.trim().split(/\s/)[0];
         if (isMathCodeLang(code.lang) && isClosedFence(token.raw)) {
           return (
@@ -441,7 +477,7 @@ function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = ""
             </div>
           );
         }
-        return <CodeBlock key={key} code={code.text} lang={lang} plain={code.reviewPlain} />;
+        return <CodeBlock key={key} code={code.text} lang={lang} plain={code.reviewPlain} sourceLines={code.reviewCodeLines} />;
       }
       case "blockquote":
         return <blockquote key={key}>{blocks((token as Tokens.Blockquote).tokens, renderMath, `${key}.`)}</blockquote>;
@@ -450,7 +486,7 @@ function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = ""
       case "list": {
         const list = token as Tokens.List;
         const items = list.items.map((item, itemIndex) => (
-          <li key={itemIndex} className={item.task ? "task-list-item" : undefined}>
+          <li key={itemIndex} {...reviewAttributes((item as Tokens.ListItem & ReviewSource).reviewRange)} className={item.task ? "task-list-item" : undefined}>
             {item.task ? <input type="checkbox" checked={!!item.checked} readOnly /> : null}
             {item.loose ? blocks(item.tokens, renderMath, `${key}.${itemIndex}.`) : listItemInline(item.tokens, renderMath, `${key}.${itemIndex}.`)}
           </li>
@@ -464,12 +500,16 @@ function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = ""
         );
       }
       case "table": {
-        const table = token as Tokens.Table;
+        const table = token as Tokens.Table & ReviewSource;
+        const rowAttributes = (index: number) => {
+          const line = table.reviewTableLines?.[index];
+          return reviewAttributes(line ? [line, line] : undefined);
+        };
         return (
           <div key={key} className="chat-markdown-table">
             <table>
               <thead>
-                <tr>
+                <tr {...rowAttributes(0)}>
                   {table.header.map((cell, cellIndex) => (
                     <th key={cellIndex} style={{ textAlign: cell.align ?? undefined }}>
                       {inline(cell.tokens, renderMath)}
@@ -479,7 +519,7 @@ function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = ""
               </thead>
               <tbody>
                 {table.rows.map((row, rowIndex) => (
-                  <tr key={rowIndex}>
+                  <tr key={rowIndex} {...rowAttributes(rowIndex + 1)}>
                     {row.map((cell, cellIndex) => (
                       <td key={cellIndex} style={{ textAlign: cell.align ?? undefined }}>
                         {inline(cell.tokens, renderMath)}
@@ -520,14 +560,19 @@ type BlockReview = {
   footer: (pages: number) => ReactNode;
 };
 
-export function ReviewMarkdown({ text, review }: { text: string; review: BlockReview }) {
+export function ReviewMarkdown({ text, review, visible }: { text: string; review: BlockReview; visible: boolean }) {
   const t = useT();
+  const [started, setStarted] = useState(visible);
   const [result, setResult] = useState<ReviewPage>();
   const [failed, setFailed] = useState(false);
   const worker = useRef<Worker | null>(null);
   const requested = useRef(review.page);
   requested.current = review.page;
   useEffect(() => {
+    if (visible) setStarted(true);
+  }, [visible]);
+  useEffect(() => {
+    if (!started) return;
     setResult(undefined);
     setFailed(false);
     const parser = new Worker(new URL("./markdownReview.worker.ts", import.meta.url), { type: "module" });
@@ -536,23 +581,27 @@ export function ReviewMarkdown({ text, review }: { text: string; review: BlockRe
       if (data.page === requested.current) setResult(data);
     };
     parser.onerror = () => setFailed(true);
-    parser.postMessage({ text, page: requested.current });
+    parser.postMessage({ text });
     return () => {
       worker.current = null;
       parser.terminate();
     };
-  }, [text]);
+  }, [started, text]);
   useEffect(() => {
     worker.current?.postMessage({ page: review.page });
-  }, [review.page]);
+  }, [started, review.page, text]);
   const hasMath = useMemo(() => result?.blocks.some(({ token }) => tokensContainMath([token])) ?? false, [result]);
   const renderMath = useMathRenderer(hasMath);
+  const rendered = useMemo(() => visible ? result?.blocks.map(({ token, start, end }) => ({
+    block: blocks([token], renderMath), start, end,
+  })) : undefined, [visible, result, renderMath]);
+  if (!visible) return null;
   if (failed) return <p role="alert" className="text-sm text-destructive-foreground">{t("preview.loadFailed")}</p>;
   if (!result || result.page !== review.page) return <Spinner className="mx-auto my-6 text-muted-foreground" />;
   return (
     <>
       <div className="chat-markdown" data-markdown-page={result.page}>
-        {result.blocks.map(({ token, start, end }, index) => review.wrap(blocks([token], renderMath), start, end, index))}
+        {rendered?.map(({ block, start, end }, index) => review.wrap(block, start, end, index))}
       </div>
       {review.footer(result.total)}
     </>
@@ -571,3 +620,40 @@ export const Markdown = memo(function Markdown({ text, className, fileRefs = tru
     </FileRefsContext>
   );
 });
+
+const STREAM_BLOCK_SIZE = 4096;
+
+export function StreamingMarkdown({ text, source, className }: { text: string; source: object; className?: string }) {
+  const tail = useRef<{ source: object; offset: number; chunks: (ReactNode | null)[] }>(undefined);
+  if (!tail.current || tail.current.source !== source || tail.current.offset > text.length) {
+    tail.current = { source, offset: 0, chunks: [] };
+  }
+  const state = tail.current;
+  while (text.length - state.offset > STREAM_BLOCK_SIZE) {
+    let piece = text.slice(state.offset, state.offset + STREAM_BLOCK_SIZE);
+    if (/[\uD800-\uDBFF]$/.test(piece)) piece = piece.slice(0, -1);
+    const tokens = lexMarkdown(piece);
+    const prefix = tokens.slice(0, -1).map((token) => token.raw).join("");
+    const offset = state.offset;
+    const formatted = prefix.length >= STREAM_BLOCK_SIZE / 4 && piece.startsWith(prefix);
+    const chunk = formatted ? prefix : piece;
+    let block: ReactNode = formatted
+      ? <Markdown key={offset} text={chunk} />
+      : <div key={offset} className="whitespace-pre-wrap break-words">{chunk}</div>;
+    // Group completed chunks by powers of two so renders only enumerate the tree roots.
+    let level = 0;
+    while (state.chunks[level]) {
+      block = <Fragment key={offset}>{state.chunks[level]}{block}</Fragment>;
+      state.chunks[level] = null;
+      level++;
+    }
+    state.chunks[level] = block;
+    state.offset += chunk.length;
+  }
+  return (
+    <>
+      {state.chunks.slice().reverse()}
+      <Markdown key="stream-tail" text={text.slice(state.offset)} className={className} />
+    </>
+  );
+}

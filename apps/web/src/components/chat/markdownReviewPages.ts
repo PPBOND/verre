@@ -3,6 +3,12 @@ import { lexMarkdown } from "./markdownLexer";
 
 export type ReviewBlock = { token: Token; start: number; end: number };
 export type ReviewPage = { page: number; total: number; blocks: ReviewBlock[] };
+export type SourceRange = [start: number, end: number];
+export type ReviewSource = {
+  reviewRange?: SourceRange;
+  reviewCodeLines?: number[];
+  reviewTableLines?: number[];
+};
 const MAX_NODES = 180;
 const MAX_CHARS = 16_384;
 const CHUNK_CHARS = 8192;
@@ -31,6 +37,18 @@ function offsets(text: string) {
   return starts;
 }
 
+function listOffsets(list: Tokens.List) {
+  let offset = 0;
+  return list.items.map((item) => {
+    while (!list.raw.startsWith(item.raw, offset) && offset < list.raw.length && /\s/.test(list.raw[offset]!)) offset++;
+    const start = offset;
+    const body = item.raw.trimEnd();
+    const matches = list.raw.startsWith(body, offset);
+    if (matches) offset += list.raw.startsWith(item.raw, offset) ? item.raw.length : body.length;
+    return { start, end: start + body.length, matches };
+  });
+}
+
 export function reviewPages(text: string): ReviewBlock[][] {
   const source = text.replace(/\r\n/g, "\n");
   const normalized = source.replace(/\r/g, "\n");
@@ -45,6 +63,50 @@ export function reviewPages(text: string): ReviewBlock[][] {
     }
     return low;
   }
+  const sourceRange = (from: number, to: number): SourceRange => [lineAt(from), lineAt(Math.max(from, to - 1))];
+  const codeLines = (text: string, base: number) => offsets(text).map((offset) => lineAt(base + offset));
+
+  function markInline(tokens: Token[], raw: string, base: number) {
+    let cursor = 0;
+    for (const token of tokens) {
+      if (!raw.startsWith(token.raw, cursor)) break;
+      const from = base + cursor;
+      (token as Token & ReviewSource).reviewRange = sourceRange(from, from + token.raw.trimEnd().length);
+      markChildren(token, from);
+      cursor += token.raw.length;
+    }
+  }
+
+  function markChildren(token: Token, base: number) {
+    if (!("tokens" in token) || !Array.isArray(token.tokens) || !token.tokens.length) return;
+    const children = token.tokens as Token[];
+    const rendered = children.map((child) => child.raw).join("");
+    const offset = token.raw.indexOf(rendered);
+    if (offset >= 0) markInline(children, rendered, base + offset);
+  }
+
+  function markSource(token: Token & ReviewSource, base: number) {
+    if (token.type === "code" && !token.reviewCodeLines) {
+      const opener = /^ {0,3}(\x60{3,}|~{3,})[^\n]*\n/.exec(token.raw);
+      const lines = offsets(token.raw.slice(opener?.[0].length ?? 0));
+      token.reviewCodeLines = lines.map((offset) => lineAt(base + (opener?.[0].length ?? 0) + offset));
+    } else if (token.type === "list") {
+      const list = token as Tokens.List;
+      const ranges = listOffsets(list);
+      if (ranges.every((range) => range.matches)) {
+        list.items.forEach((item, index) => {
+          const { start, end } = ranges[index]!;
+          (item as Tokens.ListItem & ReviewSource).reviewRange = sourceRange(base + start, base + end);
+          markChildren(item, base + start);
+        });
+      }
+    } else if (token.type === "table" && !token.reviewTableLines) {
+      const lines = codeLines(token.raw, base);
+      token.reviewTableLines = [lines[0]!, ...lines.slice(2)];
+    } else if (token.type === "paragraph" || token.type === "heading") {
+      markChildren(token, base);
+    }
+  }
 
   const pages: ReviewBlock[][] = [];
   let page: ReviewBlock[] = [];
@@ -56,7 +118,9 @@ export function reviewPages(text: string): ReviewBlock[][] {
       page = [];
       weight = chars = 0;
     }
-    page.push({ token, start: from < 0 ? 0 : lineAt(from), end: to < 0 ? 0 : lineAt(Math.max(from, to - 1)) });
+    if (from >= 0) markSource(token, from);
+    const [start, end] = from < 0 ? [0, 0] : sourceRange(from, to);
+    page.push({ token, start, end });
     weight += cost;
     chars += token.raw.length;
   };
@@ -76,8 +140,9 @@ export function reviewPages(text: string): ReviewBlock[][] {
       // Keep paired UTF-16 code units together when a single line exceeds the chunk limit.
       if (end < suffix && /[\uD800-\uDBFF]/.test(raw[end - 1] ?? "")) end--;
       const body = raw.slice(start, end);
-      const token: Tokens.Code & { reviewPlain?: true } = {
+      const token: Tokens.Code & ReviewSource & { reviewPlain?: true } = {
         type: "code", raw: body, text: body.replace(/\n$/, ""), lang,
+        ...(base >= 0 ? { reviewCodeLines: codeLines(body, base + start) } : {}),
         ...(body.length > 2048 ? { reviewPlain: true } : {}),
       };
       const from = start === prefix ? 0 : start;
@@ -99,14 +164,7 @@ export function reviewPages(text: string): ReviewBlock[][] {
     }
     if (token.type === "list") {
       const list = token as Tokens.List;
-      let offset = 0;
-      const ranges = list.items.map((item) => {
-        while (!raw.startsWith(item.raw, offset) && offset < raw.length && /\s/.test(raw[offset]!)) offset++;
-        const start = offset;
-        const matches = raw.startsWith(item.raw, offset);
-        if (matches) offset += item.raw.length;
-        return { start, end: start + item.raw.trimEnd().length, matches };
-      });
+      const ranges = listOffsets(list);
       if (ranges.every((range) => range.matches)) {
         for (let index = 0; index < list.items.length;) {
           let count = 0;
@@ -139,7 +197,7 @@ export function reviewPages(text: string): ReviewBlock[][] {
         while (index < table.rows.length) {
           const start = index === 0 ? 0 : lines[index + 2]!;
           let count = Math.min(12, table.rows.length - index);
-          let part: Tokens.Table;
+          let part: Tokens.Table & ReviewSource;
           let cost: number;
           let stop: number;
           do {
@@ -151,6 +209,7 @@ export function reviewPages(text: string): ReviewBlock[][] {
             count = Math.max(1, Math.floor(count / 2));
           } while (count > 0);
           if (cost! <= MAX_NODES && part!.raw.length <= MAX_CHARS) {
+            if (base >= 0) part!.reviewTableLines = [lineAt(base), ...lines.slice(index + 2, index + count + 2).map((offset) => lineAt(base + offset))];
             append(part!, base < 0 ? -1 : base + start, base < 0 ? -1 : base + stop!, cost!);
           } else {
             literal(raw.slice(start, stop!), base < 0 ? -1 : base + start);

@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { ThreadSource } from "~/api/types";
+import type { ThreadSendMode, ThreadSource } from "~/api/types";
 import { setDesktopZoom } from "~/lib/desktopChrome";
 import { cssFontFamilies, DEFAULT_MONO_FONT_STACK, DEFAULT_SANS_FONT_STACK } from "~/lib/fonts";
 import {
@@ -146,6 +146,7 @@ export interface PrefsData {
   composerShowLimits?: boolean;
   /** Show the context-window ring in the composer footer. */
   composerShowContext?: boolean;
+  runningSendMode?: ThreadSendMode;
   /** Whether rate limits read as percent remaining (default) or percent used. */
   usageDisplay?: UsageDisplay;
   /** Remembered non-default options per agent id. */
@@ -331,6 +332,7 @@ interface UiPrefs {
   bypassMemoryScope: BypassMemoryScope;
   composerShowLimits: boolean;
   composerShowContext: boolean;
+  runningSendMode: ThreadSendMode;
   usageDisplay: UsageDisplay;
   systemDark: boolean;
 }
@@ -370,6 +372,7 @@ function derived(prefs: PrefsData): UiPrefs {
     bypassMemoryScope: prefs.bypassMemoryScope === "global" ? "global" : "project",
     composerShowLimits: prefs.composerShowLimits !== false,
     composerShowContext: prefs.composerShowContext !== false,
+    runningSendMode: prefs.runningSendMode === "steer" ? "steer" : "queue",
     usageDisplay: prefs.usageDisplay === "used" ? "used" : "remaining",
     systemDark: media.matches,
   };
@@ -649,6 +652,11 @@ export function setComposerShowLimits(composerShowLimits: boolean) {
 export function setComposerShowContext(composerShowContext: boolean) {
   savePrefs({ composerShowContext });
   usePrefs.setState({ composerShowContext });
+}
+
+export function setRunningSendMode(runningSendMode: ThreadSendMode) {
+  savePrefs({ runningSendMode }, true);
+  usePrefs.setState({ runningSendMode });
 }
 
 export function setUsageDisplay(usageDisplay: UsageDisplay) {

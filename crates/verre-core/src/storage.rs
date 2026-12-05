@@ -1,7 +1,14 @@
-use std::{collections::HashSet, fs, path::Path, sync::Mutex, time::Duration};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 use rusqlite::{
-    params, Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior,
+    params, Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction,
+    TransactionBehavior,
 };
 use verre_agent_api::{session_is_internal, Result};
 use verre_proto::{rpc::SearchHit, ThreadParent, ThreadSource, ThreadStatus, ThreadSummary};
@@ -85,7 +92,28 @@ pub(crate) struct SearchScope<'a> {
     pub include_internal: bool,
 }
 
-pub(crate) struct Index(Mutex<Connection>, bool);
+pub(crate) struct Index(Mutex<Connection>, bool, Option<SearchReader>);
+
+struct SearchReader {
+    path: PathBuf,
+    connection: OnceLock<Option<Mutex<Connection>>>,
+}
+
+impl SearchReader {
+    fn connection(&self) -> Option<&Mutex<Connection>> {
+        self.connection
+            .get_or_init(|| {
+                let connection = Connection::open_with_flags(
+                    &self.path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .ok()?;
+                connection.busy_timeout(Duration::from_secs(5)).ok()?;
+                Some(Mutex::new(connection))
+            })
+            .as_ref()
+    }
+}
 
 pub(crate) struct ProjectActivity {
     pub path: String,
@@ -100,7 +128,7 @@ impl Index {
         let conn = Connection::open_in_memory().expect("open temporary index");
         conn.execute_batch(SCHEMA)
             .expect("initialize temporary index");
-        Self(Mutex::new(conn), true)
+        Self(Mutex::new(conn), true, None)
     }
 
     #[cfg(all(
@@ -177,11 +205,31 @@ impl Index {
             }
             other => other.map_err(internal)?,
         };
-        Ok(Self(Mutex::new(conn), true))
+        Ok(Self(
+            Mutex::new(conn),
+            true,
+            Some(SearchReader {
+                path,
+                connection: OnceLock::new(),
+            }),
+        ))
     }
 
     pub fn get(&self, id: &str) -> Result<Option<ThreadSummary>> {
         get(&self.0.lock().unwrap(), id)
+    }
+
+    #[cfg(feature = "codex")]
+    pub fn history_mark(&self, id: &str) -> Result<Option<String>> {
+        self.0
+            .lock()
+            .unwrap()
+            .query_row("SELECT mark FROM threads WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map(Option::flatten)
+            .map_err(internal)
     }
 
     /// The options a thread's live session last reported, shown while no agent runs for it.
@@ -222,12 +270,14 @@ impl Index {
         let conn = self.0.lock().unwrap();
         let mut stmt = conn
             .prepare_cached(&format!(
-                "WITH project_threads AS (
+                "WITH overlay AS MATERIALIZED (SELECT key, value FROM json_each(?1)),
+                    project_threads AS (
                 SELECT t.cwd, t.updated, l.child IS NULL AND t.internal=0
                     AND NOT ({EFFECTIVE_ARCHIVED}) AS root
                 FROM threads t LEFT JOIN links l ON l.child=t.id
-                LEFT JOIN json_each(?1) o ON o.key=t.id
+                LEFT JOIN overlay o ON o.key=t.id
                 WHERE t.cwd IS NOT NULL AND {VISIBLE_HISTORY}
+                  AND NOT coalesce(o.value->>'deleted', 0)
             )
             SELECT cwd, count(*), max(updated), count(*) FILTER (WHERE root),
                    max(updated) FILTER (WHERE root) FROM project_threads GROUP BY cwd",
@@ -252,7 +302,7 @@ impl Index {
     ) -> Result<Vec<ThreadSummary>> {
         let conn = self.0.lock().unwrap();
         let mut stmt = conn.prepare_cached(&format!(
-            "WITH f AS (SELECT ?1 AS v), overlay AS (SELECT key, value FROM json_each(?2))
+            "WITH f AS (SELECT ?1 AS v), overlay AS MATERIALIZED (SELECT key, value FROM json_each(?2))
              SELECT {SUMMARY} FROM {JOIN} CROSS JOIN f LEFT JOIN overlay o ON o.key=t.id
              WHERE (f.v->>'archived' OR NOT ({EFFECTIVE_ARCHIVED}))
                AND (f.v->>'cwd' IS NULL OR t.cwd=f.v->>'cwd')
@@ -261,6 +311,7 @@ impl Index {
                AND (t.internal=0 OR f.v->>'include_internal' OR f.v->>'parent' IS NOT NULL
                     OR 'exec' IN (SELECT value FROM json_each(f.v,'$.sources')))
                AND {VISIBLE_HISTORY}
+               AND NOT coalesce(o.value->>'deleted', 0)
                AND (NOT {CATALOG_STUB} OR f.v->>'include_internal')
                AND (CASE WHEN f.v->>'parent' IS NOT NULL THEN l.parent=f.v->>'parent'
                     ELSE f.v->>'children' OR l.parent IS NULL END)
@@ -559,7 +610,7 @@ impl Index {
         limit: usize,
         overlays: &str,
         scope: SearchScope<'_>,
-        visible: impl Fn(&ThreadSummary) -> bool,
+        mut visible: impl FnMut(&ThreadSummary) -> bool,
     ) -> Result<Vec<SearchHit>> {
         let Some(expression) = match_expression(query) else {
             return Ok(Vec::new());
@@ -567,27 +618,36 @@ impl Index {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as i64);
-        let conn = self.0.lock().unwrap();
+        let reader = self.2.as_ref().and_then(SearchReader::connection);
+        let conn = reader.unwrap_or(&self.0).lock().unwrap();
+        let summary = if reader.is_some() {
+            // Core overlays the live status after the WAL read completes.
+            "t.summary, l.data, (SELECT count(*) FROM links WHERE parent=t.id), t.internal"
+        } else {
+            SUMMARY
+        };
         // Title rows weigh three times a message; a fresh thread weighs up to twice an old one,
         // halfway there after RECENCY_MS; an archived thread weighs half as much.
         let mut stmt = conn
             .prepare_cached(&format!(
-                "WITH hits AS MATERIALIZED (
-                SELECT messages.thread, bm25(messages, 0.0, 3.0, 1.0) AS score,
-                    snippet(messages,-1,char(2),char(3),' … ',24) AS snippet, i.item
+                "WITH overlay AS MATERIALIZED (SELECT key, value FROM json_each(?2)),
+                hits AS MATERIALIZED (
+                SELECT messages.thread, messages.rowid AS row_id,
+                    bm25(messages, 0.0, 3.0, 1.0) AS score, i.item
                 FROM messages LEFT JOIN message_items i
                     ON i.row_id=messages.rowid AND i.thread=messages.thread
                     AND i.mark IS (SELECT indexed FROM threads WHERE id=messages.thread)
                 WHERE messages MATCH ?1
-             ), best AS (SELECT thread, min(score) AS score, snippet FROM hits GROUP BY thread),
+             ), best AS (SELECT thread, min(score) AS score, row_id FROM hits GROUP BY thread),
              targets AS (SELECT thread, item, min(score) FROM hits WHERE item IS NOT NULL GROUP BY thread)
-             SELECT {SUMMARY}, best.snippet, targets.item FROM best JOIN threads t ON t.id=best.thread
+             SELECT {summary}, best.row_id, targets.item FROM best JOIN threads t ON t.id=best.thread
              LEFT JOIN targets ON targets.thread=best.thread
              LEFT JOIN links l ON l.child=t.id
-             LEFT JOIN json_each(?2) o ON o.key=t.id
+             LEFT JOIN overlay o ON o.key=t.id
              WHERE (?3 IS NULL OR t.agent=?3) AND (?4 IS NULL OR l.parent=?4)
              AND (?6 OR ((t.internal=0 OR ?4 IS NOT NULL) AND NOT {CATALOG_STUB}))
              AND {VISIBLE_HISTORY}
+             AND NOT coalesce(o.value->>'deleted', 0)
              ORDER BY best.score * (1.0 + {RECENCY_MS}.0 / ({RECENCY_MS}.0 + max(0, ?5 - t.updated)))
                  * (CASE WHEN {EFFECTIVE_ARCHIVED} THEN {ARCHIVED_WEIGHT} ELSE 1.0 END),
                  t.updated DESC, t.id"
@@ -595,7 +655,7 @@ impl Index {
             .map_err(internal)?;
         let mut rows = stmt
             .query(params![
-                expression,
+                &expression,
                 overlays,
                 scope.agent,
                 scope.parent,
@@ -604,13 +664,22 @@ impl Index {
             ])
             .map_err(internal)?;
         let mut hits = Vec::new();
+        let mut snippet = conn
+            .prepare_cached(
+                "SELECT snippet(messages,-1,char(2),char(3),' … ',24) FROM messages
+             WHERE messages MATCH ?1 AND rowid=?2",
+            )
+            .map_err(internal)?;
         while hits.len() < limit {
             let Some(row) = rows.next().map_err(internal)? else {
                 break;
             };
             let thread = row_summary(row).map_err(internal)?;
             if visible(&thread) {
-                let snippet: String = row.get(4).map_err(internal)?;
+                let row_id: i64 = row.get(4).map_err(internal)?;
+                let snippet: String = snippet
+                    .query_row(params![&expression, row_id], |row| row.get(0))
+                    .map_err(internal)?;
                 let item_id: Option<String> = row.get(5).map_err(internal)?;
                 hits.push(SearchHit {
                     thread,
@@ -1157,6 +1226,53 @@ mod tests {
         parent: None,
         include_internal: true,
     };
+
+    #[test]
+    fn wal_search_uses_the_committed_snapshot_during_a_write() {
+        let root = tempfile::tempdir().unwrap();
+        let index = Index::open(root.path()).unwrap();
+        let thread = crate::service::summary(
+            "codex",
+            verre_agent_api::SessionRecord {
+                native_id: "wal-search".into(),
+                title: "Committed needle".into(),
+                source: ThreadSource::Cli,
+                preview: None,
+                cwd: None,
+                created_at: None,
+                updated_at: 1,
+                origin: None,
+                model: None,
+                resumable: true,
+                parent_native_id: None,
+                internal: false,
+            },
+        );
+        index.mark(&thread, None, "initial", &thread.title).unwrap();
+        std::thread::scope(|scope| {
+            let mut writer = index.0.lock().unwrap();
+            let tx = writer
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute(
+                "UPDATE messages SET title='uncommitted' WHERE thread=?1",
+                [&thread.id],
+            )
+            .unwrap();
+            let (send, read) = std::sync::mpsc::channel();
+            let index = &index;
+            scope.spawn(move || {
+                let _ = send.send(index.search("needle", 1, "{}", EVERYTHING, |_| true));
+            });
+            let result = read.recv_timeout(Duration::from_secs(5));
+            drop(tx);
+            drop(writer);
+            let hits = result
+                .expect("read must complete while the writer holds its lock")
+                .unwrap();
+            assert_eq!(hits[0].thread.id, thread.id);
+        });
+    }
 
     #[test]
     fn migrates_legacy_index_in_place() {

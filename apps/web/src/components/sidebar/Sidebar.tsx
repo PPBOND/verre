@@ -27,6 +27,7 @@ import {
   SettingsIcon,
   SquarePenIcon,
   SquareTerminalIcon,
+  Trash2Icon,
   UnplugIcon,
   XIcon,
 } from "lucide-react";
@@ -260,6 +261,28 @@ function ThreadMenuItems({ thread }: { thread: ThreadSummary }) {
           {t("thread.detach")}
         </MenuItem>
       ) : null}
+      <MenuSeparator />
+      <MenuItem
+        destructive
+        disabled={thread.status === "running" || thread.status === "awaiting_input"}
+        onClick={() => {
+          const wasUnread = !!useStore.getState().unreadCompleted[thread.id];
+          void actions.setThreadDeleted(thread.id, true).then((deleted) => {
+            if (deleted) {
+              toast.info(t("thread.deletedToast"), {
+                label: t("common.undo"),
+                onClick: () =>
+                  void actions.setThreadDeleted(thread.id, false).then((restored) => {
+                    if (restored && wasUnread) actions.restoreUnread(thread.id);
+                  }),
+              });
+            }
+          });
+        }}
+      >
+        <Trash2Icon />
+        {t("thread.delete")}
+      </MenuItem>
     </>
   );
 }
@@ -1033,7 +1056,7 @@ export function SidebarContent() {
   const activityDays = usePrefs((s) => s.sidebarActivityDays);
   const hideDisabled = usePrefs((s) => s.hideDisabledAgentHistory);
   const scope = usePrefs((s) => s.sidebarScope);
-  const minute = Math.floor(now / 60_000);
+  const [activityRevision, refreshActivity] = useState(0);
   const [renaming, setRenaming] = useState<ThreadSummary | null>(null);
 
   const filtering = filters.agentIds.length > 0 || filters.sources.length > 0;
@@ -1041,14 +1064,14 @@ export function SidebarContent() {
   const sidebarOrder = usePrefs((s) => s.sidebarOrder);
 
   useEffect(() => {
+    const explicit = new Set(projects.filter((project) => project.pinned || project.hidden || project.added)
+      .map((project) => normalize(project.path)));
     const candidates = projects
-      .filter((project) => project.exists && !project.hidden && !isQuickChatFolder(project.path, projects, app))
-      .slice(0, 24);
-    for (const project of candidates) {
-      if (!useStore.getState().worktrees[project.path]) {
-        void actions.refreshWorktrees(project.path);
-      }
-    }
+      .filter((project) => project.exists && !project.hidden &&
+        (!isQuickChatPath(project.path, app) || explicit.has(normalize(project.path))))
+      .slice(0, 24)
+      .map((project) => project.path);
+    actions.prefetchWorktrees(candidates);
   }, [projects, app]);
 
   const groups = useMemo(() => {
@@ -1156,7 +1179,9 @@ export function SidebarContent() {
     const activeThread = activeId ? (threads[activeId] ?? openSummary) : undefined;
     const rawActiveKey = activeThread ? normalize(activeThread.cwd) : null;
     const activeKey = rawActiveKey ? (worktreeParent.get(rawActiveKey)?.mainKey ?? rawActiveKey) : null;
-    const cutoff = activityDays === 0 ? null : minute * 60_000 - activityDays * DAY;
+    const classifiedAt = Math.floor(Date.now() / 60_000) * 60_000;
+    const cutoff = activityDays === 0 ? null : classifiedAt - activityDays * DAY;
+    let nextExpiry = Infinity;
     const workspaces: ProjectEntry[] = [];
     const older: ProjectEntry[] = [];
     const missing: ProjectEntry[] = [];
@@ -1173,14 +1198,24 @@ export function SidebarContent() {
       if (entry.sticky) workspaces.push(entry);
       else if (!project.exists || isScratchOrTempPath(project.path)) {
         if (list.length > 0) missing.push(entry);
-      } else if ((list.length > 0 || manual) && (cutoff === null || latest === null || latest >= cutoff)) workspaces.push(entry);
-      else older.push(entry);
+      } else if ((list.length > 0 || manual) && (cutoff === null || latest === null || latest >= cutoff)) {
+        workspaces.push(entry);
+        if (cutoff !== null && latest !== null) {
+          const expiry = (Math.floor((latest + activityDays * DAY) / 60_000) + 1) * 60_000;
+          nextExpiry = Math.min(nextExpiry, expiry);
+        }
+      } else older.push(entry);
     }
     workspaces.sort((a, b) => Number(b.project.pinned) - Number(a.project.pinned) || b.latest - a.latest);
     older.sort((a, b) => b.latest - a.latest);
     missing.sort((a, b) => b.latest - a.latest);
-    return { workspaces, older, missing, other, quick, attention, pinnedThreads, archivedShelf, worktreeParent, suffixes, loaded };
-  }, [threads, projects, worktrees, unreadCompleted, filters, settings, app, hideDisabled, activityDays, minute, activeId, openSummary, scope, scoped]);
+    return { workspaces, older, missing, other, quick, attention, pinnedThreads, archivedShelf, worktreeParent, suffixes, loaded, classifiedAt, nextExpiry };
+  }, [threads, projects, worktrees, unreadCompleted, filters, settings, app, hideDisabled, activityDays, activityRevision, activeId, openSummary, scope, scoped]);
+
+  useEffect(() => {
+    const current = Date.now();
+    if (current >= groups.nextExpiry || current < groups.classifiedAt) refreshActivity((revision) => revision + 1);
+  }, [now, groups.nextExpiry, groups.classifiedAt]);
 
   const projectExpanded = useStore((s) => s.projectExpanded);
   const projectCursors = useStore((s) => s.projectCursors);

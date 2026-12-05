@@ -2,6 +2,7 @@ import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
 import { CornerDownLeftIcon, MoonIcon, PaletteIcon, PanelLeftIcon, SearchIcon, SettingsIcon, SquarePenIcon, SunIcon } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { client } from "~/api/client";
+import type { Params } from "~/api/protocol";
 import type { SearchHit, ThreadSummary } from "~/api/types";
 import { ensureLocale, loadedTranslations, useT } from "~/i18n";
 import { relativeTime, samePath } from "~/lib/format";
@@ -68,6 +69,20 @@ function matchThemes(query: string, themes: (BuiltInTheme | CustomTheme)[]) {
 
 type Entry = { key: string; icon: ReactNode; title: ReactNode; detail?: ReactNode; context?: string; meta?: string; run: () => void };
 
+let searchInFlight: Promise<unknown> | undefined;
+
+async function searchLatest(params: Params<"search.threads">, current: () => boolean) {
+  while (searchInFlight && current()) await searchInFlight.catch(() => undefined);
+  if (!current()) return null;
+  const request = client().request("search.threads", params);
+  searchInFlight = request;
+  try {
+    return await request;
+  } finally {
+    searchInFlight = undefined;
+  }
+}
+
 const ENTITIES: Record<string, string> = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&#x27;": "'" };
 const decode = (text: string) => text.replace(/&(?:amp|lt|gt|quot|#39|#x27);/g, (entity) => ENTITIES[entity] ?? entity);
 
@@ -101,7 +116,6 @@ export function CommandPalette() {
   const [searching, setSearching] = useState(false);
   const [active, setActive] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
-  const requestRef = useRef(0);
   const hitsQueryRef = useRef("");
 
   const close = () => useStore.setState({ paletteOpen: false });
@@ -119,29 +133,31 @@ export function CommandPalette() {
       void ensureLocale("zh");
       void ensureLocale("zh-Hant");
     }
-    const request = ++requestRef.current;
     if (!q) {
       setHits(null);
       setSearching(false);
       return;
     }
     setSearching(true);
+    let current = true;
     const handle = setTimeout(() => {
-      client()
-        .request("search.threads", { query: q, limit: 30, includeHidden: showHidden, includeInternal: showInternal })
+      searchLatest({ query: q, limit: 30, includeHidden: showHidden, includeInternal: showInternal }, () => current)
         .then((result) => {
-          if (request !== requestRef.current) return;
+          if (!current || !result) return;
           hitsQueryRef.current = q;
           setHits(result.hits.filter((hit) => !isExcludedCodexThread(hit.thread)));
         })
         .catch(() => {
-          if (request === requestRef.current) setHits([]);
+          if (current) setHits([]);
         })
         .finally(() => {
-          if (request === requestRef.current) setSearching(false);
+          if (current) setSearching(false);
         });
     }, 120);
-    return () => clearTimeout(handle);
+    return () => {
+      current = false;
+      clearTimeout(handle);
+    };
   }, [query, showHidden, showInternal]);
 
   const openThread = (thread: ThreadSummary, itemId?: string) => {

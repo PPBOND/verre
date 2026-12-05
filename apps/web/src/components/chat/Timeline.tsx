@@ -1,9 +1,11 @@
 import { ArrowDownIcon, LayersIcon } from "lucide-react";
-import { Fragment, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ContentBlock, Item, ItemOf, RewindFilesResult } from "~/api/types";
 import { type MessageKey, type Translate, useT } from "~/i18n";
 import { formatDuration } from "~/lib/format";
+import { lowerBound } from "~/lib/lowerBound";
 import { cn } from "~/lib/utils";
+import { threadEvents, useLiveItem } from "~/state/liveText";
 import { actions, isCatalogStub, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { useNow } from "../hooks";
@@ -14,6 +16,7 @@ import { Spinner } from "../ui/primitives";
 import { ThreadCwdContext, UnobservedCallsContext } from "./threadContext";
 import { AnswerFooter, AgentMessage, NoticeRow, PlanCard, Reasoning, RequestItem, ToolCallRow, TurnEnd, UserMessage } from "./Items";
 import { stripRefTagsToMarkdown } from "./math";
+import { useTimelineWindow } from "./timelineWindow";
 import { diffStats } from "./ToolDetails";
 import {
   type FollowMode,
@@ -30,6 +33,7 @@ import {
 import { type FindOccurrence, FindRevealContext, ThreadFindBar, collectFindRanges, useFindHighlights, useFindReveal } from "./threadFind";
 import { WorkLogRow } from "./WorkLog";
 import { TimelineRail, timelineMarkers, type TimelineMarker } from "./TimelineRail";
+import { AgentSelectionActions } from "./AgentSelectionActions";
 
 /** The window counts rendered rows, not items: a long run of tool calls folds into one row. */
 const INITIAL_ROWS = 60;
@@ -191,15 +195,19 @@ function isUnsettled(item: Item) {
  * closed without one gets a copy-only footer on its last settled answer.
  */
 function answersByTurn(items: Item[], running: boolean, preambles: Set<string>) {
-  const ends = new Map<string, string>();
-  const fallbacks = new Map<string, string>();
+  type Span = { start: number; end: number };
+  const ends = new Map<string, Span>();
+  const fallbacks = new Map<string, Span>();
   const seenTurnIds = new Set<string>();
-  let texts: string[] = [];
+  const sources: string[] = [];
+  let start = 0;
   let lastAnswer: string | null = null;
   let unsettled = false;
   const close = (final: boolean) => {
-    if (lastAnswer && texts.length && !unsettled && !(final && running)) fallbacks.set(lastAnswer, texts.join("\n\n"));
-    texts = [];
+    if (lastAnswer && !unsettled && !(final && running)) {
+      fallbacks.set(lastAnswer, { start, end: sources.length });
+    }
+    start = sources.length;
     lastAnswer = null;
     unsettled = false;
   };
@@ -209,20 +217,30 @@ function answersByTurn(items: Item[], running: boolean, preambles: Set<string>) 
       if (item.turnId) seenTurnIds.add(item.turnId);
       if (opensTurn) close(false);
     } else if (item.type === "turn_end") {
-      ends.set(item.id, texts.join("\n\n"));
-      texts = [];
+      if (lastAnswer) ends.set(item.id, { start, end: sources.length });
+      start = sources.length;
       lastAnswer = null;
       unsettled = false;
     } else {
       if (isUnsettled(item)) unsettled = true;
       if (item.type === "agent_message" && !item.streaming && !preambles.has(item.id) && item.text.trim()) {
-        texts.push(stripRefTagsToMarkdown(item.text));
+        sources.push(item.text);
         lastAnswer = item.id;
       }
     }
   }
   close(true);
-  return { ends, fallbacks };
+  return {
+    ends,
+    fallbacks,
+    read: (span: Span) => {
+      const parts: string[] = [];
+      for (let index = span.start; index < span.end; index++) {
+        parts.push(stripRefTagsToMarkdown(sources[index]!));
+      }
+      return parts.join("\n\n");
+    },
+  };
 }
 
 function first(segment: Segment) {
@@ -233,18 +251,22 @@ function last(segment: Segment) {
   return segment.kind === "item" ? segment.item : segment.items.at(-1)!;
 }
 
+function rowKey(segment: Segment) {
+  return segment.kind === "item" ? segment.item.id : `group:${segment.id}`;
+}
+
 function spacing(previous: Segment | undefined, current: Segment) {
   if (!previous) return "";
   const before = last(previous);
   const item = first(current);
-  if (item.type === "turn_end") return "mt-1.5";
-  if (before.type === "turn_end") return "mt-6";
-  if (item.type === "user_message") return "mt-6";
+  if (item.type === "turn_end") return "pt-1.5";
+  if (before.type === "turn_end") return "pt-6";
+  if (item.type === "user_message") return "pt-6";
   const prevLog = previous.kind === "group" || isLogRow(before);
   const currLog = current.kind === "group" || isLogRow(item);
   if (prevLog && currLog) return "";
-  if (currLog || prevLog) return "mt-2";
-  return "mt-4";
+  if (currLog || prevLog) return "pt-2";
+  return "pt-4";
 }
 
 interface RowModel {
@@ -254,8 +276,18 @@ interface RowModel {
   changedFiles: ReturnType<typeof editedFilesByTurn>;
 }
 
-/** Folds every loaded item into rows once, so a row never depends on where the window starts. */
+const rowModels = new WeakMap<Item[], Map<number, RowModel>>();
+
+/** Rendering and scroll restoration share the model of the same immutable item snapshot. */
 function buildRows(items: Item[], running: boolean, dockRequests: boolean): RowModel {
+  const variant = Number(running) * 2 + Number(dockRequests);
+  let models = rowModels.get(items);
+  if (!models) {
+    models = new Map();
+    rowModels.set(items, models);
+  }
+  const cached = models.get(variant);
+  if (cached) return cached;
   const visibleItems = items.filter(
     (item) =>
       (item.type !== "agent_message" || item.streaming || item.text.trim() !== "") &&
@@ -272,13 +304,30 @@ function buildRows(items: Item[], running: boolean, dockRequests: boolean): RowM
       break;
     }
   }
-  return { segments, answers: answersByTurn(items, running, preambles), lastTurnEndId, changedFiles: editedFilesByTurn(items) };
+  const model = { segments, answers: answersByTurn(items, running, preambles), lastTurnEndId, changedFiles: editedFilesByTurn(items) };
+  models.set(variant, model);
+  return model;
 }
 
-function rowContaining(segments: Segment[], itemId: string) {
-  return segments.findIndex((entry) =>
-    entry.kind === "item" ? entry.item.id === itemId : entry.items.some((item) => item.id === itemId),
-  );
+function rowAtOrdinal(segments: Segment[], ordinal: number) {
+  return lowerBound(segments, (segment) => last(segment).ordinal >= ordinal);
+}
+
+function rowContaining(segments: Segment[], itemId: string, ordinal: number) {
+  for (let index = rowAtOrdinal(segments, ordinal); index < segments.length; index += 1) {
+    const row = segments[index]!;
+    if (first(row).ordinal > ordinal) break;
+    if (row.kind === "item") {
+      if (row.item.id === itemId) return index;
+    } else {
+      let offset = lowerBound(row.items, (item) => item.ordinal >= ordinal);
+      while (row.items[offset]?.ordinal === ordinal) {
+        if (row.items[offset]!.id === itemId) return index;
+        offset += 1;
+      }
+    }
+  }
+  return -1;
 }
 
 function isRunningStatus(status: string | undefined) {
@@ -286,9 +335,9 @@ function isRunningStatus(status: string | undefined) {
 }
 
 function ItemView({
-  item,
+  item: baseItem,
   threadId,
-  answerText,
+  readAnswer,
   isLastTurn,
   onFork,
   forkLabel,
@@ -297,20 +346,21 @@ function ItemView({
 }: {
   item: Item;
   threadId: string;
-  answerText?: string;
+  readAnswer?: () => string;
   isLastTurn?: boolean;
   onFork?: () => void;
   forkLabel?: string;
   onEdit?: () => void;
   onRewindFiles?: () => void;
 }) {
+  const item = useLiveItem(threadId, baseItem);
   switch (item.type) {
     case "user_message":
       return <UserMessage item={item} onEdit={onEdit} onRewindFiles={onRewindFiles} />;
     case "agent_message":
-      return <AgentMessage item={item} />;
+      return <AgentMessage item={item} source={baseItem} />;
     case "reasoning":
-      return <Reasoning item={item} />;
+      return <Reasoning item={item} source={baseItem} />;
     case "tool_call":
       return <ToolCallRow item={item} />;
     case "plan":
@@ -320,7 +370,7 @@ function ItemView({
     case "notice":
       return <NoticeRow item={item} />;
     case "turn_end":
-      return <TurnEnd item={item} answerText={answerText} isLast={isLastTurn} onFork={onFork} forkLabel={forkLabel} />;
+      return <TurnEnd item={item} readAnswer={readAnswer} isLast={isLastTurn} onFork={onFork} forkLabel={forkLabel} />;
   }
 }
 
@@ -484,7 +534,9 @@ function WorkingRow({ threadId, turnKey, seedTs }: { threadId: string; turnKey: 
   );
 }
 
-function TimelineRows({ rows, model, items, threadId }: { rows: Segment[]; model: RowModel; items: Item[]; threadId: string }) {
+const TimelineRows = memo(function TimelineRows({ rows, previous, bottom, model, items, threadId }: {
+  rows: Segment[]; previous?: Segment; bottom: number; model: RowModel; items: Item[]; threadId: string;
+}) {
   const t = useT();
   const cwd = useStore((s) => s.open[threadId]?.summary.cwd ?? null);
   const threadStatus = useStore((s) => s.open[threadId]?.summary.status);
@@ -511,11 +563,15 @@ function TimelineRows({ rows, model, items, threadId }: { rows: Segment[]; model
   const loaded = useStore((s) => s.open[threadId]?.items) ?? items;
   const hasMore = useStore((s) => !!s.open[threadId]?.hasMore);
   const editable = useMemo(() => (canEdit ? turnOpeners(loaded, hasMore) : new Set<string>()), [canEdit, loaded, hasMore]);
-  const lastUserMessageId = loaded.findLast((item) => item.type === "user_message")?.id;
   const observed = useStore((s) => !!(s.threads[threadId] ?? s.open[threadId]?.summary)?.live) || running;
   const { answers, lastTurnEndId, changedFiles } = model;
-  const latestUser = loaded.findLast((item) => item.type === "user_message");
-  const latestTurnStart = latestUser?.turnId && loaded.find((item) => item.type === "user_message" && item.turnId === latestUser.turnId);
+  const { lastUserMessageId, latestTurnStart } = useMemo(() => {
+    const latest = loaded.findLast((item) => item.type === "user_message");
+    return {
+      lastUserMessageId: latest?.id,
+      latestTurnStart: latest?.turnId ? loaded.find((item) => item.type === "user_message" && item.turnId === latest.turnId) : undefined,
+    };
+  }, [loaded]);
   const segments = rows;
 
   const forkFor = (item: Item, isLastTurn: boolean): { onFork?: () => void; forkLabel?: string } => {
@@ -554,13 +610,13 @@ function TimelineRows({ rows, model, items, threadId }: { rows: Segment[]; model
     <ThreadCwdContext value={cwd}>
       <UnobservedCallsContext value={unobservedBefore}>
         {segments.map((current, index) => {
+          const preceding = segments[index - 1] ?? previous;
           if (current.kind !== "item") {
             return (
               <div
                 key={`group:${current.id}`}
                 data-row-id={`group:${current.id}`}
-                data-group-items={current.items.map((entry) => entry.id).join("\n")}
-                className={spacing(segments[index - 1], current)}
+                className={spacing(preceding, current)}
               >
                 <WorkGroup items={current.items} live={current.live} threadId={threadId} />
               </div>
@@ -569,16 +625,18 @@ function TimelineRows({ rows, model, items, threadId }: { rows: Segment[]; model
           const isLastTurn = current.item.type === "turn_end" && current.item.id === lastTurnEndId;
           const fork = forkFor(current.item, isLastTurn);
           const item = current.item;
+          const answer = item.type === "turn_end" ? answers.ends.get(item.id) : answers.fallbacks.get(item.id);
+          const readAnswer = answer ? () => answers.read(answer) : undefined;
           const { turnId } = item;
           const isUser = item.type === "user_message";
           const files = item.type === "turn_end" && turnId ? changedFiles.get(turnId) : undefined;
           const undoId = isLastTurn && canRewind && !running && latestTurnStart && latestTurnStart.turnId === turnId ? latestTurnStart.id : null;
           return (
-            <div key={item.id} data-item-id={item.id} data-row-id={item.id} className={spacing(segments[index - 1], current)}>
+            <div key={item.id} data-item-id={item.id} data-row-id={item.id} className={spacing(preceding, current)}>
               <ItemView
                 item={item}
                 threadId={threadId}
-                answerText={item.type === "turn_end" ? answers.ends.get(item.id) : undefined}
+                readAnswer={item.type === "turn_end" ? readAnswer : undefined}
                 isLastTurn={isLastTurn}
                 onFork={fork.onFork}
                 forkLabel={fork.forkLabel}
@@ -591,15 +649,16 @@ function TimelineRows({ rows, model, items, threadId }: { rows: Segment[]; model
                 <TurnChangesCard files={files} turnId={turnId}
                   onUndo={undoId ? () => setHistoryEdit({ kind: "rewind", userMessageId: undoId }) : undefined} />
               ) : null}
-              {item.type === "agent_message" && answers.fallbacks.has(item.id) ? (
+              {item.type === "agent_message" && readAnswer ? (
                 <div className="mt-1.5">
-                  <AnswerFooter answerText={answers.fallbacks.get(item.id)!} />
+                  <AnswerFooter readAnswer={readAnswer} />
                 </div>
               ) : null}
             </div>
           );
         })}
       </UnobservedCallsContext>
+      {bottom > 0 ? <div aria-hidden style={{ height: bottom }} /> : null}
       {showWorkingRow ? <WorkingRow key={`${threadId}:${turnKey}`} threadId={threadId} turnKey={turnKey} seedTs={seedTs} /> : null}
       {historyEdit?.kind === "edit" ? (
         <EditDialog threadId={threadId} edit={historyEdit} onClose={() => setHistoryEdit(null)} />
@@ -613,7 +672,7 @@ function TimelineRows({ rows, model, items, threadId }: { rows: Segment[]; model
       ) : null}
     </ThreadCwdContext>
   );
-}
+});
 
 type EditTarget = { kind: "edit"; turnId: string; lastUserMessageId: string; content: ContentBlock[] };
 type HistoryEditTarget = EditTarget | { kind: "rewind"; userMessageId: string };
@@ -853,7 +912,7 @@ function ScrollingTimeline({
   const userDownUntilRef = useRef(0);
   const upwardAccumRef = useRef(0);
   const downwardAccumRef = useRef(0);
-  const lastScrollRef = useRef({ top: 0, height: 0, maxTop: 0 });
+  const lastScrollRef = useRef({ top: 0, maxTop: 0 });
   const lastAnchorRef = useRef<VisibleAnchor | null>(
     memory?.anchorItemId ? { itemId: memory.anchorItemId, offset: memory.anchorOffset } : null,
   );
@@ -868,16 +927,32 @@ function ScrollingTimeline({
   const segments = model.segments;
   const segmentsRef = useRef(segments);
   segmentsRef.current = segments;
-  const anchoredRow = startOrdinal === null ? -1 : segments.findIndex((entry) => last(entry).ordinal >= startOrdinal);
-  const firstRow = anchoredRow >= 0 ? anchoredRow : Math.max(0, segments.length - INITIAL_ROWS);
+  const anchoredRow = startOrdinal === null ? segments.length : rowAtOrdinal(segments, startOrdinal);
+  const firstRow = anchoredRow < segments.length ? anchoredRow : Math.max(0, segments.length - INITIAL_ROWS);
   const firstRowRef = useRef(firstRow);
   firstRowRef.current = firstRow;
   const effectiveStart = segments[firstRow] ? first(segments[firstRow]).ordinal : (items[0]?.ordinal ?? 0);
   const effectiveStartRef = useRef(effectiveStart);
   effectiveStartRef.current = effectiveStart;
-  const rows = useMemo(() => segments.slice(firstRow), [segments, firstRow]);
+  const windowRows = useMemo(() => ({
+    keys: segments.map(rowKey),
+    estimate: (index: number) => {
+      const row = segments[index]!;
+      return row.kind === "group" || row.item.type === "turn_end" ? 48 : 104;
+    },
+  }), [segments]);
+  const rowWindow = useTimelineWindow(windowRows, firstRow, scrollerRef, contentRef);
+  const { start: windowStart, end: windowEnd, reveal: revealWindow } = rowWindow;
+  const rows = useMemo(() => segments.slice(windowStart, windowEnd), [segments, windowStart, windowEnd]);
   const markers = useMemo(() => isPrimary ? timelineMarkers(items) : [], [isPrimary, items]);
   const canLoadMore = firstRow > 0 || !!thread?.hasMore;
+
+  const renderedRow = useCallback((scroller: HTMLElement, itemId: string) => {
+    const item = threadEvents.get(threadId)?.items.get(itemId);
+    const rows = segmentsRef.current;
+    const index = item ? rowContaining(rows, itemId, item.ordinal) : -1;
+    return findRowByItemId(scroller, index >= 0 ? first(rows[index]!).id : itemId);
+  }, [threadId]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -896,7 +971,7 @@ function ScrollingTimeline({
     (scroller: HTMLDivElement | null, following: boolean) => {
       if (!restoredRef.current) return;
       const top = scroller ? scroller.scrollTop : lastScrollRef.current.top;
-      const anchor = following ? null : (scroller ? captureVisibleAnchor(scroller) : lastAnchorRef.current);
+      const anchor = following ? null : (scroller ? captureVisibleAnchor(scroller, contentRef.current) : lastAnchorRef.current);
       if (anchor) lastAnchorRef.current = anchor;
       else if (following) lastAnchorRef.current = null;
       scrollMemory.set(threadId, {
@@ -918,7 +993,7 @@ function ScrollingTimeline({
     }
     upwardAccumRef.current = 0;
     downwardAccumRef.current = 0;
-    lastScrollRef.current = { top: scroller.scrollTop, height: scroller.scrollHeight, maxTop };
+    lastScrollRef.current = { top: scroller.scrollTop, maxTop };
   }, []);
 
   const commitRelease = useCallback(
@@ -973,17 +1048,31 @@ function ScrollingTimeline({
     [persistMemory, syncAtBottom, writeScrollTop],
   );
 
+  const showOlderRows = useCallback((scroller: HTMLDivElement, rows: Segment[], start: number) => {
+    const firstOlder = rows[start];
+    if (!firstOlder) return;
+    const anchor = captureVisibleAnchor(scroller, contentRef.current);
+    const item = anchor ? threadEvents.get(threadId)?.items.get(anchor.itemId) : undefined;
+    const anchorRow = item ? rowContaining(rows, item.id, item.ordinal) : -1;
+    if (anchor && anchorRow >= start) {
+      prependAnchorRef.current = anchor;
+      revealWindow(rowKey(rows[anchorRow]!));
+    } else {
+      // A scrollbar jump or an offscreen click can leave the old virtual window outside the
+      // viewport. Mount the new first row before another automatic fetch can run.
+      prependAnchorRef.current = { itemId: first(firstOlder).id, offset: 0 };
+      revealWindow(rowKey(firstOlder));
+    }
+    setStartOrdinal(first(firstOlder).ordinal);
+  }, [threadId, revealWindow]);
+
   const revealOlder = useCallback(async () => {
     const current = useStore.getState().open[threadId];
     const scroller = scrollerRef.current;
     if (!current || !scroller || loadingOlderRef.current) return;
     const row = firstRowRef.current;
     if (row > 0) {
-      const next = segmentsRef.current[Math.max(0, row - PAGE_ROWS)];
-      if (next) {
-        prependAnchorRef.current = captureVisibleAnchor(scroller);
-        setStartOrdinal(first(next).ordinal);
-      }
+      showOlderRows(scroller, segmentsRef.current, Math.max(0, row - PAGE_ROWS));
       return;
     }
     if (!current.hasMore || current.loadingOlder) return;
@@ -1000,11 +1089,10 @@ function ScrollingTimeline({
       return;
     }
     const rows = buildRows(after.items, isRunningStatus(after.summary.status), dockRequests).segments;
-    const index = rows.findIndex((entry) => last(entry).ordinal >= start);
-    if (index <= 0) return;
-    prependAnchorRef.current = captureVisibleAnchor(currentScroller);
-    setStartOrdinal(first(rows[Math.max(0, index - PAGE_ROWS)]!).ordinal);
-  }, [threadId, dockRequests]);
+    const index = rowAtOrdinal(rows, start);
+    if (index <= 0 || index === rows.length) return;
+    showOlderRows(currentScroller, rows, Math.max(0, index - PAGE_ROWS));
+  }, [threadId, dockRequests, showOlderRows]);
 
   /** Loads older history before the reader reaches the top, and again after each page while the
    * top is still within reach: a page of folded tool calls can be only a few pixels tall. Stops
@@ -1045,9 +1133,8 @@ function ScrollingTimeline({
 
   const readingOrdinal = useCallback(() => {
     const scroller = scrollerRef.current;
-    const anchor = scroller ? captureVisibleAnchor(scroller) : null;
-    const current = useStore.getState().open[threadId]?.items ?? [];
-    return (anchor && current.find((item) => item.id === anchor.itemId)?.ordinal) ?? Number.MAX_SAFE_INTEGER;
+    const anchor = scroller ? captureVisibleAnchor(scroller, contentRef.current) : null;
+    return (anchor && threadEvents.get(threadId)?.items.get(anchor.itemId)?.ordinal) ?? Number.MAX_SAFE_INTEGER;
   }, [threadId]);
 
   /** Moves the reader to a find match: loads history back to it, stops following, widens the
@@ -1070,21 +1157,22 @@ function ScrollingTimeline({
         const current = useStore.getState().open[threadId];
         if (seq !== revealSeqRef.current || !mountedRef.current || !scroller || !current) return;
         const all = buildRows(current.items, isRunningStatus(current.summary.status), dockRequests).segments;
-        const row = rowContaining(all, occurrence.itemId);
+        const row = rowContaining(all, occurrence.itemId, occurrence.ordinal);
         if (row < 0) return;
         if (followRef.current === "following") commitRelease(scroller);
         const rowStart = first(all[row]!).ordinal;
         if (rowStart < effectiveStartRef.current) setStartOrdinal(rowStart);
+        revealWindow(rowKey(all[row]!));
         setFindTarget({ ...occurrence, nonce: seq });
       })();
     },
-    [threadId, dockRequests, commitRelease],
+    [threadId, dockRequests, commitRelease, revealWindow],
   );
 
   const revealMarker = (marker: TimelineMarker) => {
     const scroller = scrollerRef.current;
     if (!scroller) return;
-    const row = rowContaining(segments, marker.id);
+    const row = rowContaining(segments, marker.id, marker.ordinal);
     if (row < 0) {
       const docked = document.querySelector<HTMLElement>(`[data-docked-request][data-item-id="${CSS.escape(marker.id)}"]`);
       docked?.scrollIntoView({ block: "nearest" });
@@ -1094,6 +1182,7 @@ function ScrollingTimeline({
     if (followRef.current === "following") commitRelease(scroller);
     const start = first(segments[row]!).ordinal;
     if (start < effectiveStartRef.current) setStartOrdinal(start);
+    revealWindow(rowKey(segments[row]!));
     setFindTarget(null);
     setRailTarget({ itemId: marker.id, nonce: ++revealSeqRef.current });
   };
@@ -1104,7 +1193,7 @@ function ScrollingTimeline({
       const scroller = scrollerRef.current;
       if (!scroller) return;
       const element = contentRef.current?.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(railTarget.itemId)}"]`)
-        ?? findRowByItemId(scroller, railTarget.itemId);
+        ?? renderedRow(scroller, railTarget.itemId);
       if (!element) return;
       followRef.current = "released";
       const offset = element.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
@@ -1113,7 +1202,7 @@ function ScrollingTimeline({
       persistMemory(scroller, false);
     });
     return () => cancelAnimationFrame(frame);
-  }, [railTarget, persistMemory, syncAtBottom, writeScrollTop]);
+  }, [railTarget, persistMemory, renderedRow, syncAtBottom, writeScrollTop]);
 
   useLayoutEffect(() => {
     if (!findActive) return;
@@ -1173,7 +1262,7 @@ function ScrollingTimeline({
 
       const anchorId = memory?.anchorItemId ?? null;
       if (anchorId) {
-        const row = findRowByItemId(scroller, anchorId);
+        const row = renderedRow(scroller, anchorId);
         if (row) {
           restoredRef.current = true;
           const delta = row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - (memory?.anchorOffset ?? 0);
@@ -1183,10 +1272,14 @@ function ScrollingTimeline({
           persistMemory(scroller, false);
           return;
         }
-        const inItems = items.find((item) => item.id === anchorId);
-        if (inItems && inItems.ordinal < effectiveStart) {
-          setStartOrdinal(inItems.ordinal);
-          return;
+        const inItems = threadEvents.get(threadId)?.items.get(anchorId);
+        if (inItems) {
+          if (inItems.ordinal < effectiveStart) setStartOrdinal(inItems.ordinal);
+          const index = rowContaining(segments, anchorId, inItems.ordinal);
+          if (index >= 0) {
+            revealWindow(rowKey(segments[index]!));
+            return;
+          }
         }
         if (backfillingRef.current) return;
         if (thread.hasMore && backfillPagesRef.current < MAX_ANCHOR_BACKFILL_PAGES) {
@@ -1220,7 +1313,7 @@ function ScrollingTimeline({
     const prependAnchor = prependAnchorRef.current;
     if (prependAnchor) {
       prependAnchorRef.current = null;
-      const row = findRowByItemId(scroller, prependAnchor.itemId);
+      const row = renderedRow(scroller, prependAnchor.itemId);
       if (row) {
         const delta = row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - prependAnchor.offset;
         writeScrollTop(scroller, scroller.scrollTop + delta);
@@ -1232,7 +1325,7 @@ function ScrollingTimeline({
     if (followRef.current === "released") {
       /** Rows above the reader can shrink, as when a finished turn folds its narration. */
       const anchor = lastAnchorRef.current;
-      const row = anchor ? findRowByItemId(scroller, anchor.itemId) : null;
+      const row = anchor ? renderedRow(scroller, anchor.itemId) : null;
       if (anchor && row) {
         const delta = row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - anchor.offset;
         if (Math.abs(delta) > 0.5) writeScrollTop(scroller, scroller.scrollTop + delta);
@@ -1250,12 +1343,17 @@ function ScrollingTimeline({
     segments,
     scrollSignal,
     restoreTick,
+    windowStart,
+    windowEnd,
+    rowWindow.measurements,
     memory,
     thread?.hasMore,
     threadId,
     enterFollow,
     persistMemory,
     pinToBottom,
+    renderedRow,
+    revealWindow,
     syncAtBottom,
     writeScrollTop,
   ]);
@@ -1286,8 +1384,9 @@ function ScrollingTimeline({
         return;
       }
       const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-      const nearBottom = maxTop - scroller.scrollTop < BOTTOM_SLACK;
-      lastScrollRef.current = { top: scroller.scrollTop, height: scroller.scrollHeight, maxTop };
+      const top = scroller.scrollTop;
+      const nearBottom = maxTop - top < BOTTOM_SLACK;
+      lastScrollRef.current = { top, maxTop };
       syncAtBottom(nearBottom);
       persistMemory(scroller, false);
     });
@@ -1463,12 +1562,14 @@ function ScrollingTimeline({
         tabIndex={-1}
         onScroll={(event) => {
           const el = event.currentTarget;
+          rowWindow.update(el);
           const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
-          const distanceFromBottom = maxTop - el.scrollTop;
+          const top = el.scrollTop;
+          const distanceFromBottom = maxTop - top;
           const nearBottom = distanceFromBottom < BOTTOM_SLACK;
           const prev = lastScrollRef.current;
-          const delta = el.scrollTop - prev.top;
-          lastScrollRef.current = { top: el.scrollTop, height: el.scrollHeight, maxTop };
+          const delta = top - prev.top;
+          lastScrollRef.current = { top, maxTop };
 
           if (delta < 0 && maxTop >= prev.maxTop) {
             upwardAccumRef.current += -delta;
@@ -1555,8 +1656,11 @@ function ScrollingTimeline({
             )
           ) : (
             <Fragment>
+              <div ref={rowWindow.origin} aria-hidden />
+              {rowWindow.top > 0 ? <div aria-hidden style={{ height: rowWindow.top }} /> : null}
               <FindRevealContext value={revealContext}>
-                <TimelineRows rows={rows} model={model} items={items} threadId={threadId} />
+                <TimelineRows rows={rows} previous={windowStart > firstRow ? segments[windowStart - 1] : undefined}
+                  bottom={rowWindow.bottom} model={model} items={items} threadId={threadId} />
               </FindRevealContext>
             </Fragment>
           )}
@@ -1564,6 +1668,7 @@ function ScrollingTimeline({
         </div>
       </div>
       {isPrimary && !findOpen ? <TimelineRail markers={markers} onJump={revealMarker} /> : null}
+      {isPrimary && thread?.summary.resumable ? <AgentSelectionActions threadId={threadId} viewport={scrollerRef} /> : null}
       {loaded && !atBottom ? (
         <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center">
           <Button

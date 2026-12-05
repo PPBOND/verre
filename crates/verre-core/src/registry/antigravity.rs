@@ -214,6 +214,10 @@ impl Agent for Antigravity {
     async fn maintain(&self) {
         self.acp.maintain().await;
     }
+
+    fn runtime_running(&self) -> bool {
+        self.acp.runtime_running()
+    }
 }
 
 #[cfg(test)]

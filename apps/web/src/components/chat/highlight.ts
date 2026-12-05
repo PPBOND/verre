@@ -26,3 +26,28 @@ function subscribe(listener: () => void) {
 export function useHighlighter(): Highlight | null {
   return useSyncExternalStore(subscribe, () => loaded);
 }
+
+/** Closes and reopens highlight spans that cross a source line break. */
+export function splitHighlighted(html: string) {
+  const lines: string[] = [];
+  const open: string[] = [];
+  let current = "";
+  let last = 0;
+  for (const match of html.matchAll(/<span[^>]*>|<\/span>|\n/g)) {
+    const index = match.index ?? 0;
+    current += html.slice(last, index);
+    last = index + match[0].length;
+    if (match[0] === "\n") {
+      lines.push(current + "</span>".repeat(open.length));
+      current = open.join("");
+    } else if (match[0] === "</span>") {
+      open.pop();
+      current += match[0];
+    } else {
+      open.push(match[0]);
+      current += match[0];
+    }
+  }
+  lines.push(current + html.slice(last));
+  return lines;
+}
