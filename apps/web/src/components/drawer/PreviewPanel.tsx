@@ -46,7 +46,7 @@ function SourceView({ text, language, line, jump, area, lastLine, review }: {
       area={area}
       count={plain.length}
       jump={jump}
-      className="flex-1"
+      className="file-preview-scrollbar flex-1"
       renderRow={(index, fixed) => {
         const number = index + 1;
         const target = number === line || overlaps(review.active, "source", number);
@@ -125,7 +125,7 @@ function WorkspaceText({ result, cwd, path, line, language, mode, toSource }: {
         setNoteJump((previous) => ({ index: note.startLine - 1, request: (previous?.request ?? 0) + 1 }));
       }} />
       {content.language === "markdown" ? (
-        <div ref={markdownArea} hidden={!markdown} className="min-h-0 flex-1 overflow-auto px-5 py-4 text-sm leading-relaxed" onMouseUp={selectRenderedLines}>
+        <div ref={markdownArea} hidden={!markdown} className="file-preview-scrollbar min-h-0 flex-1 overflow-auto px-5 py-4 text-sm leading-relaxed" onMouseUp={selectRenderedLines}>
           <ReviewMarkdown text={content.text} visible={markdown} review={{
             page,
             wrap: (block, start, end, key) => {
@@ -260,7 +260,7 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
           </Button>
         </Tip>
       </div>
-      <div className={cn("min-h-0 flex-1", content?.kind === "text" ? "flex flex-col" : "overflow-auto")}>
+      <div className={cn("min-h-0 flex-1", content?.kind === "text" ? "flex flex-col" : "file-preview-scrollbar overflow-auto")}>
         {state.loading ? (
           <div className="flex justify-center py-10">
             <Spinner className="text-muted-foreground" />
