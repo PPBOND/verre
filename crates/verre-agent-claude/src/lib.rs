@@ -282,6 +282,7 @@ impl Agent for ClaudeAgent {
             rollback_conversation: true,
             rewind_files: true,
             preview_rewind_files: true,
+            ..Default::default()
         }
     }
 

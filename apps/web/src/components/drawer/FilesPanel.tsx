@@ -4,8 +4,10 @@ import { client } from "~/api/client";
 import type { FsEntry } from "~/api/types";
 import { useT } from "~/i18n";
 import { cn, isMac } from "~/lib/utils";
+import { DRAWER_MAX, FILE_TREE_MIN, setFileTreeWidth, usePrefs } from "~/state/prefs";
 import { actions } from "~/state/store";
 import { errorMessage } from "~/state/toast";
+import { PaneResizeHandle } from "../PaneResizeHandle";
 import { Button } from "../ui/button";
 import { Tip } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
@@ -14,6 +16,7 @@ import { PreviewPanel } from "./PreviewPanel";
 
 const ROW = "flex h-8 w-full min-w-0 items-center gap-2 rounded-md px-2 text-start text-xs outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 const FOLDER_PAGE = 200;
+const FILE_PREVIEW_MIN = 240;
 
 const Directory = memo(function DirectoryTree({ cwd, path, openFile, name, activePath }: {
   cwd: string; path: string; openFile: (path: string) => void; name?: string; activePath?: string;
@@ -84,6 +87,10 @@ export function FilesPanel({ cwd, focus, file }: { cwd: string; focus: number; f
   const t = useT();
   const drag = useWindowDragProps();
   const chrome = useHeaderChromeClass("drawer");
+  const savedWidth = usePrefs((s) => s.fileTreeWidth);
+  const treeWidth = savedWidth === null
+    ? `clamp(${FILE_TREE_MIN}px, 29%, 11.5rem)`
+    : `min(${savedWidth}px, max(${FILE_TREE_MIN}px, calc(100% - ${FILE_PREVIEW_MIN}px)))`;
   const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [result, setResult] = useState<SearchState | null>(null);
@@ -121,7 +128,23 @@ export function FilesPanel({ cwd, focus, file }: { cwd: string; focus: number; f
           <PreviewPanel key={file.path} cwd={cwd} path={file.path} line={file.line} onBack={actions.closeWorkspaceFile} />
         </div>
       ) : null}
-      <div data-workspace-files className={cn("flex min-h-0 min-w-0 flex-col", file ? "w-[clamp(7.5rem,29%,11.5rem)] shrink-0 border-s" : "flex-1")}>
+      <div
+        data-workspace-files
+        style={file ? { width: treeWidth } : undefined}
+        className={cn("relative flex min-h-0 min-w-0 flex-col", file ? "shrink-0 border-s" : "flex-1")}
+      >
+        {file ? (
+          <PaneResizeHandle
+            side="right"
+            className="-start-1 z-10 w-2"
+            label={t("files.resizeTree")}
+            resolveWidth={(width, containerWidth) =>
+              Math.max(FILE_TREE_MIN, Math.min(DRAWER_MAX, containerWidth - FILE_PREVIEW_MIN, width))
+            }
+            onResize={setFileTreeWidth}
+            onReset={() => setFileTreeWidth(null)}
+          />
+        ) : null}
         <div {...drag} className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b ps-4 pe-2", chrome)}>
           <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
           <span className="min-w-0 flex-1 truncate text-sm font-medium" title={cwd}>{t("files.title")}</span>

@@ -81,6 +81,8 @@ pub(crate) struct ThreadOverlay {
     pub pinned: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub purged: bool,
     #[serde(default)]
     pub options: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -371,6 +373,14 @@ impl Home {
             }
             writer.flush()
         })
+    }
+
+    pub(crate) fn remove_raw(&self, thread_id: &str) -> Result<()> {
+        match fs::remove_file(self.raw_path(thread_id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(internal(error)),
+        }
     }
 
     fn raw_path(&self, thread_id: &str) -> PathBuf {

@@ -19,7 +19,7 @@ import {
   SunIcon,
   Trash2Icon,
 } from "lucide-react";
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { memo, type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import { client } from "~/api/client";
 import type {
   AgentInfo,
@@ -123,6 +123,9 @@ export function SettingsView({ section }: { section: SettingsSection }) {
   const drag = useWindowDragProps();
   const chromeClass = useHeaderChromeClass("main-full");
   const updateAvailable = useStore((s) => !!s.updateCheck?.available);
+  useEffect(() => {
+    void actions.ensureSettings().catch((error) => toast.error(errorMessage(error)));
+  }, []);
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <header {...drag} className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 px-(--workspace-gutter)", chromeClass)}>
@@ -136,7 +139,9 @@ export function SettingsView({ section }: { section: SettingsSection }) {
               key={id}
               type="button"
               aria-current={section === id ? "page" : undefined}
-              onClick={() => actions.navigate({ view: "settings", section: id }, true)}
+              onClick={() => {
+                if (section !== id) actions.navigate({ view: "settings", section: id }, true);
+              }}
               className={cn(
                 "flex h-8 shrink-0 items-center gap-2.5 rounded-md px-2.5 text-sm font-medium text-foreground/80 hover:bg-accent hover:text-foreground",
                 section === id && "bg-accent text-foreground",
@@ -203,26 +208,22 @@ export function displayPath(path: string | null) {
   return path?.startsWith("\\\\?\\") ? path.slice(4) : (path ?? "");
 }
 
-function useSettings() {
-  const settings = useStore((s) => s.settings);
-  useEffect(() => {
-    client()
-      .request("settings.get", {})
-      .then(actions.setSettings)
-      .catch((error) => toast.error(errorMessage(error)));
-  }, []);
-  const update = async (patch: unknown) => {
-    try {
-      const next = await client().request("settings.update", { patch: patch as never });
-      actions.setSettings(next);
-      return next;
-    } catch (error) {
-      toast.error(errorMessage(error));
-      return null;
-    }
-  };
-  return { settings, update };
+async function updateSettings(patch: unknown) {
+  try {
+    const next = await client().request("settings.update", { patch: patch as never });
+    actions.setSettings(next);
+    return next;
+  } catch (error) {
+    toast.error(errorMessage(error));
+    return null;
+  }
 }
+
+function useSettings() {
+  return { settings: useStore((s) => s.settings), update: updateSettings };
+}
+
+const builtInAgentIds = new Set(BUILTIN_AGENT_IDS);
 
 function AgentsSection() {
   const t = useT();
@@ -231,12 +232,24 @@ function AgentsSection() {
   const [refreshing, setRefreshing] = useState(false);
   const [showMoreAgents, setShowMoreAgents] = useState(false);
   const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
-  const isCustom = (id: string) => !BUILTIN_AGENT_IDS.includes(id) && (settings?.customAcpAgents.some((c) => c.id === id) ?? false);
-  const listed = agents.filter((agent, index) => agents.findIndex((other) => other.id === agent.id) === index);
-  const isPrimaryAgent = (agent: AgentInfo) =>
-    agent.installed || isCustom(agent.id) || Boolean(settings?.agents[agent.id]?.binaryPath);
-  const installedAgents = listed.filter(isPrimaryAgent);
-  const uninstalledAgents = listed.filter((agent) => !isPrimaryAgent(agent));
+  const { installedAgents, uninstalledAgents, customIds, reservedIds } = useMemo(() => {
+    const customIds = new Set(settings?.customAcpAgents.map(({ id }) => id).filter((id) => !builtInAgentIds.has(id)));
+    const seen = new Set<string>();
+    const reservedIds = new Set(builtInAgentIds);
+    const installedAgents: AgentInfo[] = [];
+    const uninstalledAgents: AgentInfo[] = [];
+    for (const agent of agents) {
+      if (seen.has(agent.id)) continue;
+      seen.add(agent.id);
+      if (!customIds.has(agent.id)) reservedIds.add(agent.id);
+      if (agent.installed || customIds.has(agent.id) || settings?.agents[agent.id]?.binaryPath) {
+        installedAgents.push(agent);
+      } else {
+        uninstalledAgents.push(agent);
+      }
+    }
+    return { installedAgents, uninstalledAgents, customIds, reservedIds: [...reservedIds] };
+  }, [agents, settings?.agents, settings?.customAcpAgents]);
   const expandedMore = showMoreAgents || installedAgents.length === 0;
   return (
     <section>
@@ -263,7 +276,7 @@ function AgentsSection() {
       {remoteClient ? <p className="mb-3 text-xs text-muted-foreground">{t("settings.remoteReadOnly")}</p> : null}
       <div className="flex flex-col gap-3">
         {installedAgents.map((agent) => (
-          <AgentCard key={agent.id} agent={agent} settings={settings?.agents[agent.id]} custom={isCustom(agent.id)} onSave={update} readOnly={remoteClient} />
+          <AgentCard key={agent.id} agent={agent} settings={settings?.agents[agent.id]} custom={customIds.has(agent.id)} onSave={update} readOnly={remoteClient} />
         ))}
       </div>
       {uninstalledAgents.length > 0 ? (
@@ -280,7 +293,7 @@ function AgentsSection() {
           {expandedMore ? (
             <div className="mt-2 flex flex-col gap-3">
               {uninstalledAgents.map((agent) => (
-                <AgentCard key={agent.id} agent={agent} settings={settings?.agents[agent.id]} custom={isCustom(agent.id)} onSave={update} readOnly={remoteClient} />
+                <AgentCard key={agent.id} agent={agent} settings={settings?.agents[agent.id]} custom={customIds.has(agent.id)} onSave={update} readOnly={remoteClient} />
               ))}
             </div>
           ) : null}
@@ -289,21 +302,14 @@ function AgentsSection() {
       <CustomAgents
         settings={settings}
         readOnly={remoteClient}
-        reservedIds={[...new Set([...BUILTIN_AGENT_IDS, ...listed.filter((agent) => !isCustom(agent.id)).map((agent) => agent.id)])]}
-        onSave={async (patch) => {
-          const next = await update(patch);
-          if (next) {
-            const refreshed = await client().request("agents.refresh", {}).catch(() => null);
-            if (refreshed) useStore.setState({ agents: refreshed.agents });
-          }
-          return next;
-        }}
+        reservedIds={reservedIds}
+        onSave={update}
       />
     </section>
   );
 }
 
-function AgentCard({
+const AgentCard = memo(function AgentCard({
   agent,
   settings,
   custom,
@@ -318,6 +324,7 @@ function AgentCard({
 }) {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const [pendingEnabled, setPendingEnabled] = useState<boolean | null>(null);
   const current: AgentSettings = settings ?? { enabled: true, binaryPath: null, extraArgs: [], env: {} };
   const [binary, setBinary] = useState(current.binaryPath ?? "");
   const [args, setArgs] = useState(current.extraArgs.join("\n"));
@@ -383,7 +390,15 @@ function AgentCard({
           </div>
           {agent.error ? <div className="mt-0.5 text-xs text-destructive-foreground">{agent.error}</div> : null}
         </div>
-        <Switch checked={current.enabled} disabled={readOnly} aria-label={t("settings.enabled")} onCheckedChange={(enabled) => void onSave({ agents: { [agent.id]: { ...current, enabled } } })} />
+        <Switch
+          checked={pendingEnabled ?? current.enabled}
+          disabled={readOnly || pendingEnabled !== null}
+          aria-label={t("settings.enabled")}
+          onCheckedChange={(enabled) => {
+            setPendingEnabled(enabled);
+            void onSave({ agents: { [agent.id]: { ...current, enabled } } }).finally(() => setPendingEnabled(null));
+          }}
+        />
       </div>
       {agent.installed && agent.rateLimits && agent.rateLimits.length > 0 ? <AgentRateLimits agent={agent} /> : null}
       {agent.installed && (agent.auth.state === "required" || (agent.auth.state !== "ok" && agent.auth.methods.length > 0)) ? (
@@ -421,7 +436,7 @@ function AgentCard({
             </div>
           </div>
           <div className="flex justify-end">
-            <Button size="sm" onClick={save}>
+            <Button size="sm" disabled={pendingEnabled !== null} onClick={save}>
               {t("common.save")}
             </Button>
           </div>
@@ -429,7 +444,7 @@ function AgentCard({
       ) : null}
     </Group>
   );
-}
+});
 
 function AgentRateLimits({ agent }: { agent: AgentInfo }) {
   const t = useT();
@@ -770,17 +785,17 @@ function CommitText({
 function CloseToTraySetting() {
   const t = useT();
   const { settings, update } = useSettings();
-  const [saving, setSaving] = useState(false);
+  const [pending, setPending] = useState<boolean | null>(null);
   const label = t("settings.keepRunning");
   return (
     <Row label={label} hint={t("settings.keepRunningHint")}>
       <Switch
         aria-label={label}
-        checked={settings?.closeToTray ?? false}
-        disabled={!settings || saving}
+        checked={pending ?? settings?.closeToTray ?? false}
+        disabled={!settings || pending !== null}
         onCheckedChange={(closeToTray) => {
-          setSaving(true);
-          void update({ closeToTray }).finally(() => setSaving(false));
+          setPending(closeToTray);
+          void update({ closeToTray }).finally(() => setPending(null));
         }}
       />
     </Row>
@@ -790,7 +805,7 @@ function CloseToTraySetting() {
 function RemoteResumeSetting({ error }: { error: string | null }) {
   const t = useT();
   const { settings, update } = useSettings();
-  const [saving, setSaving] = useState(false);
+  const [pending, setPending] = useState<boolean | null>(null);
   const label = t("settings.remoteResume");
   return (
     <Row
@@ -802,11 +817,11 @@ function RemoteResumeSetting({ error }: { error: string | null }) {
     >
       <Switch
         aria-label={label}
-        checked={settings?.remoteResume ?? false}
-        disabled={!settings || saving}
+        checked={pending ?? settings?.remoteResume ?? false}
+        disabled={!settings || pending !== null}
         onCheckedChange={(remoteResume) => {
-          setSaving(true);
-          void update({ remoteResume }).finally(() => setSaving(false));
+          setPending(remoteResume);
+          void update({ remoteResume }).finally(() => setPending(null));
         }}
       />
     </Row>
@@ -841,6 +856,29 @@ function LaunchAtLoginSetting() {
   );
 }
 
+function PairingDetails({ pairing }: { pairing: Pairing }) {
+  const t = useT();
+  const now = useNow(1000);
+  return (
+    <Group>
+      <div className="flex flex-col items-center gap-5 px-4 py-5 sm:flex-row sm:items-start">
+        {pairing.expiresAt > now ? <>
+          {pairing.url ? <QrCodeSvg value={pairing.url} size={148} margin={4} /> : null}
+          <div className="flex min-w-0 flex-col items-center gap-2 sm:items-start">
+            <div className="font-mono text-3xl font-semibold tracking-[0.2em] tabular-nums">{pairing.code}</div>
+            <p className="text-center text-xs text-muted-foreground sm:text-left">
+              {t("settings.pairHint", { time: countdown(pairing.expiresAt - now) })}
+            </p>
+            {pairing.url ? <Button size="sm" variant="outline" onClick={() => {
+              void copyText(pairing.url!).then((ok) => ok && toast.success(t("common.copied")));
+            }}>{t("settings.remoteCopyLink")}</Button> : null}
+          </div>
+        </> : <p className="text-sm text-muted-foreground">{t("settings.pairExpired")}</p>}
+      </div>
+    </Group>
+  );
+}
+
 function RemoteSection() {
   const t = useT();
   const remote = useStore((s) => s.remote);
@@ -850,7 +888,6 @@ function RemoteSection() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const requestedPairing = useRef(false);
-  const now = useNow(1000);
 
   const refresh = () => {
     setError(null);
@@ -999,24 +1036,7 @@ function RemoteSection() {
             </Button>
           }
         />
-        {visiblePairing ? (
-          <Group>
-            <div className="flex flex-col items-center gap-5 px-4 py-5 sm:flex-row sm:items-start">
-              {visiblePairing.expiresAt > now ? <>
-                {visiblePairing.url ? <QrCodeSvg value={visiblePairing.url} size={148} margin={4} /> : null}
-                <div className="flex min-w-0 flex-col items-center gap-2 sm:items-start">
-                  <div className="font-mono text-3xl font-semibold tracking-[0.2em] tabular-nums">{visiblePairing.code}</div>
-                  <p className="text-center text-xs text-muted-foreground sm:text-left">
-                    {t("settings.pairHint", { time: countdown(visiblePairing.expiresAt - now) })}
-                  </p>
-                  {visiblePairing.url ? <Button size="sm" variant="outline" onClick={() => {
-                    void copyText(visiblePairing.url!).then((ok) => ok && toast.success(t("common.copied")));
-                  }}>{t("settings.remoteCopyLink")}</Button> : null}
-                </div>
-              </> : <p className="text-sm text-muted-foreground">{t("settings.pairExpired")}</p>}
-            </div>
-          </Group>
-        ) : null}
+        {visiblePairing ? <PairingDetails pairing={visiblePairing} /> : null}
       </div> : null}
 
       <div>
@@ -1222,10 +1242,11 @@ function GeneralSection() {
   const { settings, update } = useSettings();
   const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
   const { embeddedCore } = useDesktopChrome();
-  const [idle, setIdle] = useState<string>("");
+  const idleMinutes = settings?.idleReleaseMinutes;
+  const [idle, setIdle] = useState(() => idleMinutes === undefined ? "" : String(idleMinutes));
   useEffect(() => {
-    if (settings) setIdle(String(settings.idleReleaseMinutes));
-  }, [settings]);
+    if (idleMinutes !== undefined) setIdle(String(idleMinutes));
+  }, [idleMinutes]);
   return (
     <section>
       <SectionTitle title={t("settings.general")} />

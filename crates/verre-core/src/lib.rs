@@ -12,6 +12,7 @@ mod rate_limits;
 pub mod registry;
 pub mod server;
 pub mod service;
+mod session_files;
 mod sessions;
 pub mod storage;
 pub mod updater;

@@ -122,6 +122,7 @@ export interface PrefsData {
   sidebarGroupsOpen?: Record<string, boolean>;
   sidebarWidth?: number;
   drawerWidth?: number;
+  fileTreeWidth?: number | null;
   uiZoom?: number;
   hideDisabledAgentHistory?: boolean;
   lastAgent?: string;
@@ -289,6 +290,14 @@ export function clampDrawerWidth(width: number) {
   return Math.round(Math.min(DRAWER_MAX, Math.max(DRAWER_MIN, width)));
 }
 
+export const FILE_TREE_MIN = 120;
+
+function clampFileTreeWidth(width: number | null | undefined): number | null {
+  return typeof width === "number" && Number.isFinite(width)
+    ? Math.round(Math.min(DRAWER_MAX, Math.max(FILE_TREE_MIN, width)))
+    : null;
+}
+
 function sanitizeUnreadCompleted(value: unknown): Record<string, boolean> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
   const out: Record<string, boolean> = {};
@@ -318,6 +327,7 @@ interface UiPrefs {
   sidebarGroupsOpen: Record<string, boolean>;
   sidebarWidth: number;
   drawerWidth: number;
+  fileTreeWidth: number | null;
   uiZoom: number;
   themeId: string;
   customThemes: CustomTheme[];
@@ -358,6 +368,7 @@ function derived(prefs: PrefsData): UiPrefs {
     sidebarGroupsOpen: prefs.sidebarGroupsOpen && typeof prefs.sidebarGroupsOpen === "object" ? prefs.sidebarGroupsOpen : {},
     sidebarWidth: clampSidebarWidth(typeof prefs.sidebarWidth === "number" ? prefs.sidebarWidth : SIDEBAR_DEFAULT),
     drawerWidth: clampDrawerWidth(typeof prefs.drawerWidth === "number" ? prefs.drawerWidth : 480),
+    fileTreeWidth: clampFileTreeWidth(prefs.fileTreeWidth),
     uiZoom: clampUiZoom(typeof prefs.uiZoom === "number" ? prefs.uiZoom : 1),
     themeId: paletteOverride(prefs) ?? (typeof prefs.themeId === "string" && prefs.themeId ? prefs.themeId : DEFAULT_THEME_ID),
     customThemes: customThemes(prefs.customThemes),
@@ -405,6 +416,12 @@ function savedPalette() {
   };
 }
 
+function setAppearanceFlag(flag: "codeWrap" | "paperGrain", enabled: boolean) {
+  const { dataset } = document.documentElement;
+  if (enabled) dataset[flag] = "true";
+  else delete dataset[flag];
+}
+
 export function applyTheme() {
   const state = usePrefs.getState();
   const saved = savedPalette();
@@ -420,8 +437,7 @@ export function applyTheme() {
   root.style.backgroundColor = "";
   root.dataset.fontStyle = state.fontStyle;
   root.dataset.fontScale = state.fontScale;
-  if (state.codeWrap) root.dataset.codeWrap = "true";
-  else delete root.dataset.codeWrap;
+  setAppearanceFlag("codeWrap", state.codeWrap);
   const sansList = cssFontFamilies(state.fontSans);
   if (sansList) root.style.setProperty("--font-sans", `${sansList}, ${DEFAULT_SANS_FONT_STACK}`);
   else root.style.removeProperty("--font-sans");
@@ -433,8 +449,7 @@ export function applyTheme() {
   root.style.setProperty("--chat-content-max-width", CHAT_MAX_WIDTHS[state.chatWidth]);
   root.style.setProperty("--sidebar-width", `${state.sidebarWidth}px`);
   void setDesktopZoom(state.uiZoom);
-  if (state.paperGrain) root.dataset.paperGrain = "true";
-  else delete root.dataset.paperGrain;
+  setAppearanceFlag("paperGrain", state.paperGrain);
   if (switching) requestAnimationFrame(() => root.classList.remove("no-transitions"));
   if (paletteOverride(data) !== null) return;
   const bgHex = saved.tokens.bgHex;
@@ -537,7 +552,7 @@ export function setFontMono(fontMono: string) {
 export function setCodeWrap(codeWrap: boolean) {
   savePrefs({ codeWrap });
   usePrefs.setState({ codeWrap });
-  applyTheme();
+  setAppearanceFlag("codeWrap", codeWrap);
 }
 
 export function setSidebarWidth(width: number) {
@@ -567,13 +582,13 @@ export function saveUnreadCompleted(unreadCompleted: Record<string, boolean>) {
 export function setChatWidth(chatWidth: ChatWidth) {
   savePrefs({ chatWidth });
   usePrefs.setState({ chatWidth });
-  applyTheme();
+  document.documentElement.style.setProperty("--chat-content-max-width", CHAT_MAX_WIDTHS[chatWidth]);
 }
 
 export function setPaperGrain(paperGrain: boolean) {
   savePrefs({ paperGrain });
   usePrefs.setState({ paperGrain });
-  applyTheme();
+  setAppearanceFlag("paperGrain", paperGrain);
 }
 
 export function applyLanguage() {
@@ -637,6 +652,12 @@ export function setDrawerWidth(width: number) {
   const drawerWidth = clampDrawerWidth(width);
   savePrefs({ drawerWidth });
   usePrefs.setState({ drawerWidth });
+}
+
+export function setFileTreeWidth(width: number | null) {
+  const fileTreeWidth = clampFileTreeWidth(width);
+  savePrefs({ fileTreeWidth });
+  usePrefs.setState({ fileTreeWidth });
 }
 
 export function setBypassMemoryScope(bypassMemoryScope: BypassMemoryScope) {

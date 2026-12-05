@@ -810,14 +810,17 @@ export class MockTransport implements Transport {
       this.emit({ event: "threads.upserted", data: { threads: [thread.summary] } });
       return { thread: thread.summary };
     },
-    "threads.setDeleted": ({ threadId, deleted }) => {
+    "threads.setDeleted": ({ threadId, deleted, purge }) => {
+      if (purge && (remoteClient || !deleted)) throw new RpcFailure("bad_request", "Permanent deletion requires a local delete request");
       if (deleted) {
         if (this.deletedThreads.has(threadId)) return {};
         const thread = this.thread(threadId);
+        if (purge && !this.agents.some((agent) => agent.id === thread.summary.agentId && agent.capabilities.historyEdit?.deleteConversation))
+          throw new RpcFailure("bad_request", "The agent cannot permanently delete conversations");
         if (thread.summary.status === "running" || thread.summary.status === "awaiting_input")
           throw new RpcFailure("busy", "Finish the active turn before deleting the conversation");
         this.threads.delete(threadId);
-        this.deletedThreads.set(threadId, thread);
+        if (!purge) this.deletedThreads.set(threadId, thread);
         this.emit({ event: "threads.removed", data: { threadIds: [threadId] } });
       } else {
         const thread = this.deletedThreads.get(threadId);

@@ -1461,7 +1461,7 @@ impl Core {
             .store
             .get(&id)?
             .ok_or_else(|| not_found("Unknown thread"))?;
-        if params.deleted == self.thread_deleted(&id) {
+        if params.purge != Some(true) && params.deleted == self.thread_deleted(&id) {
             return Ok(());
         }
         let thread = self.overlay_with_live(thread);
@@ -1477,8 +1477,21 @@ impl Core {
             ));
         }
         self.home.change_state(|state| {
-            state.threads.entry(id.clone()).or_default().deleted = params.deleted;
-        })?;
+            let overlay = state.threads.entry(id.clone()).or_default();
+            if overlay.purged {
+                return Err(not_found("Unknown thread"));
+            }
+            if params.purge == Some(true) {
+                *overlay = crate::home::ThreadOverlay {
+                    deleted: true,
+                    purged: true,
+                    ..Default::default()
+                };
+            } else {
+                overlay.deleted = params.deleted;
+            }
+            Ok(())
+        })??;
         let event = if params.deleted {
             ServerEvent::ThreadsRemoved {
                 thread_ids: vec![id],
@@ -2618,6 +2631,7 @@ mod tests {
         core.set_thread_deleted(ThreadSetDeletedParams {
             thread_id: thread.id.clone(),
             deleted: true,
+            purge: None,
         })
         .unwrap();
         drop(core);
@@ -2653,6 +2667,7 @@ mod tests {
         core.set_thread_deleted(ThreadSetDeletedParams {
             thread_id: thread.id.clone(),
             deleted: false,
+            purge: None,
         })
         .unwrap();
         assert_eq!(

@@ -2,6 +2,9 @@ import { useCallback, useSyncExternalStore } from "react";
 import type { Item } from "~/api/types";
 
 type Listener = () => void;
+export type StreamText = { parts: string[]; end: number; tail?: string };
+const TEXT_TAIL_SIZE = 4096;
+const textStreams = new WeakMap<Item, StreamText>();
 type TextState = {
   seq: number;
   items: Map<string, Item>;
@@ -17,6 +20,25 @@ let textFrame: number | undefined;
 export function resetThreadEvents(threadId: string, items: Item[], seq: number) {
   pendingText.delete(threadId);
   threadEvents.set(threadId, { seq, items: new Map(items.map((item) => [item.id, item])), changed: new Map() });
+}
+
+export function trackTextDelta(previous: Item, next: Item, delta: string) {
+  if (previous.type !== "agent_message" && previous.type !== "reasoning") return;
+  const stream = textStreams.get(previous);
+  const parts = stream && stream.end === stream.parts.length
+    ? stream.parts
+    : [previous.text];
+  parts.push(delta);
+  const tail = previous.type === "reasoning"
+    ? delta.length >= TEXT_TAIL_SIZE
+      ? delta.slice(-TEXT_TAIL_SIZE)
+      : ((stream?.tail ?? previous.text.slice(-TEXT_TAIL_SIZE)) + delta).slice(-TEXT_TAIL_SIZE)
+    : undefined;
+  textStreams.set(next, { parts, end: parts.length, tail });
+}
+
+export function streamText(item: Item): StreamText | undefined {
+  return textStreams.get(item);
 }
 
 export function emitLiveText(threadId: string, item: Item) {

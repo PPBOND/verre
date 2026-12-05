@@ -82,6 +82,10 @@ impl Sessions {
         self.0.lock().unwrap().get(id).cloned()
     }
 
+    fn forget(&self, id: &str) {
+        self.0.lock().unwrap().remove(id);
+    }
+
     fn insert(&self, thread: Arc<Thread>) -> Arc<Thread> {
         let id = thread.state.lock().unwrap().summary.id.clone();
         let mut threads = self.0.lock().unwrap();
@@ -1172,6 +1176,10 @@ impl Thread {
         attempt: Option<(String, String)>,
     ) -> Result<bool> {
         let _operation = self.operations.lock().await;
+        {
+            let state = self.state.lock().unwrap();
+            self.core().check_thread_visible(&state.summary.id)?;
+        }
         if attempt
             .as_ref()
             .is_some_and(|key| self.state.lock().unwrap().accepted_sends.contains(key))
@@ -1660,6 +1668,74 @@ impl Thread {
         let session = self.attach(None).await?;
         let _guard = registry.enter(&summary.agent_id, true).await?;
         session.rewind_files(user_message_id, dry_run).await
+    }
+
+    pub(crate) async fn purge(self: &Arc<Self>) -> Result<()> {
+        let _operation = self.operations.lock().await;
+        let core = self.core();
+        let (summary, files) = {
+            let state = self.state.lock().unwrap();
+            core.check_thread_visible(&state.summary.id)?;
+            if !state.can_release_idle(Duration::ZERO) {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Finish the active turn before deleting the conversation",
+                ));
+            }
+            let files = state.summary.cwd.as_deref().map_or_else(Vec::new, |cwd| {
+                crate::session_files::created_files(Path::new(cwd), &state.items)
+            });
+            (state.summary.clone(), files)
+        };
+        self.release(false, Some(Duration::ZERO)).await?;
+        let _history = core.history_edits.write().await;
+        let registry = core.registry();
+        let agent = registry.get(&summary.agent_id)?;
+        let _agent = registry.enter(&summary.agent_id, true).await?;
+        agent.delete_conversation(&summary.native_id).await?;
+        let actor = Arc::clone(self);
+        let core = Arc::clone(&core);
+        tokio::task::spawn_blocking(move || {
+            let id = summary.id;
+            let hidden = core.set_thread_deleted(ThreadSetDeletedParams {
+                thread_id: id.clone(),
+                deleted: true,
+                purge: Some(true),
+            });
+            let raw = {
+                let mut generation = actor.raw_generation.lock().unwrap();
+                *generation = u64::MAX;
+                core.home.remove_raw(&id)
+            };
+            let removed = core.store.remove(vec![id.clone()]).map(|changes| {
+                core.publish_history(changes);
+            });
+            core.sessions.forget(&id);
+            let failed = summary.cwd.map_or(0, |cwd| {
+                let protected = std::iter::once(core.home.root())
+                    .chain(
+                        registry
+                            .history_paths
+                            .values()
+                            .flatten()
+                            .map(|path| path.as_path()),
+                    )
+                    .map(crate::files::normalize)
+                    .collect::<Vec<_>>();
+                crate::session_files::recycle_files(Path::new(&cwd), files, &protected)
+            });
+            hidden?;
+            raw?;
+            removed?;
+            if failed > 0 {
+                return Err(internal(format!(
+                    "Conversation deleted. {failed} file(s) could not be moved to the trash"
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(internal)?
     }
 
     pub(crate) fn background_processes(&self) -> usize {

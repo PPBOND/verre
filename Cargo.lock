@@ -5470,6 +5470,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "trash"
+version = "5.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7363f9516b65bd2e855f4e6c3338b1a98efc2773c25349c958908897e1170ded"
+dependencies = [
+ "log",
+ "objc2",
+ "objc2-foundation",
+ "once_cell",
+ "percent-encoding",
+ "scopeguard",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "tray-icon"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5655,7 +5671,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "verre-agent-acp"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "humantime",
  "percent-encoding",
@@ -5670,7 +5686,7 @@ dependencies = [
 
 [[package]]
 name = "verre-agent-api"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "async-trait",
  "libc",
@@ -5686,7 +5702,7 @@ dependencies = [
 
 [[package]]
 name = "verre-agent-claude"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "getrandom 0.3.4",
  "memchr",
@@ -5700,7 +5716,7 @@ dependencies = [
 
 [[package]]
 name = "verre-agent-codex"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "getrandom 0.3.4",
  "serde_json",
@@ -5712,7 +5728,7 @@ dependencies = [
 
 [[package]]
 name = "verre-cli"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "clap",
  "open",
@@ -5726,7 +5742,7 @@ dependencies = [
 
 [[package]]
 name = "verre-core"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "arc-swap",
  "axum",
@@ -5752,6 +5768,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "trash",
  "verre-agent-acp",
  "verre-agent-api",
  "verre-agent-claude",
@@ -5765,7 +5782,7 @@ dependencies = [
 
 [[package]]
 name = "verre-desktop"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "anyhow",
  "auto-launch",
@@ -5792,7 +5809,7 @@ dependencies = [
 
 [[package]]
 name = "verre-proto"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -5801,7 +5818,7 @@ dependencies = [
 
 [[package]]
 name = "verre-store-antigravity"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "rusqlite",
  "serde_json",
@@ -5812,7 +5829,7 @@ dependencies = [
 
 [[package]]
 name = "verre-store-sqlite"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "rusqlite",
 ]

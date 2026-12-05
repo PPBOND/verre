@@ -23,7 +23,7 @@ import {
   SquareTerminalIcon,
   UnplugIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ContentBlock, ThreadSummary } from "~/api/types";
 import { useT } from "~/i18n";
 import { basename, tildePath } from "~/lib/format";
@@ -65,11 +65,17 @@ export function ThreadView({ threadId }: { threadId: string }) {
   const [attempt, setAttempt] = useState(0);
   const agent = useStore((s) => s.agents.find((a) => a.id === (summary?.agentId ?? threadId.split(":")[0])));
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    let active = true;
     setFailure(null);
     actions.retain(threadId);
-    actions.openThread(threadId).catch((error: unknown) => setFailure(error ?? true));
-    return () => actions.release(threadId, true);
+    void actions.openThread(threadId).catch((error: unknown) => {
+      if (active) setFailure(error ?? true);
+    });
+    return () => {
+      active = false;
+      actions.release(threadId, true);
+    };
   }, [threadId, attempt]);
 
   const firstChild = useStore((s) => {

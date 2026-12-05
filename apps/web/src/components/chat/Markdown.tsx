@@ -4,6 +4,7 @@ import { createContext, Fragment, memo, type MouseEvent, type ReactNode, use, us
 import { useT } from "~/i18n";
 import { cn, copyText } from "~/lib/utils";
 import { normalizePathKey } from "~/lib/format";
+import type { StreamText } from "~/state/liveText";
 import { actions, useIsLocalDesktop, useStore } from "~/state/store";
 import { toast } from "~/state/toast";
 import { ContextMenu, MenuItem, MenuSeparator } from "../ui/overlay";
@@ -623,37 +624,80 @@ export const Markdown = memo(function Markdown({ text, className, fileRefs = tru
 
 const STREAM_BLOCK_SIZE = 4096;
 
-export function StreamingMarkdown({ text, source, className }: { text: string; source: object; className?: string }) {
-  const tail = useRef<{ source: object; offset: number; chunks: (ReactNode | null)[] }>(undefined);
-  if (!tail.current || tail.current.source !== source || tail.current.offset > text.length) {
-    tail.current = { source, offset: 0, chunks: [] };
+type StreamBranch = {
+  view: ReactNode;
+  left?: StreamBranch;
+  right?: StreamBranch;
+};
+
+function appendStreamBlock(branch: StreamBranch | undefined, index: number, capacity: number, view: ReactNode): StreamBranch {
+  if (capacity === 1) return { view };
+  const half = capacity / 2;
+  const left = index < half ? appendStreamBlock(branch?.left, index, half, view) : branch?.left;
+  const right = index < half ? branch?.right : appendStreamBlock(branch?.right, index - half, half, view);
+  return { left, right, view: <Fragment>{left?.view}{right?.view}</Fragment> };
+}
+
+type StreamTail = {
+  source: object;
+  offset: number;
+  seen: number;
+  pending: string;
+  parts?: readonly string[];
+  end: number;
+  count: number;
+  roots: StreamBranch[];
+  rendered: ReactNode[];
+};
+
+export function StreamingMarkdown({ text, source, append, className }: {
+  text: string; source: object; append?: StreamText; className?: string;
+}) {
+  const tail = useRef<StreamTail>(undefined);
+  if (!tail.current || tail.current.source !== source || tail.current.seen > text.length) {
+    tail.current = { source, offset: 0, seen: 0, pending: "", end: 0, count: 0, roots: [], rendered: [] };
   }
   const state = tail.current;
-  while (text.length - state.offset > STREAM_BLOCK_SIZE) {
-    let piece = text.slice(state.offset, state.offset + STREAM_BLOCK_SIZE);
+  const nextPart = !append ? -1
+    : state.parts === append.parts ? state.end
+    : state.seen === 0 ? 0
+    : state.seen === append.parts[0]?.length ? 1
+    : -1;
+  const added = append && nextPart >= 0 ? append.parts.slice(nextPart, append.end).join("") : text.slice(state.seen);
+  const pending = state.pending + added;
+  state.parts = append?.parts;
+  state.end = append?.end ?? 0;
+  state.seen = text.length;
+  const before = state.count;
+  let consumed = 0;
+  while (pending.length - consumed > STREAM_BLOCK_SIZE) {
+    let piece = pending.slice(consumed, consumed + STREAM_BLOCK_SIZE);
     if (/[\uD800-\uDBFF]$/.test(piece)) piece = piece.slice(0, -1);
     const tokens = lexMarkdown(piece);
     const prefix = tokens.slice(0, -1).map((token) => token.raw).join("");
     const offset = state.offset;
     const formatted = prefix.length >= STREAM_BLOCK_SIZE / 4 && piece.startsWith(prefix);
     const chunk = formatted ? prefix : piece;
-    let block: ReactNode = formatted
+    const block = formatted
       ? <Markdown key={offset} text={chunk} />
       : <div key={offset} className="whitespace-pre-wrap break-words">{chunk}</div>;
-    // Group completed chunks by powers of two so renders only enumerate the tree roots.
-    let level = 0;
-    while (state.chunks[level]) {
-      block = <Fragment key={offset}>{state.chunks[level]}{block}</Fragment>;
-      state.chunks[level] = null;
-      level++;
-    }
-    state.chunks[level] = block;
+    // Successive trees have capacities 1, 2, 4, and so on. A sealed block keeps its path
+    // within its tree, so appending a block never reparents already rendered text.
+    const level = Math.floor(Math.log2(state.count + 1));
+    const capacity = 2 ** level;
+    state.roots[level] = appendStreamBlock(state.roots[level], state.count - capacity + 1, capacity, block);
+    state.count++;
     state.offset += chunk.length;
+    consumed += chunk.length;
+  }
+  state.pending = pending.slice(consumed);
+  if (state.count !== before) {
+    state.rendered = state.roots.map(({ view }, level) => <Fragment key={level}>{view}</Fragment>);
   }
   return (
     <>
-      {state.chunks.slice().reverse()}
-      <Markdown key="stream-tail" text={text.slice(state.offset)} className={className} />
+      {state.rendered}
+      <Markdown key="stream-tail" text={state.pending} className={className} />
     </>
   );
 }

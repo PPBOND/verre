@@ -392,39 +392,40 @@ pub(crate) fn diffs(raw: &Value) -> Vec<ToolContent> {
         .iter()
         .filter_map(|change| {
             let diff = string(change, "diff");
-            let (old_text, new_text, unified) =
-                match change["kind"]["type"].as_str().or(change["kind"].as_str()) {
-                    Some("add") => (None, diff, None),
-                    Some("delete") => (diff, None, None),
-                    _ if change["oldText"].is_string() || change["newText"].is_string() => {
-                        (string(change, "oldText"), string(change, "newText"), None)
-                    }
-                    _ if diff
-                        .as_ref()
-                        .is_some_and(|text| text.lines().any(|line| line.starts_with("@@ "))) =>
-                    {
-                        (None, None, diff)
-                    }
-                    _ => {
-                        let (mut previous, mut next) = (String::new(), String::new());
-                        for line in diff.as_deref().unwrap_or_default().split_inclusive('\n') {
-                            if let Some(removed) = line.strip_prefix('-') {
-                                previous.push_str(removed);
-                            } else if let Some(added) = line.strip_prefix('+') {
-                                next.push_str(added);
-                            } else {
-                                previous.push_str(line);
-                                next.push_str(line);
-                            }
+            let kind = change["kind"]["type"].as_str().or(change["kind"].as_str());
+            let (old_text, new_text, unified) = match kind {
+                Some("add") => (None, diff, None),
+                Some("delete") => (diff, None, None),
+                _ if change["oldText"].is_string() || change["newText"].is_string() => {
+                    (string(change, "oldText"), string(change, "newText"), None)
+                }
+                _ if diff
+                    .as_ref()
+                    .is_some_and(|text| text.lines().any(|line| line.starts_with("@@ "))) =>
+                {
+                    (None, None, diff)
+                }
+                _ => {
+                    let (mut previous, mut next) = (String::new(), String::new());
+                    for line in diff.as_deref().unwrap_or_default().split_inclusive('\n') {
+                        if let Some(removed) = line.strip_prefix('-') {
+                            previous.push_str(removed);
+                        } else if let Some(added) = line.strip_prefix('+') {
+                            next.push_str(added);
+                        } else {
+                            previous.push_str(line);
+                            next.push_str(line);
                         }
-                        (Some(previous), Some(next), None)
                     }
-                };
+                    (Some(previous), Some(next), None)
+                }
+            };
             Some(ToolContent::Diff {
                 path: display_path(change["path"].as_str()?),
                 old_text,
                 new_text,
                 unified,
+                created: (kind == Some("add")).then_some(true),
             })
         })
         .collect()
