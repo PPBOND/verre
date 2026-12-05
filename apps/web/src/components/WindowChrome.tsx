@@ -90,7 +90,7 @@ const CAPTION_BUTTONS = "pe-[152px]";
 
 /** Padding that keeps a top bar's own controls clear of the traffic lights or caption buttons.
  * `main` is the thread header beside an optional right drawer; `main-full` spans to the window edge. */
-export function useHeaderChromeClass(slot: "sidebar" | "main" | "main-full" | "drawer"): string {
+export function useHeaderChromeClass(slot: "sidebar" | "main" | "main-full" | "drawer", gitDrawer = false): string {
   const { chrome } = getDesktopChrome();
   const collapsed = usePrefs((s) => s.sidebarCollapsed);
   const drawerOpen = useStore((s) => Boolean(s.rightDrawer));
@@ -101,7 +101,8 @@ export function useHeaderChromeClass(slot: "sidebar" | "main" | "main-full" | "d
     return "";
   }
   if (chrome !== "custom" || slot === "sidebar") return "";
-  if (slot === "main" && drawerOpen && desktop) return "";
+  if (slot === "main" && drawerOpen && desktop) return gitDrawer ? "@max-[48rem]/thread:pe-[152px]" : "";
+  if (slot === "drawer" && gitDrawer) return "@min-[48rem]/thread:pe-[152px]";
   return CAPTION_BUTTONS;
 }
 

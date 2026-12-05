@@ -484,6 +484,7 @@ export const en = {
   "changes.refresh": "Refresh",
   "changes.workingTree": "Working tree · {n} files",
   "changes.clean": "Working tree is clean.",
+  "changes.cleanShort": "Clean",
   "changes.cleanEdited": "Clean tree · Edited in this thread",
   "changes.notRepo": "Edited in this thread",
   "changes.notRepoEmpty": "No edited files",

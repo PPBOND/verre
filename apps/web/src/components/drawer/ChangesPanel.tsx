@@ -52,8 +52,8 @@ export function editedFiles(items: Item[]): EditedFile[] {
   return [...files.values()];
 }
 
-export function useEditedFiles(threadId: string, turnId?: string) {
-  const items = useStore((s) => s.open[threadId]?.items);
+export function useEditedFiles(threadId: string | undefined, turnId?: string) {
+  const items = useStore((s) => threadId ? s.open[threadId]?.items : undefined);
   return useMemo(() => editedFiles(turnId ? (items ?? []).filter((item) => item.turnId === turnId) : items ?? []), [items, turnId]);
 }
 

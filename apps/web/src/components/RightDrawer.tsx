@@ -1,5 +1,5 @@
 import { ArrowLeftIcon, CornerDownRightIcon, ExternalLinkIcon, XIcon } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { type CSSProperties, useEffect, useMemo, useState } from "react";
 import { useT } from "~/i18n";
 import { relativeTime } from "~/lib/format";
 import { cn } from "~/lib/utils";
@@ -11,6 +11,7 @@ import { ChildOutcome, callOfChild } from "./chat/ChildOutcome";
 import { Timeline } from "./chat/Timeline";
 import { ChangesPanel } from "./drawer/ChangesPanel";
 import { FilesPanel } from "./drawer/FilesPanel";
+import { GitChangesWorkspace } from "./drawer/GitChangesWorkspace";
 import { PreviewPanel } from "./drawer/PreviewPanel";
 import { SidePanel } from "./drawer/SidePanel";
 import { useMediaQuery, useNow } from "./hooks";
@@ -21,6 +22,7 @@ import { Spinner } from "./ui/primitives";
 import { useHeaderChromeClass, useWindowDragProps } from "./WindowChrome";
 
 const MAX_VIEWPORT_SHARE = 0.72;
+const GIT_DRAWER_SHARE = 0.55;
 const FILE_TREE_WIDTH = 184;
 
 function maxWidth() {
@@ -28,30 +30,45 @@ function maxWidth() {
 }
 
 /** The single right-side inspector slot. Each drawer kind renders its own header and body. */
-export function RightDrawer({ threadId }: { threadId: string }) {
+export function RightDrawer({ threadId, gitCwd, gitOpen }: { threadId: string; gitCwd: string | undefined; gitOpen: boolean }) {
   const drawer = useStore((s) => s.rightDrawer);
   const saved = usePrefs((s) => s.drawerWidth);
   const desktop = useMediaQuery("(min-width: 48rem)");
-  if (!drawer) return null;
+  const [gitMounted, setGitMounted] = useState(false);
+  useEffect(() => { if (gitOpen) setGitMounted(true); }, [gitOpen]);
+  const keepGit = !!gitCwd && (gitMounted || gitOpen);
+  if (!drawer && !keepGit) return null;
 
-  const extraWidth = drawer.kind === "files" && drawer.file ? FILE_TREE_WIDTH : 0;
+  const extraWidth = drawer?.kind === "files" && drawer.file ? FILE_TREE_WIDTH : 0;
+  const size = gitOpen
+    ? { "--git-drawer-width": `min(${saved}px, ${GIT_DRAWER_SHARE * 100}%)` } as CSSProperties
+    : desktop ? { width: saved + extraWidth, maxWidth: `max(${DRAWER_MIN}px, ${MAX_VIEWPORT_SHARE * 100}vw)` } : undefined;
 
   return (
     <>
-      <div className="fixed inset-0 z-40 bg-black/40 md:hidden" aria-hidden onClick={actions.closeDrawer} />
+      {drawer && !gitOpen ? <div className="fixed inset-0 z-40 bg-black/40 md:hidden" aria-hidden onClick={actions.closeDrawer} /> : null}
       <aside
-        data-right-drawer={drawer.kind === "files" && drawer.file ? "preview" : drawer.kind}
-        style={desktop ? { width: saved + extraWidth, maxWidth: `max(${DRAWER_MIN}px, ${MAX_VIEWPORT_SHARE * 100}vw)` } : undefined}
-        className="fixed inset-y-0 right-0 z-40 flex min-h-0 w-[min(100vw,32rem)] animate-drawer-in flex-col border-l bg-background pt-[env(safe-area-inset-top)] shadow-xl md:relative md:inset-auto md:z-auto md:shrink-0 md:pt-0 md:shadow-none"
+        data-right-drawer={drawer?.kind === "files" && drawer.file ? "preview" : drawer?.kind}
+        style={size}
+        className={cn(
+          "min-h-0 min-w-0 flex-col bg-background",
+          !drawer ? "hidden" : gitOpen
+            ? "relative flex shrink-0 @min-[48rem]/thread:w-(--git-drawer-width) @min-[48rem]/thread:border-l @max-[48rem]/thread:h-[42%] @max-[48rem]/thread:border-t"
+            : "fixed inset-y-0 right-0 z-40 flex w-[min(100vw,32rem)] animate-drawer-in border-l pt-[env(safe-area-inset-top)] shadow-xl md:relative md:inset-auto md:z-auto md:shrink-0 md:pt-0 md:shadow-none",
+        )}
       >
-        <PaneResizeHandle
+        {drawer ? <PaneResizeHandle
           side="right"
-          className="-left-0.5 z-10 w-1"
-          resolveWidth={(width) => Math.min(maxWidth(), clampDrawerWidth(width - extraWidth) + extraWidth)}
+          className={gitOpen ? "-left-1 z-10 w-2 @max-[48rem]/thread:hidden!" : "-left-0.5 z-10 w-1"}
+          resolveWidth={(width, containerWidth) => Math.min(
+            gitOpen ? Math.floor(containerWidth * GIT_DRAWER_SHARE) : maxWidth(),
+            clampDrawerWidth(width - extraWidth) + extraWidth,
+          )}
           onResize={(width) => setDrawerWidth(width - extraWidth)}
           onReset={() => setDrawerWidth(480)}
-        />
-        {drawer.kind === "raw" ? (
+        /> : null}
+        {keepGit ? <GitChangesWorkspace key={gitCwd} cwd={gitCwd} active={gitOpen} initialPath={gitOpen && drawer?.kind === "changes" ? drawer.path : undefined} /> : null}
+        {!drawer || gitOpen ? null : drawer.kind === "raw" ? (
           <RawLogPanel threadId={threadId} />
         ) : drawer.kind === "changes" ? (
           <ChangesPanel key={JSON.stringify([threadId, drawer.turnId, drawer.path])} threadId={threadId} turnId={drawer.turnId} path={drawer.path} />

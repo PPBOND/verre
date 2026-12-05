@@ -486,6 +486,7 @@ export const zhHant: Record<MessageKey, string> = {
   "changes.refresh": "重新整理",
   "changes.workingTree": "工作樹 · {n} 個檔案",
   "changes.clean": "工作樹是乾淨的。",
+  "changes.cleanShort": "乾淨",
   "changes.cleanEdited": "工作樹無變更 · 此對話編輯過的檔案",
   "changes.notRepo": "此對話編輯過的檔案",
   "changes.notRepoEmpty": "沒有編輯過的檔案",
