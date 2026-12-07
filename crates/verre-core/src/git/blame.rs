@@ -82,13 +82,16 @@ impl Staged {
             } else {
                 Cow::Owned(format!("{directory}/.gitattributes"))
             };
+            // Git reads an executable `.gitattributes` too, but gix maps only plain files, so both
+            // regular modes enter as plain files. Symbolic links are never followed.
             if let Some(entry) = index.entry_by_path(bstr(&candidate)) {
-                if entry.mode == gix::index::entry::Mode::FILE {
+                use gix::index::entry::Mode;
+                if entry.mode == Mode::FILE || entry.mode == Mode::FILE_EXECUTABLE {
                     staged.attributes.dangerously_push_entry(
                         Default::default(),
                         entry.id,
                         gix::index::entry::Flags::empty(),
-                        entry.mode,
+                        Mode::FILE,
                         bstr(&candidate),
                     );
                 }
