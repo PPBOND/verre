@@ -11,18 +11,28 @@ type Request =
   | { op: "input"; text: string; paste: boolean }
   | { op: "close" };
 
-export async function terminalInvoke(id: number, request: Request): Promise<Frame | null> {
+export type SshHost = { alias: string; detail: string };
+
+async function desktopInvoke(id: number, request: Request | { op: "hosts" }): Promise<unknown> {
   const invoke = window.__TAURI_INTERNALS__?.invoke;
   if (!invoke) throw new Error("SSH terminal requires the Windows desktop app");
-  return await invoke("ssh_terminal", { id, request }) as Frame | null;
+  return await invoke("ssh_terminal", { id, request });
+}
+
+export async function terminalInvoke(id: number, request: Request): Promise<Frame | null> {
+  return await desktopInvoke(id, request) as Frame | null;
+}
+
+export async function sshHosts(): Promise<SshHost[]> {
+  return await desktopInvoke(0, { op: "hosts" }) as SshHost[];
 }
 
 export function SshSurface({ id, background, send, onExit, onError }: {
   id: number;
   background: string;
   send: (id: number, text: string, paste?: boolean) => void;
-  onExit: (code: number) => void;
-  onError: (message: string) => void;
+  onExit: (id: number, code: number) => void;
+  onError: (id: number, message: string) => void;
 }) {
   const t = useT();
   const view = useRef<HTMLDivElement>(null);
@@ -95,12 +105,12 @@ export function SshSurface({ id, background, send, onExit, onError }: {
         }
         if (next.exitCode !== null && !ended) {
           ended = true;
-          onExit(next.exitCode);
+          onExit(id, next.exitCode);
         }
       } catch (error) {
         if (!disposed) {
           ended = true;
-          onError(String(error));
+          onError(id, String(error));
         }
       } finally {
         pending = false;

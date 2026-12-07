@@ -10,8 +10,9 @@ use std::{
     ptr::{null, null_mut},
 };
 
+use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
 use windows_sys::Win32::{
-    Foundation::WAIT_OBJECT_0,
+    Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
     System::{
         Console::{ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON},
         JobObjects::{
@@ -19,9 +20,9 @@ use windows_sys::Win32::{
             TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         },
-        SystemInformation::GetSystemDirectoryW,
+        SystemInformation::{GetSystemDirectoryW, OSVERSIONINFOW},
         Threading::{
-            CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+            CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, GetProcessId,
             InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
             EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST,
             PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_JOB_LIST,
@@ -123,9 +124,28 @@ impl Console {
 
 impl Drop for Console {
     fn drop(&mut self) {
+        let conhost = unclosed_conhost(self.0);
         // The output reader remains live while older Windows versions flush on close.
         unsafe { ClosePseudoConsole(self.0) };
+        if let Some(process) = conhost {
+            unsafe { CloseHandle(process) };
+        }
     }
+}
+
+// Before Windows 11 24H2 (build 26100), ClosePseudoConsole leaves its conhost process handle
+// open, leaking one handle per terminal: https://github.com/microsoft/terminal/issues/17903.
+// Those builds store it as the third field of HPCON (write pipe, ConDrv reference, process).
+fn unclosed_conhost(console: HPCON) -> Option<HANDLE> {
+    let mut version = OSVERSIONINFOW {
+        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    if unsafe { RtlGetVersion(&mut version) } != 0 || version.dwBuildNumber >= 26_100 {
+        return None;
+    }
+    let process = unsafe { *(console as *const HANDLE).add(2) };
+    (unsafe { GetProcessId(process) } != 0).then_some(process)
 }
 
 pub(crate) struct Job(OwnedHandle);
