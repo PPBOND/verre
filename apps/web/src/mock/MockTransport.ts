@@ -36,6 +36,7 @@ import {
   remote as remoteFixture,
   settings as settingsFixture,
 } from "./fixtures";
+import { mockGitBlame, mockGitCommit, mockGitLog } from "./git";
 
 const MOCK_GIT_FILES = [
   { path: "apps/web/src/components/RawLogPanel.tsx", status: "modified", additions: 14, deletions: 3 },
@@ -936,6 +937,14 @@ export class MockTransport implements Transport {
       return { path, oldPath: untracked ? null : path, snapshot, rows, gaps: [], binary, truncated: false, notes: this.reviews.get(snapshot) ?? [] };
     },
     "workspace.gitReviewContext": () => [],
+    "workspace.gitLog": (params) => mockGitLog(params),
+    "workspace.gitCommit": (params) => mockGitCommit(params),
+    "workspace.gitBlame": (params) => {
+      const file = this.handlers["workspace.readFile"]({ cwd: params.cwd, path: params.path }) as Result<"workspace.readFile">;
+      if (file.content.kind !== "text") throw new RpcFailure("bad_request", "Binary files cannot be blamed");
+      const { text } = file.content;
+      return mockGitBlame(params, text.split("\n").length - (text.endsWith("\n") ? 1 : 0));
+    },
     "workspace.saveReview": ({ cwd, path, id, side, oldPath, startLine, endLine, text, snapshot }) => {
       const key = this.reviewKey(cwd, path, side !== "source");
       if (key !== snapshot) throw new RpcFailure("bad_request", "The reviewed snapshot changed");

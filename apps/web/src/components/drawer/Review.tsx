@@ -272,18 +272,22 @@ export function ReviewCode({ text, html, highlight, language, fixed }: {
     : <span className={className}>{text || " "}</span>;
 }
 
-export function ReviewLines({ count, jump, area, className, renderRow }: {
+export function ReviewLines({ count, jump, area, className, renderRow, onRange }: {
   count: number;
   jump?: { index: number; request: number };
   area: React.RefObject<HTMLDivElement | null>;
   className?: string;
   renderRow: (index: number, fixed: boolean) => ReactNode;
+  /** Called with the rendered rows, `first` inclusive and `end` exclusive. */
+  onRange?: (first: number, end: number) => void;
 }) {
   const fixed = count > REVIEW_WINDOW_THRESHOLD;
   const [topRow, setTopRow] = useState(0);
   const [viewportRows, setViewportRows] = useState(21);
   const first = fixed ? Math.max(0, topRow - OVERSCAN) : 0;
   const end = fixed ? Math.min(count, topRow + viewportRows + 1 + OVERSCAN) : count;
+
+  useEffect(() => { onRange?.(first, end); }, [onRange, first, end]);
 
   useEffect(() => {
     const element = area.current;

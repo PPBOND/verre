@@ -1,11 +1,11 @@
-import { ArrowLeftIcon, CodeIcon, CopyIcon, FileIcon, FolderOpenIcon, MessageSquareIcon, RefreshCwIcon, XIcon } from "lucide-react";
+import { ArrowLeftIcon, CodeIcon, CopyIcon, FileIcon, FolderOpenIcon, GitCommitHorizontalIcon, HistoryIcon, MessageSquareIcon, RefreshCwIcon, XIcon } from "lucide-react";
 import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import { client } from "~/api/client";
 import type { WorkspaceFileResult } from "~/api/types";
 import { useT } from "~/i18n";
 import { basename, formatBytes } from "~/lib/format";
 import { cn, copyText } from "~/lib/utils";
-import { actions, useIsLocalDesktop } from "~/state/store";
+import { actions, useIsLocalDesktop, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { splitHighlighted, useHighlighter } from "../chat/highlight";
 import { ReviewMarkdown } from "../chat/Markdown";
@@ -14,6 +14,8 @@ import { Tip } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
 import { Segmented } from "../ui/segmented";
 import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
+import { type Blame, BlameCell, useBlame } from "./GitBlame";
+import { CommitDetail, FileHistory, repoRelativePath } from "./GitHistory";
 import { overlaps, ReviewCode, ReviewControls, ReviewGutter, ReviewLines, REVIEW_WINDOW_THRESHOLD, useReview } from "./Review";
 
 const EXECUTABLE = /\.(?:exe|msi|dll|dmg|appimage|so|dylib|pkg|deb|rpm|iso)$/i;
@@ -26,12 +28,43 @@ function dropTrailingEmpty(lines: string[]) {
   return lines.length > 1 && lines.at(-1) === "" ? lines.slice(0, -1) : lines;
 }
 
-function SourceView({ text, language, line, jump, area, lastLine, review }: {
+/** Where blame is read from, and what to do with it, while the file is shown with blame. */
+type BlameOptions = { cwd: string; path: string; revision: number; truncated: boolean; onOpen: (id: string) => void; onReload: () => void };
+
+/** Lines the way the core counts them: a final line break does not start another line. */
+function coreLineCount(text: string) {
+  let breaks = 0;
+  for (let index = text.indexOf("\n"); index >= 0; index = text.indexOf("\n", index + 1)) breaks += 1;
+  return breaks + (text && !text.endsWith("\n") ? 1 : 0);
+}
+
+function BlameNotice({ blame, options, text }: { blame: Blame; options: BlameOptions; text: string }) {
+  const t = useT();
+  const { lineCount, error } = blame.state;
+  if (error !== null) {
+    return (
+      <div role="alert" className="flex shrink-0 items-center gap-2 border-b bg-destructive/5 px-3 py-1 text-xs text-destructive-foreground">
+        <span className="min-w-0 flex-1 truncate" title={error}>{t("git.blameFailed", { error })}</span>
+        <Button size="xs" variant="ghost" onClick={blame.retry}>{t("common.retry")}</Button>
+      </div>
+    );
+  }
+  if (options.truncated || lineCount === null || lineCount === coreLineCount(text)) return null;
+  return (
+    <div role="status" className="flex shrink-0 items-center gap-2 border-b bg-warning-surface px-3 py-1 text-xs text-warning-foreground">
+      <span className="min-w-0 flex-1">{t("git.blameChanged")}</span>
+      <Button size="xs" variant="ghost" onClick={options.onReload}>{t("git.reload")}</Button>
+    </div>
+  );
+}
+
+function SourceView({ text, language, line, jump, area, lastLine, review, blameOptions }: {
   text: string; language: string | undefined; line?: number;
   jump?: { index: number; request: number }; area: RefObject<HTMLDivElement | null>;
-  lastLine: number; review: ReturnType<typeof useReview>;
+  lastLine: number; review: ReturnType<typeof useReview>; blameOptions?: BlameOptions;
 }) {
   const highlight = useHighlighter();
+  const blame = useBlame({ cwd: blameOptions?.cwd ?? "", path: blameOptions?.path ?? "", revision: blameOptions?.revision ?? 0, enabled: !!blameOptions });
   const plain = useMemo(() => dropTrailingEmpty(text.split(/\r?\n/)), [text]);
   const html = useMemo(() => {
     if (!highlight || !language || text.length > HIGHLIGHT_LIMIT || plain.length > REVIEW_WINDOW_THRESHOLD) return null;
@@ -42,30 +75,36 @@ function SourceView({ text, language, line, jump, area, lastLine, review }: {
 
   const gutter = `${String(plain.length).length + 1}ch`;
   return (
-    <ReviewLines
-      area={area}
-      count={plain.length}
-      jump={jump}
-      className="file-preview-scrollbar flex-1"
-      renderRow={(index, fixed) => {
-        const number = index + 1;
-        const target = number === line || overlaps(review.active, "source", number);
-        return (
-          <div className={cn("flex border-l-2 border-transparent", target && "border-info bg-info/15")}>
-            {number <= lastLine ? <ReviewGutter review={review} side="source" line={number} width={gutter} /> : (
-              <span style={{ width: gutter }} className="box-content shrink-0 select-none px-2 text-end text-muted-foreground/60">{number}</span>
-            )}
-            <ReviewCode text={plain[index] ?? ""} html={html?.[index]} highlight={highlight} language={language} fixed={fixed} />
-          </div>
-        );
-      }}
-    />
+    <>
+      {blameOptions ? <BlameNotice blame={blame} options={blameOptions} text={text} /> : null}
+      <ReviewLines
+        area={area}
+        count={plain.length}
+        jump={jump}
+        className="file-preview-scrollbar flex-1"
+        onRange={blame.setRange}
+        renderRow={(index, fixed) => {
+          const number = index + 1;
+          const target = number === line || overlaps(review.active, "source", number);
+          return (
+            <div className={cn("flex border-l-2 border-transparent", target && "border-info bg-info/15")}>
+              {blameOptions ? <BlameCell blame={blame} index={index} onOpen={blameOptions.onOpen} /> : null}
+              {number <= lastLine ? <ReviewGutter review={review} side="source" line={number} width={gutter} /> : (
+                <span style={{ width: gutter }} className="box-content shrink-0 select-none px-2 text-end text-muted-foreground/60">{number}</span>
+              )}
+              <ReviewCode text={plain[index] ?? ""} html={html?.[index]} highlight={highlight} language={language} fixed={fixed} />
+            </div>
+          );
+        }}
+      />
+    </>
   );
 }
 
-function WorkspaceText({ result, cwd, path, line, language, mode, toSource }: {
+function WorkspaceText({ result, cwd, path, line, language, mode, toSource, blame }: {
   result: WorkspaceFileResult & { content: Extract<WorkspaceFileResult["content"], { kind: "text" }> };
   cwd: string; path: string; line?: number; language?: string; mode: "preview" | "source"; toSource: () => void;
+  blame?: BlameOptions;
 }) {
   const t = useT();
   const { content, review: info } = result;
@@ -167,7 +206,7 @@ function WorkspaceText({ result, cwd, path, line, language, mode, toSource }: {
       ) : null}
       {!markdown ? (
         <SourceView text={content.text} language={language} line={noteJump ? noteJump.index + 1 : line}
-          jump={noteJump ?? lineJump} area={review.area} lastLine={info?.lastLine ?? 0} review={review} />
+          jump={noteJump ?? lineJump} area={review.area} lastLine={info?.lastLine ?? 0} review={review} blameOptions={blame} />
       ) : null}
       {content.truncated ? (
         <p className="shrink-0 border-t bg-background/95 px-4 py-1.5 text-xs text-muted-foreground">{t("preview.truncated")}</p>
@@ -185,6 +224,10 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
   const [state, setState] = useState<LoadState>({ loading: true });
   const [attempt, setAttempt] = useState(0);
   const [mode, setMode] = useState<"preview" | "source">("preview");
+  const [blameOn, setBlameOn] = useState(false);
+  const [history, setHistory] = useState(false);
+  const [commit, setCommit] = useState<string | null>(null);
+  const gitStatus = useStore((s) => (cwd ? s.gitStatus[cwd] : undefined));
 
   useEffect(() => {
     let cancelled = false;
@@ -210,6 +253,26 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
     if (isMarkdown && line) setMode("source");
   }, [isMarkdown, line]);
 
+  const loaded = !!result;
+  useEffect(() => {
+    if (loaded && cwd && !useStore.getState().gitStatus[cwd]) void actions.refreshGitStatus(cwd);
+  }, [loaded, cwd]);
+  const repoPath = result && gitStatus?.isRepo && gitStatus.root ? repoRelativePath(gitStatus.root, cwd, result.resolvedPath) : null;
+  const blame = blameOn && repoPath && content?.kind === "text" ? {
+    cwd, path: repoPath, revision: attempt, truncated: content.truncated,
+    onOpen: setCommit, onReload: () => setAttempt((n) => n + 1),
+  } : undefined;
+  const toggleBlame = () => {
+    setBlameOn(!blameOn);
+    setHistory(false);
+    setCommit(null);
+    if (!blameOn && isMarkdown) setMode("source");
+  };
+  const toggleHistory = () => {
+    setHistory(!history);
+    setCommit(null);
+  };
+
   return (
     <>
       <div {...drag} className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b ps-4 pe-2", chromeClass)}>
@@ -223,7 +286,21 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
         </span>
         {result ? <span className={cn("shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-2xs tabular-nums text-muted-foreground max-sm:hidden", wideAction)}>{formatBytes(result.sizeBytes)}</span> : null}
         <span className="flex-1" />
-        {isMarkdown ? (
+        {repoPath ? (
+          <Tip label={t("git.fileHistory")}>
+            <Button size="icon-sm" variant="ghost" aria-label={t("git.fileHistory")} aria-pressed={history} data-pressed={history ? "" : undefined} onClick={toggleHistory}>
+              <HistoryIcon />
+            </Button>
+          </Tip>
+        ) : null}
+        {repoPath && content?.kind === "text" ? (
+          <Tip label={t("git.blame")}>
+            <Button size="icon-sm" variant="ghost" aria-label={t("git.blame")} aria-pressed={!!blame} data-pressed={blame ? "" : undefined} onClick={toggleBlame}>
+              <GitCommitHorizontalIcon />
+            </Button>
+          </Tip>
+        ) : null}
+        {isMarkdown && !history ? (
           <Segmented
             value={mode}
             onChange={setMode}
@@ -260,7 +337,13 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
           </Button>
         </Tip>
       </div>
-      <div className={cn("min-h-0 flex-1", content?.kind === "text" ? "flex flex-col" : "file-preview-scrollbar overflow-auto")}>
+      {commit ? <CommitDetail cwd={cwd} id={commit} onSelect={setCommit} onBack={() => setCommit(null)} /> : null}
+      {history && repoPath ? (
+        <div className={cn("flex min-h-0 flex-1 flex-col", commit && "hidden")}>
+          <FileHistory cwd={cwd} path={repoPath} revision={attempt} selected={commit} onSelect={setCommit} />
+        </div>
+      ) : null}
+      <div className={cn("min-h-0 flex-1", content?.kind === "text" ? "flex flex-col" : "file-preview-scrollbar overflow-auto", (commit || (history && repoPath)) && "hidden")}>
         {state.loading ? (
           <div className="flex justify-center py-10">
             <Spinner className="text-muted-foreground" />
@@ -276,7 +359,7 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
           </div>
         ) : result && content?.kind === "text" ? (
           <WorkspaceText key={content.kind + (result.review?.snapshot ?? "")} result={{ ...result, content }} cwd={cwd} path={path}
-            line={line} language={language} mode={isMarkdown ? mode : "source"} toSource={() => setMode("source")} />
+            line={line} language={language} mode={isMarkdown ? mode : "source"} toSource={() => setMode("source")} blame={blame} />
         ) : content?.kind === "image" ? (
           <div className="flex min-h-full items-center justify-center p-4">
             <img
