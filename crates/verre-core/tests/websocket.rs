@@ -780,6 +780,49 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
             .await["error"]["code"],
         "bad_request"
     );
+    let repo = cwd.join("repo");
+    fs::create_dir(&repo).unwrap();
+    fs::write(repo.join("tracked.txt"), "one\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &["commit", "-q", "-m", "add"],
+    ] {
+        let status = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=Verre Test",
+                "-c",
+                "user.email=test@verre.invalid",
+            ])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let blame = |path: &str| json!({"cwd": repo, "path": path, "startLine": 1, "endLine": 1});
+    assert_eq!(
+        remote
+            .call("workspace.gitBlame", blame("tracked.txt"))
+            .await["lineCount"],
+        1
+    );
+    let mut refused = vec![".git/config", "../file.rs"];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".git", repo.join("meta")).unwrap();
+        refused.push("meta/config");
+    }
+    for path in refused {
+        assert_eq!(
+            remote.request("workspace.gitBlame", blame(path)).await["error"]["code"],
+            "bad_request",
+            "{path}"
+        );
+    }
+    fs::remove_dir_all(&repo).unwrap();
     let save = json!({"cwd": cwd, "path": "./file.rs", "side": "source", "startLine": 1, "endLine": 1,
         "snapshot": file["review"]["snapshot"], "id": "00000000000000000000000000000001", "text": "Check this line"});
     let note = remote.call("workspace.saveReview", save.clone()).await;

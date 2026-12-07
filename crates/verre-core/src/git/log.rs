@@ -5,7 +5,7 @@
 //! commit and parents, and lays out graph lanes as rows arrive. Pages read the kept rows, so
 //! paging never walks from HEAD again.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
 
 use gix::{
     bstr::ByteSlice,
@@ -21,6 +21,9 @@ use super::{graph::Layout, summary};
 use crate::internal;
 
 pub(super) const PAGE_LIMIT: usize = 500;
+/// Graph lanes drawn per request, and the default.
+pub(super) const LANE_LIMIT: u16 = 64;
+pub(super) const LANES: u16 = 32;
 /// Rows kept per walk, about 50 bytes each; longer histories end with `truncated`.
 const ROW_LIMIT: usize = 250_000;
 /// Rows a single request may add, so a far jump cannot hold a worker for long.
@@ -210,6 +213,7 @@ impl Walk {
         repo: &gix::Repository,
         start: usize,
         count: usize,
+        lanes: Range<usize>,
     ) -> Result<GitLogResult> {
         self.extend(start.saturating_add(count))?;
         let end = start.saturating_add(count).min(self.ids.len());
@@ -221,7 +225,7 @@ impl Walk {
         }
         let graph = self
             .layout
-            .rows(start, end, |row| (&self.ids[row], self.parents_of(row)));
+            .rows(start, end, lanes, |row| (&self.ids[row], self.parents_of(row)));
         Ok(GitLogResult {
             snapshot: self.snapshot.clone(),
             start: start as u32,

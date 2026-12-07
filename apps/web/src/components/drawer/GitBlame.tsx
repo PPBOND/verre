@@ -22,17 +22,23 @@ function day(seconds: number) {
 type BlameState = {
   key: string; snapshot: string | null; blocks: Map<number, (GitBlameRange | undefined)[]>;
   commits: Map<string, GitCommitSummary>; lineCount: number | null; error: string | null;
+  /** The core blamed another version of the file than the text on screen. */
+  stale: boolean;
 };
 
-const emptyBlame = (key: string): BlameState => ({ key, snapshot: null, blocks: new Map(), commits: new Map(), lineCount: null, error: null });
+const emptyBlame = (key: string): BlameState => ({ key, snapshot: null, blocks: new Map(), commits: new Map(), lineCount: null, error: null, stale: false });
 
 /**
  * Blame for the lines on screen of a work tree file. Blocks are cached under the snapshot the core
  * returns (HEAD plus the file's bytes); a new snapshot drops the old blocks, and replies for another
- * file or an earlier reload are ignored.
+ * file or an earlier reload are ignored. `fileSnapshot` names the text on screen: a reply for other
+ * bytes is not shown and stops further requests until the text is reloaded, so attributions never
+ * land on lines they were not computed for.
  */
-export function useBlame({ cwd, path, revision, enabled }: { cwd: string; path: string; revision: number; enabled: boolean }) {
-  const key = JSON.stringify([cwd, path, revision, enabled]);
+export function useBlame({ cwd, path, revision, fileSnapshot, enabled }: {
+  cwd: string; path: string; revision: number; fileSnapshot: string | null; enabled: boolean;
+}) {
+  const key = JSON.stringify([cwd, path, revision, fileSnapshot, enabled]);
   const [stored, setState] = useState(() => emptyBlame(key));
   const state = stored.key === key ? stored : emptyBlame(key);
   const [range, setRangeState] = useState<[number, number]>([0, BLOCK]);
@@ -51,6 +57,9 @@ export function useBlame({ cwd, path, revision, enabled }: { cwd: string; path: 
       .then((result) => setState((previous) => {
         if (current.current !== key) return previous;
         const base = previous.key === key ? previous : emptyBlame(key);
+        if (fileSnapshot !== null && result.fileSnapshot !== undefined && result.fileSnapshot !== fileSnapshot) {
+          return { ...base, stale: true };
+        }
         const same = base.snapshot === null || base.snapshot === result.snapshot;
         const blocks = same ? new Map(base.blocks) : new Map<number, (GitBlameRange | undefined)[]>();
         for (let block = firstBlock; block <= lastBlock; block += 1) blocks.set(block, new Array(BLOCK));
@@ -63,17 +72,17 @@ export function useBlame({ cwd, path, revision, enabled }: { cwd: string; path: 
         evictFarthest(blocks, center.current, KEEP_BLOCKS);
         const commits = same && base.commits.size < 4096 ? new Map(base.commits) : new Map<string, GitCommitSummary>();
         for (const commit of result.commits) commits.set(commit.id, commit);
-        return { key, snapshot: result.snapshot, blocks, commits, lineCount: result.lineCount, error: null };
+        return { key, snapshot: result.snapshot, blocks, commits, lineCount: result.lineCount, error: null, stale: false };
       }))
       .catch((error: unknown) => setState((previous) => {
         if (current.current !== key) return previous;
         return { ...(previous.key === key ? previous : emptyBlame(key)), error: errorMessage(error) };
       }))
       .finally(() => { for (const tag of tags) inflight.current.delete(tag); });
-  }, [cwd, path, key]);
+  }, [cwd, path, key, fileSnapshot]);
 
   useEffect(() => {
-    if (!enabled || state.error) return;
+    if (!enabled || state.error || state.stale) return;
     const [first, end] = range;
     const lastLine = state.lineCount === null ? end : Math.min(end, state.lineCount);
     let run: number | null = null;

@@ -59,6 +59,26 @@ function build(): MockCommit[] {
       files: [{ path, status: index === 0 ? "added" : "modified", additions: (index * 7) % 40 + 1, deletions: (index * 3) % 12, oldPath: null }],
     });
   }
+  // Newest: 24 branches cut from the same commit and merged one by one, wider than the graph shows.
+  const base = main!;
+  const sides: string[] = [];
+  for (let branch = 0; branch < 24; branch += 1) {
+    const sideId = id(total + branch);
+    sides.push(sideId);
+    chronological.push({
+      id: sideId, parents: [base], subject: `Try layout variant ${branch + 1}`, authorName: AUTHORS[branch % AUTHORS.length]![0],
+      authorEmail: AUTHORS[branch % AUTHORS.length]![1], authorTime: 0, refs: [], files: [],
+    });
+  }
+  for (const [branch, side] of sides.entries()) {
+    const mergeId = id(total + 24 + branch);
+    chronological.push({
+      id: mergeId, parents: [main!, side], subject: `Merge layout variant ${branch + 1}`, authorName: AUTHORS[0][0],
+      authorEmail: AUTHORS[0][1], authorTime: 0, refs: [], files: [],
+    });
+    main = mergeId;
+  }
+  chronological.forEach((commit, index) => { commit.authorTime = now - (chronological.length - index) * 5400; });
   const newest = chronological.reverse();
   newest[0]!.refs = [{ name: "main", kind: "branch", current: true }, { name: "origin/main", kind: "remote", current: false }];
   newest[30]!.refs = [{ name: "v0.5.16", kind: "tag", current: false }];
@@ -130,9 +150,13 @@ export function mockGitLog(params: GitLogParams): GitLogResult {
     return { snapshot: "mock", start: params.start, commits: rows, graph: [], loaded: touching.length, complete: true, truncated: false };
   }
   const end = Math.min(commits.length, params.start + count);
+  const first = params.laneStart ?? 0;
+  const last = first + Math.min(params.laneCount ?? 32, 64);
+  const crosses = (line: GitGraphLine) => Math.max(line.from, line.to) >= first && Math.min(line.from, line.to) < last;
   return {
     snapshot: `mock-${params.scope ?? "head"}`, start: params.start,
-    commits: commits.slice(params.start, end).map(summary), graph: graph.slice(params.start, end),
+    commits: commits.slice(params.start, end).map(summary),
+    graph: graph.slice(params.start, end).map((row) => ({ ...row, lines: row.lines.filter(crosses) })),
     loaded: commits.length, complete: true, truncated: false,
   };
 }
@@ -151,7 +175,7 @@ export function mockGitCommit(params: GitCommitParams): GitCommitResult {
 }
 
 /** Blame for a mock file of `lineCount` lines: runs of lines from older commits, lines 3–5 not committed. */
-export function mockGitBlame(params: GitBlameParams, lineCount: number): GitBlameResult {
+export function mockGitBlame(params: GitBlameParams, lineCount: number, fileSnapshot?: string): GitBlameResult {
   const { commits } = repository();
   const first = Math.max(1, params.startLine);
   const last = Math.min(lineCount, params.endLine, first + 1999);
@@ -168,5 +192,5 @@ export function mockGitBlame(params: GitBlameParams, lineCount: number): GitBlam
     }
     ranges.push(commit ? { startLine: line, lineCount: 1, commit: commit.id, sourceLine: line } : { startLine: line, lineCount: 1, sourceLine: line });
   }
-  return { path: params.path, snapshot: "mock", lineCount, ranges, commits: [...used.values()] };
+  return { path: params.path, snapshot: "mock", fileSnapshot, lineCount, ranges, commits: [...used.values()] };
 }

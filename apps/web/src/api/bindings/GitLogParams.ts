@@ -18,4 +18,13 @@ start: number,
 /**
  * Rows wanted from `start`, capped at 500.
  */
-count: number, };
+count: number, 
+/**
+ * First graph lane the client shows. Default 0.
+ */
+laneStart?: number, 
+/**
+ * Graph lanes the client shows from `lane_start`, capped at 64; lines that miss them are left
+ * out of `graph`, so a wide graph costs what is on screen. Default 32.
+ */
+laneCount?: number, };

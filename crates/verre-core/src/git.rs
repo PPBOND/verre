@@ -20,13 +20,15 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
     },
     time::{Duration, Instant},
 };
 
 use gix::{
     bstr::{BStr, ByteSlice},
+    config::tree::Core,
+    filter::plumbing::eol::AutoCrlf,
     ObjectId,
 };
 use verre_agent_api::Result;
@@ -119,6 +121,60 @@ fn open_options() -> gix::open::Options {
             git: true,
         },
     })
+}
+
+/// `core.autocrlf` from Git's system configuration, where Git for Windows sets it. Repositories open
+/// without system configuration because finding it through gitoxide runs git on Windows, so the
+/// file is located from the installation on `PATH` and read directly, once per process.
+fn system_auto_crlf() -> AutoCrlf {
+    static VALUE: OnceLock<AutoCrlf> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        system_config()
+            .and_then(|path| {
+                gix::config::File::from_path_no_includes(path, gix::config::Source::System).ok()
+            })
+            .and_then(|file| file.string("core.autocrlf"))
+            .and_then(|value| {
+                Core::AUTO_CRLF
+                    .try_into_autocrlf(value.as_bstr())
+                    .ok()
+            })
+            .unwrap_or_default()
+    })
+}
+
+fn system_config() -> Option<PathBuf> {
+    if std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some_and(|value| !value.is_empty()) {
+        return None;
+    }
+    if let Some(path) = std::env::var_os("GIT_CONFIG_SYSTEM") {
+        return Some(PathBuf::from(path));
+    }
+    if !cfg!(windows) {
+        return Some(PathBuf::from("/etc/gitconfig")).filter(|path| path.is_file());
+    }
+    // Git for Windows keeps it in `etc/gitconfig` of its installation, two levels above
+    // `cmd/git.exe` or three above `mingw64/bin/git.exe`.
+    let installations = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|dir| dir.join("git.exe").is_file())
+        .chain(
+            ["ProgramW6432", "ProgramFiles", "LOCALAPPDATA"]
+                .iter()
+                .filter_map(std::env::var_os)
+                .map(|base| PathBuf::from(base).join("Git").join("cmd")),
+        );
+    for dir in installations {
+        for root in dir.ancestors().skip(1).take(3) {
+            let path = root.join("etc").join("gitconfig");
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 /// A repository path from the client, checked like the other work tree requests.
@@ -262,8 +318,11 @@ impl Caches {
                     |walk| walk.snapshot == snapshot,
                     || log::Walk::new(&repo.repo, scope, snapshot.clone()),
                 )?;
+                let lane_start = usize::from(params.lane_start.unwrap_or(0));
+                let lane_count = params.lane_count.unwrap_or(log::LANES).min(log::LANE_LIMIT);
+                let lanes = lane_start..lane_start + usize::from(lane_count);
                 let mut walk = lock(&walk);
-                walk.page(&repo.repo, start, count)
+                walk.page(&repo.repo, start, count, lanes)
             }
         }
     }

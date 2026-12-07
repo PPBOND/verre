@@ -232,13 +232,7 @@ impl Repository {
 
     pub(crate) async fn diff(mut self, rel_path: &str) -> Result<GitDiffResult> {
         let path = relative_path(rel_path)?;
-        let full_path = contained_path(&self.root, &path)?;
-        if full_path
-            .strip_prefix(&self.root)
-            .is_ok_and(has_git_component)
-        {
-            return Err(bad_request("Git metadata is outside the work tree files"));
-        }
+        let full_path = work_tree_file(&self.root, &path)?;
         let path = path
             .iter()
             .map(|part| part.to_string_lossy())
@@ -808,7 +802,23 @@ fn apply_stats(files: &mut [GitFileChange], data: &[u8]) {
     }
 }
 
-pub(crate) fn has_git_component(path: &Path) -> bool {
+/// Where `path` (relative to the work tree `root`) really is, refused when links lead outside the
+/// work tree or into Git metadata.
+pub(crate) fn work_tree_file(root: &Path, path: &Path) -> Result<PathBuf> {
+    let full_path = contained_path(root, path)?;
+    if full_path.strip_prefix(root).is_ok_and(has_git_component) {
+        return Err(bad_request("Git metadata is outside the work tree files"));
+    }
+    Ok(full_path)
+}
+
+/// The `review.snapshot` that `read_file` reports for a text file holding `data`.
+pub(crate) fn text_snapshot(data: &[u8]) -> Option<String> {
+    let data = &data[..data.len().min(TEXT_LIMIT + 1)];
+    review::file_snapshot(&text_preview(data, "")).map(|review| review.snapshot)
+}
+
+fn has_git_component(path: &Path) -> bool {
     path.iter().any(|part| part.eq_ignore_ascii_case(".git"))
 }
 
@@ -834,7 +844,7 @@ pub(crate) fn relative_path(path: &str) -> Result<PathBuf> {
         .collect())
 }
 
-pub(crate) fn contained_path(root: &Path, path: &Path) -> Result<PathBuf> {
+fn contained_path(root: &Path, path: &Path) -> Result<PathBuf> {
     let target = root.join(path);
     let mut existing = target.as_path();
     loop {

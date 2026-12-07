@@ -22,7 +22,7 @@ function GitHistoryView({ cwd, status, revision, visible, sideVisible }: {
   const t = useT();
   const [scope, setScope] = useState<GitLogScope>("head");
   const [selected, setSelected] = useState<string | null>(null);
-  const log = useGitLog({ cwd, scope, revision });
+  const log = useGitLog({ cwd, scope, revision, graph: true });
   const { revalidate } = log;
   const seenStatus = useRef(status);
 

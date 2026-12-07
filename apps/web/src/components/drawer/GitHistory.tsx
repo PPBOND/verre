@@ -1,4 +1,4 @@
-import { ArrowLeftIcon, CopyIcon, HistoryIcon, RefreshCwIcon } from "lucide-react";
+import { ArrowLeftIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon, HistoryIcon, RefreshCwIcon } from "lucide-react";
 import { type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { client } from "~/api/client";
 import type { GitCommitResult, GitCommitSummary, GitGraphRow, GitLogScope, GitRefLabel } from "~/api/types";
@@ -16,10 +16,27 @@ const KEEP_PAGES = 30;
 const ROW_HEIGHT = 28;
 const OVERSCAN = 12;
 const LANE_WIDTH = 12;
+/** Graph lanes shown at once; wider graphs scroll sideways a window at a time. */
 const MAX_LANES = 14;
+const MIN_LANES = 4;
 const GRAPH_COLORS = ["#3b82f6", "#f59e0b", "#10b981", "#ec4899", "#8b5cf6", "#06b6d4", "#ef4444", "#84cc16"];
 
-type Page = { commits: GitCommitSummary[]; graph: GitGraphRow[]; full: boolean; stamp: number };
+/** `lanes` are the graph lanes the page's lines were drawn for. */
+type Page = { commits: GitCommitSummary[]; graph: GitGraphRow[]; full: boolean; stamp: number; lanes: LaneWindow };
+/** Graph lanes; a `count` of 0 asks for no graph lines. */
+export type LaneWindow = { start: number; count: number };
+/** The core draws at most this many lanes per request. */
+const LANE_REQUEST = 64;
+
+/** Lanes to ask for: the shown ones plus a window's width on each side, so stepping sideways rarely refetches. */
+function laneRequest(shown: LaneWindow): LaneWindow {
+  if (!shown.count) return shown;
+  const start = Math.max(0, shown.start - shown.count);
+  return { start, count: Math.min(LANE_REQUEST, shown.start + shown.count * 2 - start) };
+}
+
+const covers = (drawn: LaneWindow, shown: LaneWindow) =>
+  drawn.start <= shown.start && shown.start + shown.count <= drawn.start + drawn.count;
 type LogState = {
   key: string; snapshot: string | null; pages: Map<number, Page>; loaded: number;
   complete: boolean; truncated: boolean; started: boolean; error: string | null; stamp: number;
@@ -40,7 +57,11 @@ export function evictFarthest<T>(pages: Map<number, T>, center: number, keep: nu
  * Pages of repository or file history, fetched only for the rows on screen. Rows from an older
  * snapshot, folder, file or scope are dropped; replies to requests made for those are ignored.
  */
-export function useGitLog({ cwd, path, scope, revision }: { cwd: string; path?: string; scope?: GitLogScope; revision: number }) {
+export function useGitLog({ cwd, path, scope, revision, graph = false }: {
+  cwd: string; path?: string; scope?: GitLogScope; revision: number;
+  /** Rows come with graph lines; nothing is fetched until the list reports the lanes it shows. */
+  graph?: boolean;
+}) {
   const key = JSON.stringify([cwd, path ?? null, scope ?? null, revision]);
   const [stored, setState] = useState(() => emptyLog(key));
   const state = stored.key === key ? stored : emptyLog(key);
@@ -50,18 +71,22 @@ export function useGitLog({ cwd, path, scope, revision }: { cwd: string; path?: 
   const center = useRef(0);
   center.current = Math.floor((range[0] + range[1]) / 2 / PAGE);
   const inflight = useRef(new Set<string>());
+  const [lanes, setLaneState] = useState<LaneWindow>({ start: 0, count: 0 });
 
-  const fetchPage = useCallback((index: number, stamp: number) => {
-    const tag = `${key}\n${index}\n${stamp}`;
+  const fetchPage = useCallback((index: number, stamp: number, wanted: LaneWindow) => {
+    const tag = `${key}\n${index}\n${stamp}\n${wanted.start}\n${wanted.count}`;
     if (inflight.current.has(tag)) return;
     inflight.current.add(tag);
+    const graphLanes = wanted.count ? { laneStart: wanted.start, laneCount: wanted.count } : {};
     client()
-      .request("workspace.gitLog", { cwd, path, scope, start: index * PAGE, count: PAGE })
+      .request("workspace.gitLog", { cwd, path, scope, start: index * PAGE, count: PAGE, ...graphLanes })
       .then((result) => setState((previous) => {
         if (current.current !== key) return previous;
         const base = previous.key === key ? previous : emptyLog(key);
         const pages = base.snapshot === null || base.snapshot === result.snapshot ? new Map(base.pages) : new Map<number, Page>();
-        pages.set(index, { commits: result.commits, graph: result.graph, full: result.commits.length >= PAGE || result.complete, stamp });
+        pages.set(index, {
+          commits: result.commits, graph: result.graph, full: result.commits.length >= PAGE || result.complete, stamp, lanes: wanted,
+        });
         evictFarthest(pages, center.current, KEEP_PAGES);
         return {
           ...base, snapshot: result.snapshot, pages, loaded: result.loaded, complete: result.complete,
@@ -77,7 +102,7 @@ export function useGitLog({ cwd, path, scope, revision }: { cwd: string; path?: 
   }, [cwd, path, scope, key]);
 
   useEffect(() => {
-    if (state.error) return;
+    if (state.error || (graph && !lanes.count)) return;
     const [first, end] = range;
     const wanted = new Set<number>();
     const last = Math.max(first + 1, state.complete ? Math.min(end, state.loaded) : end);
@@ -85,11 +110,15 @@ export function useGitLog({ cwd, path, scope, revision }: { cwd: string; path?: 
     if (!state.complete && end + PAGE / 2 >= state.loaded) wanted.add(Math.floor(state.loaded / PAGE));
     for (const page of wanted) {
       const have = state.pages.get(page);
-      if (have?.full && have.stamp === state.stamp) continue;
+      if (have?.full && have.stamp === state.stamp && covers(have.lanes, lanes)) continue;
       if (state.started && state.complete && page * PAGE >= state.loaded) continue;
-      fetchPage(page, state.stamp);
+      fetchPage(page, state.stamp, laneRequest(lanes));
     }
-  }, [range, state, fetchPage]);
+  }, [range, state, lanes, graph, fetchPage]);
+
+  const setLanes = useCallback((start: number, count: number) => {
+    setLaneState((previous) => previous.start === start && previous.count === count ? previous : { start, count });
+  }, []);
 
   const setRange = useCallback((first: number, end: number) => {
     setRangeState((previous) => previous[0] === first && previous[1] === end ? previous : [first, end]);
@@ -101,16 +130,20 @@ export function useGitLog({ cwd, path, scope, revision }: { cwd: string; path?: 
     const page = state.pages.get(Math.floor(index / PAGE));
     const offset = index % PAGE;
     const commit = page?.commits[offset];
-    return commit ? { commit, graph: page.graph[offset] } : undefined;
+    if (!commit) return undefined;
+    // Lines drawn for other lanes are kept until the page is fetched again, but not drawn.
+    return { commit, graph: page.graph[offset], current: covers(page.lanes, lanes) };
   };
   const count = state.complete ? state.loaded : state.loaded + 1;
-  return { key, state, count, row, setRange, retry, revalidate };
+  return { key, state, count, row, setRange, retry, revalidate, lanes, setLanes };
 }
 
 export type GitLog = ReturnType<typeof useGitLog>;
 
-function graphPath(line: GitGraphLine) {
-  const x = (lane: number) => lane * LANE_WIDTH + LANE_WIDTH / 2 + 2;
+const laneX = (lane: number, first: number) => (lane - first) * LANE_WIDTH + LANE_WIDTH / 2 + 2;
+
+function graphPath(line: GitGraphLine, first: number) {
+  const x = (lane: number) => laneX(lane, first);
   const middle = ROW_HEIGHT / 2;
   const from = x(line.from);
   const to = x(line.to);
@@ -125,18 +158,46 @@ function graphPath(line: GitGraphLine) {
 
 const graphColor = (index: number) => GRAPH_COLORS[index % GRAPH_COLORS.length];
 
-function GraphCell({ row, lanes, merge }: { row: GitGraphRow | undefined; lanes: number; merge: boolean }) {
+/**
+ * One row of the graph for lanes `first` to `first + lanes`. A node outside them is shown as an
+ * arrow at that edge, so every commit stays visible while the lanes scroll.
+ */
+function GraphCell({ row, first, lanes, merge }: { row: GitGraphRow | undefined; first: number; lanes: number; merge: boolean }) {
   const width = lanes * LANE_WIDTH + 4;
   if (!row) return <span aria-hidden style={{ width }} className="shrink-0" />;
   const color = graphColor(row.color);
+  const middle = ROW_HEIGHT / 2;
+  const before = row.lane < first;
+  const after = row.lane >= first + lanes;
   return (
-    <svg aria-hidden width={width} height={ROW_HEIGHT} className="shrink-0 overflow-hidden" data-git-graph>
+    <svg aria-hidden width={width} height={ROW_HEIGHT} className="shrink-0 overflow-hidden" data-git-graph data-git-lane={row.lane}>
       {row.lines.map((line, index) => (
-        <path key={index} d={graphPath(line)} stroke={graphColor(line.color)} strokeWidth={1.6} fill="none" strokeLinecap="round" />
+        <path key={index} d={graphPath(line, first)} stroke={graphColor(line.color)} strokeWidth={1.6} fill="none" strokeLinecap="round" />
       ))}
-      <circle cx={row.lane * LANE_WIDTH + LANE_WIDTH / 2 + 2} cy={ROW_HEIGHT / 2} r={merge ? 3 : 3.5}
-        fill={merge ? "var(--background)" : color} stroke={color} strokeWidth={1.6} />
+      {before ? <path d={`M7 ${middle - 4}L2 ${middle}L7 ${middle + 4}`} stroke={color} strokeWidth={2} fill="none" strokeLinecap="round" strokeLinejoin="round" data-git-offscreen="before" /> : null}
+      {after ? <path d={`M${width - 7} ${middle - 4}L${width - 2} ${middle}L${width - 7} ${middle + 4}`} stroke={color} strokeWidth={2} fill="none" strokeLinecap="round" strokeLinejoin="round" data-git-offscreen="after" /> : null}
+      {before || after ? null : (
+        <circle cx={laneX(row.lane, first)} cy={middle} r={merge ? 3 : 3.5}
+          fill={merge ? "var(--background)" : color} stroke={color} strokeWidth={1.6} />
+      )}
     </svg>
+  );
+}
+
+/** Moves the graph's lane window when the graph is wider than the lanes shown. */
+function LaneBar({ first, shown, total, onMove }: { first: number; shown: number; total: number; onMove: (start: number) => void }) {
+  const t = useT();
+  const step = Math.max(1, Math.floor(shown / 2));
+  return (
+    <div className="flex shrink-0 items-center gap-1 border-b px-1.5 py-0.5 text-2xs text-muted-foreground" data-git-lanes>
+      <Button size="icon-xs" variant="ghost" aria-label={t("git.lanesLeft")} title={t("git.lanesLeft")} disabled={first === 0} onClick={() => onMove(first - step)}>
+        <ChevronLeftIcon />
+      </Button>
+      <span className="tabular-nums">{t("git.lanes", { from: first + 1, to: Math.min(total, first + shown), total })}</span>
+      <Button size="icon-xs" variant="ghost" aria-label={t("git.lanesRight")} title={t("git.lanesRight")} disabled={first + shown >= total} onClick={() => onMove(first + step)}>
+        <ChevronRightIcon />
+      </Button>
+    </div>
   );
 }
 
@@ -194,7 +255,8 @@ export function CommitList({ log, graph, selected, onSelect }: {
   const area = useRef<HTMLDivElement>(null);
   const [top, setTop] = useState(0);
   const [height, setHeight] = useState(600);
-  const { state, count, row, setRange } = log;
+  const [width, setWidth] = useState(800);
+  const { state, count, row, setRange, lanes: laneWindow, setLanes } = log;
   const first = Math.max(0, Math.floor(top / ROW_HEIGHT) - OVERSCAN);
   const end = Math.min(count, Math.ceil((top + height) / ROW_HEIGHT) + OVERSCAN);
 
@@ -203,6 +265,7 @@ export function CommitList({ log, graph, selected, onSelect }: {
     if (!element) return;
     const update = () => {
       setHeight(element.clientHeight);
+      setWidth(element.clientWidth);
       setTop(element.scrollTop);
     };
     const observer = new ResizeObserver(update);
@@ -212,11 +275,19 @@ export function CommitList({ log, graph, selected, onSelect }: {
   }, []);
   useEffect(() => { setRange(first, end); }, [first, end, setRange]);
 
-  let lanes = 1;
-  if (graph) {
-    for (let index = first; index < end; index += 1) lanes = Math.max(lanes, row(index)?.graph?.width ?? 1);
-    lanes = Math.min(lanes, MAX_LANES);
-  }
+  // Lanes that fit beside the commit titles, at most MAX_LANES; the graph's full width scrolls.
+  const fit = Math.max(MIN_LANES, Math.min(MAX_LANES, Math.floor((width * 0.3) / LANE_WIDTH)));
+  let total = 1;
+  if (graph) for (let index = first; index < end; index += 1) total = Math.max(total, row(index)?.graph?.width ?? 1);
+  const laneStart = Math.max(0, Math.min(laneWindow.start, total - fit));
+  const lanes = Math.min(fit, total);
+  useEffect(() => { if (graph) setLanes(laneStart, fit); }, [graph, laneStart, fit, setLanes]);
+  const moveLanes = (start: number) => setLanes(Math.max(0, Math.min(start, total - fit)), fit);
+  /** Brings a commit's node into the lane window, centred, when it is outside. */
+  const reveal = (lane: number | undefined) => {
+    if (!graph || lane === undefined || (lane >= laneStart && lane < laneStart + fit)) return;
+    moveLanes(lane - Math.floor(fit / 2));
+  };
 
   function move(event: KeyboardEvent) {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
@@ -225,6 +296,7 @@ export function CommitList({ log, graph, selected, onSelect }: {
     if (index < 0 || !next) return;
     event.preventDefault();
     onSelect(next.commit.id);
+    reveal(next.graph?.lane);
     const target = index + (event.key === "ArrowDown" ? 1 : -1);
     const element = area.current;
     if (!element) return;
@@ -248,7 +320,15 @@ export function CommitList({ log, graph, selected, onSelect }: {
 
   const now = Date.now();
   return (
-    <div ref={area} data-commit-list className="@container min-h-0 flex-1 overflow-auto" onScroll={(event) => setTop(event.currentTarget.scrollTop)} onKeyDown={move}>
+    <>
+    {graph && total > fit ? <LaneBar first={laneStart} shown={fit} total={total} onMove={moveLanes} /> : null}
+    <div ref={area} data-commit-list className="@container min-h-0 flex-1 overflow-auto" onScroll={(event) => setTop(event.currentTarget.scrollTop)} onKeyDown={move}
+      onWheel={(event) => {
+        if (!graph || total <= fit) return;
+        const across = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : 0;
+        const sideways = event.shiftKey ? event.deltaY || event.deltaX : across;
+        if (sideways) moveLanes(laneStart + Math.sign(sideways));
+      }}>
       <div role="list" style={{ height: count * ROW_HEIGHT, paddingTop: first * ROW_HEIGHT }}>
         {Array.from({ length: Math.max(0, end - first) }, (_, offset) => {
           const index = first + offset;
@@ -274,14 +354,14 @@ export function CommitList({ log, graph, selected, onSelect }: {
                 data-commit-id={commit.id}
                 aria-pressed={active}
                 title={commitTitle(commit, t)}
-                onClick={() => onSelect(commit.id)}
+                onClick={() => { onSelect(commit.id); reveal(entry.graph?.lane); }}
                 className={cn(
                   "flex h-full w-full items-center gap-2 pe-3 text-start text-xs outline-none hover:bg-accent focus-visible:bg-accent",
                   !graph && "ps-3",
                   active && "bg-info/15 hover:bg-info/20",
                 )}
               >
-                {graph ? <GraphCell row={entry.graph} lanes={lanes} merge={commit.parents.length > 1} /> : null}
+                {graph ? <GraphCell row={entry.current ? entry.graph : undefined} first={laneStart} lanes={lanes} merge={commit.parents.length > 1} /> : null}
                 <span className="flex min-w-0 flex-1 items-center gap-1.5">
                   <RefLabels refs={commit.refs} className="max-w-[45%] shrink-0" compact />
                   <span className="truncate">{commit.subject}</span>
@@ -296,6 +376,7 @@ export function CommitList({ log, graph, selected, onSelect }: {
         })}
       </div>
     </div>
+    </>
   );
 }
 

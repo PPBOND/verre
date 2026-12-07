@@ -943,7 +943,7 @@ export class MockTransport implements Transport {
       const file = this.handlers["workspace.readFile"]({ cwd: params.cwd, path: params.path }) as Result<"workspace.readFile">;
       if (file.content.kind !== "text") throw new RpcFailure("bad_request", "Binary files cannot be blamed");
       const { text } = file.content;
-      return mockGitBlame(params, text.split("\n").length - (text.endsWith("\n") ? 1 : 0));
+      return mockGitBlame(params, text.split("\n").length - (text.endsWith("\n") ? 1 : 0), file.review?.snapshot);
     },
     "workspace.saveReview": ({ cwd, path, id, side, oldPath, startLine, endLine, text, snapshot }) => {
       const key = this.reviewKey(cwd, path, side !== "source");
