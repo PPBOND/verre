@@ -716,6 +716,22 @@ async fn exercise(path: &Path, cwd: &Path, fake_bin: &Path, marker_port: u16) {
             json!({"cwd": path, "path": "sentinel"}),
         ),
         (
+            "workspace.gitLog",
+            json!({"cwd": path, "start": 0, "count": 10}),
+        ),
+        (
+            "workspace.gitLog",
+            json!({"cwd": path, "path": "sentinel", "start": 0, "count": 10}),
+        ),
+        (
+            "workspace.gitCommit",
+            json!({"cwd": path, "id": "0000000000000000000000000000000000000000"}),
+        ),
+        (
+            "workspace.gitBlame",
+            json!({"cwd": path, "path": "sentinel", "startLine": 1, "endLine": 1}),
+        ),
+        (
             "workspace.saveReview",
             json!({"cwd": path, "path": "sentinel", "side": "source", "startLine": 1, "endLine": 1,
                 "id": "00000000000000000000000000000001", "snapshot": "unknown", "text": "review"}),
