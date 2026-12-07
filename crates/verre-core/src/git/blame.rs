@@ -11,6 +11,7 @@ use std::{
     io::Read,
     ops::Range,
     path::Path,
+    time::SystemTime,
 };
 
 use gix::{
@@ -45,9 +46,63 @@ pub(super) struct File {
     line_count: u32,
 }
 
+/// The index file's size and modification time; `None` when the repository has no index.
+pub(super) type IndexStamp = Option<(u64, SystemTime)>;
+
+/// What converting one file needs from the index, read once per index version: the
+/// `.gitattributes` entries on the file's path, used where the work tree copy is missing, and the
+/// blob staged for the file.
+pub(crate) struct Staged {
+    pub(super) stamp: IndexStamp,
+    attributes: gix::index::State,
+    blob: Option<ObjectId>,
+}
+
+impl Staged {
+    pub(super) fn stamp(repo: &Repo) -> IndexStamp {
+        let metadata = fs::metadata(repo.repo.index_path()).ok()?;
+        Some((metadata.len(), metadata.modified().ok()?))
+    }
+
+    pub(super) fn read(repo: &Repo, path: &str, stamp: IndexStamp) -> Result<Self> {
+        let mut staged = Self {
+            stamp,
+            attributes: gix::index::State::new(repo.repo.object_hash()),
+            blob: None,
+        };
+        if stamp.is_none() {
+            return Ok(staged);
+        }
+        let index = repo.repo.open_index().map_err(internal)?;
+        staged.blob = index.entry_by_path(bstr(path)).map(|entry| entry.id);
+        let mut directory = "";
+        for (end, _) in path.match_indices('/').chain([(path.len(), "")]) {
+            let candidate = if directory.is_empty() {
+                Cow::Borrowed(".gitattributes")
+            } else {
+                Cow::Owned(format!("{directory}/.gitattributes"))
+            };
+            if let Some(entry) = index.entry_by_path(bstr(&candidate)) {
+                if entry.mode == gix::index::entry::Mode::FILE {
+                    staged.attributes.dangerously_push_entry(
+                        Default::default(),
+                        entry.id,
+                        gix::index::entry::Flags::empty(),
+                        entry.mode,
+                        bstr(&candidate),
+                    );
+                }
+            }
+            directory = &path[..end];
+        }
+        staged.attributes.sort_entries();
+        Ok(staged)
+    }
+}
+
 impl File {
     /// Reads the work tree file at `path`, already checked by `repo_path`.
-    pub(super) fn read(repo: &Repo, path: &str) -> Result<Self> {
+    pub(super) fn read(repo: &Repo, path: &str, staged: &Staged) -> Result<Self> {
         let relative = Path::new(path);
         let unopenable = || bad_request("File does not exist or cannot be opened");
         let metadata = fs::symlink_metadata(repo.root.join(relative)).map_err(|_| unopenable())?;
@@ -68,7 +123,7 @@ impl File {
             return Err(bad_request("Binary files cannot be blamed"));
         }
         let file_snapshot = workspace::text_snapshot(&raw);
-        let contents = to_git(&repo.repo, path, raw)?;
+        let contents = to_git(&repo.repo, path, raw, staged)?;
         let head = repo.head()?;
         let snapshot = fingerprint(&[
             b"blame",
@@ -89,9 +144,9 @@ impl File {
 
 /// The file's bytes as `git add` would store them, so lines Git sees as unchanged blame to their
 /// commits. Applies the built-in `text`, `eol`, `working-tree-encoding` and `ident` conversions from
-/// the work tree's attributes and `core.autocrlf`; configured filter drivers are external commands
-/// and never run.
-fn to_git(git: &gix::Repository, path: &str, raw: Vec<u8>) -> Result<Vec<u8>> {
+/// the attributes, read from the work tree or, where a `.gitattributes` is missing there, from the
+/// index, and `core.autocrlf`; configured filter drivers are external commands and never run.
+fn to_git(git: &gix::Repository, path: &str, raw: Vec<u8>, staged: &Staged) -> Result<Vec<u8>> {
     use gix::filter::plumbing::{
         eol,
         pipeline::{convert::ToGitOutcome, CrlfRoundTripCheck, Options},
@@ -117,22 +172,18 @@ fn to_git(git: &gix::Repository, path: &str, raw: Vec<u8>) -> Result<Vec<u8>> {
             encodings_with_roundtrip_check: Vec::new(),
         },
     );
-    let index = gix::index::State::new(git.object_hash());
     let mut attributes = git
-        .attributes_only(&index, AttributeSource::WorktreeThenIdMapping)
+        .attributes_only(&staged.attributes, AttributeSource::WorktreeThenIdMapping)
         .map_err(internal)?;
     let entry = attributes
         .at_path(path, Some(gix::index::entry::Mode::FILE))
         .map_err(internal)?;
     // `text=auto` keeps CRLF that the index already has; Git asks the index, so do the same.
     let mut index_object = |buf: &mut Vec<u8>| -> gix::Result<Option<()>> {
-        let Ok(index) = git.open_index() else {
+        let Some(id) = staged.blob else {
             return Ok(None);
         };
-        let Some(entry) = index.entry_by_path(bstr(path)) else {
-            return Ok(None);
-        };
-        Ok(match git.objects.try_find(&entry.id, buf) {
+        Ok(match git.objects.try_find(&id, buf) {
             Ok(Some(object)) if object.kind == gix::objs::Kind::Blob => Some(()),
             _ => None,
         })

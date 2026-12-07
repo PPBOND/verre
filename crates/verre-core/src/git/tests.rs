@@ -614,45 +614,67 @@ fn blame_converts_line_endings_like_git() {
     struct Case {
         autocrlf: &'static str,
         attributes: Option<&'static str>,
-        committed: &'static str,
         work_tree: &'static str,
     }
-    let lf = "one
-two
-three
-";
-    let crlf = "one
-two
-three
-";
-    let second_crlf = "one
-two
-three
-";
+    const LF: &str = "one\ntwo\nthree\n";
+    const CRLF: &str = "one\r\ntwo\r\nthree\r\n";
+    const SECOND_CRLF: &str = "one\ntwo\r\nthree\n";
+    const ZERO: &str = "0000000000000000000000000000000000000000";
     let cases = [
-        Case { autocrlf: "true", attributes: None, committed: lf, work_tree: crlf },
-        Case { autocrlf: "input", attributes: None, committed: lf, work_tree: crlf },
-        Case { autocrlf: "false", attributes: None, committed: lf, work_tree: crlf },
-        Case { autocrlf: "false", attributes: Some("*.txt text
-"), committed: lf, work_tree: crlf },
-        Case { autocrlf: "false", attributes: Some("*.txt eol=crlf
-"), committed: lf, work_tree: crlf },
-        Case { autocrlf: "true", attributes: Some("*.txt text=auto
-"), committed: lf, work_tree: crlf },
-        Case { autocrlf: "false", attributes: Some("*.txt -text
-"), committed: lf, work_tree: second_crlf },
-        Case { autocrlf: "true", attributes: Some("*.txt -text
-"), committed: lf, work_tree: second_crlf },
-        Case { autocrlf: "true", attributes: Some("*.txt binary
-"), committed: lf, work_tree: crlf },
+        Case {
+            autocrlf: "true",
+            attributes: None,
+            work_tree: CRLF,
+        },
+        Case {
+            autocrlf: "input",
+            attributes: None,
+            work_tree: CRLF,
+        },
+        Case {
+            autocrlf: "false",
+            attributes: None,
+            work_tree: CRLF,
+        },
+        Case {
+            autocrlf: "false",
+            attributes: Some("*.txt text\n"),
+            work_tree: CRLF,
+        },
+        Case {
+            autocrlf: "false",
+            attributes: Some("*.txt eol=crlf\n"),
+            work_tree: CRLF,
+        },
+        Case {
+            autocrlf: "true",
+            attributes: Some("*.txt text=auto\n"),
+            work_tree: CRLF,
+        },
+        Case {
+            autocrlf: "false",
+            attributes: Some("*.txt -text\n"),
+            work_tree: SECOND_CRLF,
+        },
+        Case {
+            autocrlf: "true",
+            attributes: Some("*.txt -text\n"),
+            work_tree: SECOND_CRLF,
+        },
+        Case {
+            autocrlf: "true",
+            attributes: Some("*.txt binary\n"),
+            work_tree: CRLF,
+        },
     ];
+    let mut converted = 0;
     for case in cases {
         let mut f = Fixture::new();
         f.git(&["config", "core.autocrlf", case.autocrlf]);
         if let Some(attributes) = case.attributes {
             f.write(".gitattributes", attributes);
         }
-        f.write("file.txt", case.committed);
+        f.write("file.txt", LF);
         f.commit("add");
         f.write("file.txt", case.work_tree);
         let expected = porcelain_blame(&f, "file.txt");
@@ -663,19 +685,21 @@ three
             "autocrlf={} attributes={:?}",
             case.autocrlf, case.attributes
         );
+        converted += usize::from(expected.iter().all(|(id, _)| id != ZERO));
     }
+    // Both outcomes are exercised: some settings fold the CRLF away, others keep it as a change.
+    assert!(
+        converted > 0 && converted < 9,
+        "{converted} of 9 cases saw no change"
+    );
 
     // `text=auto` leaves CRLF alone when the index already has it, as Git does.
     let mut f = Fixture::new();
-    f.write("file.txt", crlf);
+    f.write("file.txt", CRLF);
     let first = f.commit("committed with CRLF");
-    f.write(".gitattributes", "*.txt text=auto
-");
+    f.write(".gitattributes", "*.txt text=auto\n");
     f.commit("attributes");
-    f.write("file.txt", "one
-TWO
-three
-");
+    f.write("file.txt", "one\r\nTWO\r\nthree\r\n");
     let expected = porcelain_blame(&f, "file.txt");
     assert_eq!(expected[0].0, first);
     let repo = f.repo();
@@ -695,8 +719,71 @@ three
         )
         .unwrap();
     let shown = crate::workspace::read_file(Some(&f.dir), "file.txt", false).unwrap();
-    assert_eq!(result.file_snapshot, shown.review.map(|review| review.snapshot));
+    assert_eq!(
+        result.file_snapshot,
+        shown.review.map(|review| review.snapshot)
+    );
     assert!(result.file_snapshot.is_some());
+}
+
+#[test]
+fn blame_reads_attributes_from_the_index_when_the_work_tree_copy_is_missing() {
+    const LF: &str = "one\ntwo\nthree\n";
+    const SECOND_CRLF: &str = "one\ntwo\r\nthree\n";
+    const ZERO: &str = "0000000000000000000000000000000000000000";
+    for (attributes, file) in [
+        (".gitattributes", "file.txt"),
+        ("sub/.gitattributes", "sub/file.txt"),
+    ] {
+        let mut f = Fixture::new();
+        f.git(&["config", "core.autocrlf", "true"]);
+        f.write(attributes, "*.txt -text\n");
+        f.write(file, LF);
+        f.commit("add");
+        fs::remove_file(f.dir.join(attributes)).unwrap();
+        f.write(file, SECOND_CRLF);
+        assert!(f
+            .git(&["check-attr", "text", "--", file])
+            .contains("text: unset"));
+        let expected = porcelain_blame(&f, file);
+        assert_eq!(expected[1].0, ZERO, "{attributes}");
+        let repo = f.repo();
+        let caches = Caches::default();
+        assert_eq!(
+            blame_lines(&caches, &repo, file, 1, 3),
+            expected,
+            "{attributes}"
+        );
+
+        // A work tree copy still wins over the index.
+        f.write(attributes, "*.txt text\n");
+        let expected = porcelain_blame(&f, file);
+        assert_ne!(expected[1].0, ZERO, "{attributes}");
+        assert_eq!(
+            blame_lines(&caches, &repo, file, 1, 3),
+            expected,
+            "{attributes}"
+        );
+
+        // Removing the entry from the index is seen by the same caches.
+        fs::remove_file(f.dir.join(attributes)).unwrap();
+        f.git(&["rm", "-q", "--cached", attributes]);
+        let expected = porcelain_blame(&f, file);
+        assert_ne!(expected[1].0, ZERO, "{attributes}");
+        assert_eq!(
+            blame_lines(&caches, &repo, file, 1, 3),
+            expected,
+            "{attributes}"
+        );
+    }
+
+    // A repository without an index blames every line as uncommitted.
+    let f = Fixture::new();
+    f.write("file.txt", SECOND_CRLF);
+    assert!(!f.dir.join(".git/index").exists());
+    let found = blame_lines(&Caches::default(), &f.repo(), "file.txt", 1, 3);
+    assert_eq!(found.len(), 3);
+    assert!(found.iter().all(|(id, _)| id == ZERO));
 }
 
 #[test]

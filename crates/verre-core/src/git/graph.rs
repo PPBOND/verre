@@ -337,7 +337,11 @@ mod tests {
         let mut rows: Vec<(ObjectId, Vec<ObjectId>)> = Vec::new();
         for n in 0..sides {
             let merge = numbered(1_000 + n);
-            let next = if n + 1 < sides { numbered(1_000 + n + 1) } else { base };
+            let next = if n + 1 < sides {
+                numbered(1_000 + n + 1)
+            } else {
+                base
+            };
             rows.push((merge, vec![next, numbered(2_000 + n)]));
         }
         for n in 0..sides {

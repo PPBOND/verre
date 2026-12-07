@@ -134,11 +134,7 @@ fn system_auto_crlf() -> AutoCrlf {
                 gix::config::File::from_path_no_includes(path, gix::config::Source::System).ok()
             })
             .and_then(|file| file.string("core.autocrlf"))
-            .and_then(|value| {
-                Core::AUTO_CRLF
-                    .try_into_autocrlf(value.as_bstr())
-                    .ok()
-            })
+            .and_then(|value| Core::AUTO_CRLF.try_into_autocrlf(value.as_bstr()).ok())
             .unwrap_or_default()
     })
 }
@@ -276,6 +272,7 @@ pub(crate) struct Caches {
     logs: Mutex<Lru<log::Walk>>,
     file_logs: Mutex<Lru<file_log::Walk>>,
     blames: Mutex<Lru<blame::Cached>>,
+    staged: Mutex<Lru<blame::Staged>>,
     sweeping: AtomicBool,
 }
 
@@ -285,6 +282,7 @@ impl Default for Caches {
             logs: Mutex::new(Lru::new(WALKS)),
             file_logs: Mutex::new(Lru::new(WALKS)),
             blames: Mutex::new(Lru::new(BLAMES)),
+            staged: Mutex::new(Lru::new(BLAMES)),
             sweeping: AtomicBool::new(false),
         }
     }
@@ -329,7 +327,15 @@ impl Caches {
 
     pub(crate) fn blame(&self, repo: &Repo, params: &GitBlameParams) -> Result<GitBlameResult> {
         let path = repo_path(&params.path)?;
-        let file = blame::File::read(repo, &path)?;
+        // The index is read again only when it changes, not for every block the view asks for.
+        let stamp = blame::Staged::stamp(repo);
+        let staged = self.cached(
+            &self.staged,
+            repo.key(&[b"index", path.as_bytes()]),
+            |staged| staged.stamp == stamp,
+            || blame::Staged::read(repo, &path, stamp),
+        )?;
+        let file = blame::File::read(repo, &path, &lock(&staged))?;
         let key = repo.key(&[b"blame", path.as_bytes()]);
         let cached = self.cached(
             &self.blames,
@@ -374,11 +380,13 @@ impl Caches {
         let now = Instant::now();
         lock(&self.file_logs).remove_idle(now);
         lock(&self.blames).remove_idle(now);
+        lock(&self.staged).remove_idle(now);
         let mut logs = lock(&self.logs);
         logs.remove_idle(now);
         let busy = !logs.slots.is_empty()
             || !lock(&self.file_logs).slots.is_empty()
-            || !lock(&self.blames).slots.is_empty();
+            || !lock(&self.blames).slots.is_empty()
+            || !lock(&self.staged).slots.is_empty();
         if !busy {
             self.sweeping.store(false, Ordering::Release);
         }
