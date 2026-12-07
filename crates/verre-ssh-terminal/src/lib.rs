@@ -1,6 +1,7 @@
 #![cfg(windows)]
 
 mod conpty;
+mod hosts;
 mod screen;
 
 use std::{
@@ -15,6 +16,7 @@ use std::{
 };
 
 use conpty::{Console, Job};
+pub use hosts::{config_hosts, Host};
 pub use screen::{Frame, Size};
 use screen::{Parser, Screen};
 
@@ -193,15 +195,18 @@ fn parse_output(screen: &Mutex<Screen>, chunks: Receiver<Vec<u8>>) {
     }
 }
 
-fn ssh_args(target: &str) -> io::Result<[&str; 7]> {
-    // Restrict the destination to one argument, including when OpenSSH expands it in config.
-    if target.is_empty()
-        || target.len() > 255
-        || target.starts_with('-')
-        || !target
+// Restrict the destination to one argument, including when OpenSSH expands it in config.
+fn valid_target(target: &str) -> bool {
+    !target.is_empty()
+        && target.len() <= 255
+        && !target.starts_with('-')
+        && target
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-@:[]".contains(&b))
-    {
+}
+
+fn ssh_args(target: &str) -> io::Result<[&str; 7]> {
+    if !valid_target(target) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Enter an SSH host alias or user@host",

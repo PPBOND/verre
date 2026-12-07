@@ -10,6 +10,7 @@ publish = false
 alacritty_terminal = { version = "0.26.0", default-features = false }
 serde.workspace = true
 windows-sys = { version = "0.61", features = [
+    "Wdk_System_SystemServices",
     "Win32_Security",
     "Win32_System_Console",
     "Win32_System_JobObjects",

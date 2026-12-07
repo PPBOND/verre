@@ -39,6 +39,40 @@ fn ssh_destination_is_one_argument() {
 }
 
 #[test]
+fn config_hosts_lists_concrete_aliases() {
+    let config = "\
+User global
+Host dev box-2 *.corp !bad
+    HostName 10.0.0.5
+    User me
+    Port 2200
+    User other
+Host=\"quoted\"
+  hostname=q.example
+  port 22
+Match host dev
+    User ignored
+Host * ?
+    User any
+Host -oProxyCommand=x
+Host plain dev
+";
+    let hosts: Vec<_> = hosts::parse(config)
+        .into_iter()
+        .map(|host| (host.alias, host.detail))
+        .collect();
+    assert_eq!(
+        hosts,
+        [
+            ("dev".into(), "me@10.0.0.5:2200".into()),
+            ("box-2".into(), "me@10.0.0.5:2200".into()),
+            ("quoted".into(), "q.example".into()),
+            ("plain".into(), String::new()),
+        ]
+    );
+}
+
+#[test]
 fn screen_tracks_sync_updates_wide_text_and_history() {
     let size = Size::new(32, 4);
     let (input, replies) = mpsc::sync_channel(16);
@@ -165,6 +199,62 @@ fn conpty_drains_output_before_reporting_exit() {
             text.contains("LAST=窗口🙂")
         }),
         "{frame}"
+    );
+}
+
+#[test]
+fn conpty_concurrent_sessions_are_independent() {
+    use std::os::windows::io::AsRawHandle;
+    let size = Size::new(80, 12);
+    let exe = std::env::current_exe().unwrap();
+    let args = [
+        "--ignored",
+        "--exact",
+        "tests::fixture_child",
+        "--nocapture",
+    ];
+    let first = Session::spawn(&exe, &args, size, TEST_BG).unwrap();
+    let second = Session::spawn(&exe, &args, size, TEST_BG).unwrap();
+
+    let spawn_child = |session: &Session| {
+        let ready = until(session, size, |frame| frame.to_string().contains("child="));
+        let pid = ready
+            .to_string()
+            .split("child=")
+            .nth(1)
+            .unwrap()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<u32>()
+            .unwrap();
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        assert!(!handle.is_null());
+        unsafe { OwnedHandle::from_raw_handle(handle) }
+    };
+    let child_a = spawn_child(&first);
+    let child_b = spawn_child(&second);
+
+    first.disconnect();
+    let exited_a = until(&first, size, |frame| !frame["exitCode"].is_null());
+    assert_ne!(exited_a["exitCode"], 0);
+    assert_eq!(
+        unsafe { WaitForSingleObject(child_a.as_raw_handle(), 1_000) },
+        WAIT_OBJECT_0
+    );
+
+    second.input("still-alive\r".to_owned(), false).unwrap();
+    let echo_b = until(&second, size, |frame| {
+        frame.to_string().contains("ECHO=still-alive")
+    });
+    assert!(echo_b["exitCode"].is_null());
+
+    second.disconnect();
+    let exited_b = until(&second, size, |frame| !frame["exitCode"].is_null());
+    assert_ne!(exited_b["exitCode"], 0);
+    assert_eq!(
+        unsafe { WaitForSingleObject(child_b.as_raw_handle(), 1_000) },
+        WAIT_OBJECT_0
     );
 }
 

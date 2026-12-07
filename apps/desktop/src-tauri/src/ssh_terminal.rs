@@ -1,8 +1,10 @@
 use std::sync::{Arc, Mutex};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::{State, WebviewWindow};
-use verre_ssh_terminal::{Frame, Session, Size};
+use verre_ssh_terminal::{Frame, Host, Session, Size};
+
+const MAX_SESSIONS: usize = 8;
 
 #[derive(Default)]
 pub(crate) struct Terminal(Mutex<Slot>);
@@ -10,7 +12,7 @@ pub(crate) struct Terminal(Mutex<Slot>);
 #[derive(Default)]
 struct Slot {
     shutting_down: bool,
-    active: Option<Active>,
+    sessions: Vec<Active>,
 }
 
 struct Active {
@@ -23,16 +25,22 @@ impl Terminal {
     pub(crate) fn reset(&self, shutting_down: bool) {
         let mut slot = self.0.lock().unwrap();
         slot.shutting_down |= shutting_down;
-        let active = slot.active.take();
+        let drained = std::mem::take(&mut slot.sessions);
         drop(slot);
-        disconnect(active);
+        for active in drained {
+            disconnect(active);
+        }
     }
 
     fn close(&self, id: u32) {
         let mut slot = self.0.lock().unwrap();
-        if slot.active.as_ref().is_some_and(|active| active.id == id) {
-            let active = slot.active.take();
-            drop(slot);
+        let removed = slot
+            .sessions
+            .iter()
+            .position(|active| active.id == id)
+            .map(|index| slot.sessions.remove(index));
+        drop(slot);
+        if let Some(active) = removed {
             disconnect(active);
         }
     }
@@ -41,16 +49,16 @@ impl Terminal {
         self.0
             .lock()
             .unwrap()
-            .active
-            .as_ref()
-            .filter(|active| active.id == id)
+            .sessions
+            .iter()
+            .find(|active| active.id == id)
             .and_then(|active| active.session.clone())
             .ok_or_else(|| "SSH session is closed".to_owned())
     }
 }
 
-fn disconnect(active: Option<Active>) {
-    if let Some(session) = active.and_then(|active| active.session) {
+fn disconnect(active: Active) {
+    if let Some(session) = active.session {
         session.disconnect();
     }
 }
@@ -76,6 +84,14 @@ pub(crate) enum Request {
         paste: bool,
     },
     Close,
+    Hosts,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum Reply {
+    Frame(Frame),
+    Hosts(Vec<Host>),
 }
 
 #[tauri::command]
@@ -84,7 +100,7 @@ pub(crate) async fn ssh_terminal(
     terminal: State<'_, Terminal>,
     id: u32,
     request: Request,
-) -> Result<Option<Frame>, String> {
+) -> Result<Option<Reply>, String> {
     crate::require_local_window(&window)?;
     match request {
         Request::Connect {
@@ -96,10 +112,16 @@ pub(crate) async fn ssh_terminal(
             let startup = Arc::new(());
             {
                 let mut slot = terminal.0.lock().unwrap();
-                if slot.shutting_down || slot.active.is_some() {
-                    return Err("Close the current SSH session before connecting".into());
+                if slot.shutting_down {
+                    return Err("SSH terminal is shutting down".into());
                 }
-                slot.active = Some(Active {
+                if slot.sessions.iter().any(|active| active.id == id) {
+                    return Err("SSH session already exists".into());
+                }
+                if slot.sessions.len() >= MAX_SESSIONS {
+                    return Err(format!("At most {MAX_SESSIONS} SSH sessions can stay open"));
+                }
+                slot.sessions.push(Active {
                     id,
                     startup: Arc::clone(&startup),
                     session: None,
@@ -112,17 +134,21 @@ pub(crate) async fn ssh_terminal(
             .map_err(|error| error.to_string())
             .and_then(|session| session.map_err(|error| error.to_string()));
             let mut slot = terminal.0.lock().unwrap();
-            let Some(active) = slot
-                .active
-                .as_mut()
-                .filter(|active| Arc::ptr_eq(&startup, &active.startup))
+            let Some(index) = slot
+                .sessions
+                .iter()
+                .position(|active| Arc::ptr_eq(&startup, &active.startup))
             else {
+                drop(slot);
+                if let Ok(session) = started {
+                    session.disconnect();
+                }
                 return Err("SSH session is closed".into());
             };
             match started {
-                Ok(session) => active.session = Some(Arc::new(session)),
+                Ok(session) => slot.sessions[index].session = Some(Arc::new(session)),
                 Err(error) => {
-                    slot.active = None;
+                    slot.sessions.remove(index);
                     return Err(error);
                 }
             }
@@ -140,6 +166,7 @@ pub(crate) async fn ssh_terminal(
             })
             .await
             .map_err(|error| error.to_string())?
+            .map(|frame| frame.map(Reply::Frame))
             .map_err(|error| error.to_string());
         }
         Request::Input { text, paste } => terminal
@@ -147,6 +174,12 @@ pub(crate) async fn ssh_terminal(
             .input(text, paste)
             .map_err(|error| error.to_string())?,
         Request::Close => terminal.close(id),
+        Request::Hosts => {
+            return tauri::async_runtime::spawn_blocking(verre_ssh_terminal::config_hosts)
+                .await
+                .map(|hosts| Some(Reply::Hosts(hosts)))
+                .map_err(|error| error.to_string());
+        }
     }
     Ok(None)
 }
