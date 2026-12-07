@@ -2,11 +2,11 @@ import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
 import { CircleAlertIcon, CircleCheckIcon, InfoIcon, PanelLeftIcon, PanelLeftOpenIcon, WifiOffIcon, XIcon } from "lucide-react";
 import { lazy, Suspense, useEffect, useRef } from "react";
 import { useT } from "~/i18n";
-import { getDesktopChrome } from "~/lib/desktopChrome";
+import { getDesktopChrome, hasWindowsDesktopBridge } from "~/lib/desktopChrome";
 import { samePath } from "~/lib/format";
 import { cn, isMac, overlayOpen } from "~/lib/utils";
 import { clampSidebarWidth, SIDEBAR_DEFAULT, SIDEBAR_MIN, setSidebarCollapsed, setSidebarWidth, setUiZoom, usePrefs } from "~/state/prefs";
-import { actions, useStore } from "~/state/store";
+import { actions, useIsLocalDesktop, useStore } from "~/state/store";
 import { dismiss, toast, useToasts } from "~/state/toast";
 import { EmptyState } from "./EmptyState";
 import { PaneResizeHandle } from "./PaneResizeHandle";
@@ -19,6 +19,7 @@ import { Dialog, DialogDescription, DialogPopup, DialogTitle, Tip } from "./ui/o
 import { WindowControls } from "./WindowChrome";
 
 const CommandPalette = lazy(() => import("./CommandPalette").then((module) => ({ default: module.CommandPalette })));
+const BottomSshTerminal = lazy(() => import("./terminal/BottomSshTerminal"));
 
 function SearchOverlay() {
   const open = useStore((s) => s.paletteOpen);
@@ -159,6 +160,8 @@ function MainRoute() {
 
 export function Shell() {
   const collapsed = useSidebarCollapsed();
+  const localDesktop = useIsLocalDesktop();
+  const showSsh = localDesktop && hasWindowsDesktopBridge();
   const savedWidth = usePrefs((s) => s.sidebarWidth);
   const shellRef = useRef<HTMLDivElement>(null);
 
@@ -198,6 +201,7 @@ export function Shell() {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
+      if (event.target instanceof Element && event.target.closest("[data-ssh-terminal-surface]")) return;
       const state = useStore.getState();
       if ((event.metaKey || event.ctrlKey) && !event.altKey) {
         const key = event.key.toLowerCase();
@@ -314,7 +318,10 @@ export function Shell() {
       </aside>
       <MobileSidebar />
       <main className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-background">
-        <MainRoute />
+        <div className="flex min-h-0 flex-1 flex-col">
+          <MainRoute />
+        </div>
+        {showSsh && <Suspense fallback={null}><BottomSshTerminal /></Suspense>}
       </main>
       <SearchOverlay />
       <WindowControls />

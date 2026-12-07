@@ -2,6 +2,18 @@ import type { MessageKey } from "./en";
 
 export const zh: Record<MessageKey, string> = {
   "app.name": "Verre",
+  "ssh.background": "SSH 终端背景色",
+  "ssh.backgroundHex": "SSH 背景十六进制颜色",
+  "ssh.followTheme": "跟随主题",
+  "ssh.title": "SSH 终端",
+  "ssh.host": "SSH 别名或 user@host",
+  "ssh.connect": "连接",
+  "ssh.close": "断开并关闭",
+  "ssh.resize": "调整 SSH 终端高度",
+  "ssh.bottom": "回到底部",
+  "ssh.exited": "SSH 已退出（{code}）",
+  "ssh.newConnection": "新建连接",
+  "ssh.inputLimit": "终端输入过大或队列已满",
   "composer.speedStreamed": "从首段流式输出到请求结束的速率",
   "composer.speedApprox": "按请求发送到结束估算的输出速率",
   "selection.quote": "引用",
