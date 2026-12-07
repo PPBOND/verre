@@ -5,4 +5,4 @@ export type RewindFilesResult = { canRewind: boolean, dryRun: boolean, error: st
  * How many files the agent left alone because a link made restoring them unsafe.
  * Only a real rewind reports it; a preview always says 0.
  */
-skippedLinks: number, };
+skippedLinks: number | string[], };

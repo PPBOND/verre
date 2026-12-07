@@ -723,7 +723,7 @@ impl Session for ClaudeSession {
             deletions: reply.get("deletions").and_then(Value::as_u64),
             skipped_links: reply
                 .get("skippedLinks")
-                .and_then(Value::as_u64)
+                .and_then(|links| links.as_u64().or_else(|| links.as_array().map(|paths| paths.len() as u64)))
                 .unwrap_or_default(),
         })
     }

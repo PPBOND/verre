@@ -6,7 +6,7 @@ members = ["crates/*", "apps/desktop/src-tauri"]
 version = "0.5.16"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/EveningStudy/verre"
+repository = "https://github.com/PPBOND/verre"
 rust-version = "1.88"
 
 [workspace.dependencies]

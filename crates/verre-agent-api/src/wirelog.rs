@@ -4,7 +4,10 @@ use std::{
     io::{self, Write},
     mem::size_of,
     path::Path,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex, Weak,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -13,17 +16,26 @@ use verre_proto::{RawDirection, RawEntry};
 
 struct LogState {
     entries: VecDeque<RawEntry>,
+    next: u64,
     bytes: usize,
     file: Option<File>,
     file_error: Option<String>,
 }
 
 pub struct WireLog {
+    id: u64,
     max_bytes: usize,
     state: Mutex<LogState>,
     filter: fn(&str) -> bool,
     prefix: Vec<RawEntry>,
     routing: Option<Mutex<Routing>>,
+}
+
+pub struct WireLogPage {
+    pub entries: Vec<RawEntry>,
+    pub cursor: String,
+    pub append: bool,
+    pub retained: usize,
 }
 
 #[derive(Default)]
@@ -60,13 +72,16 @@ impl WireLog {
     }
 
     fn build(max_bytes: usize, file: Option<File>) -> Self {
+        static NEXT_LOG: AtomicU64 = AtomicU64::new(0);
         Self {
+            id: NEXT_LOG.fetch_add(1, Ordering::Relaxed),
             max_bytes,
             filter: |_| true,
             prefix: Vec::new(),
             routing: None,
             state: Mutex::new(LogState {
                 entries: VecDeque::new(),
+                next: 0,
                 bytes: 0,
                 file,
                 file_error: None,
@@ -104,6 +119,30 @@ impl WireLog {
     pub fn snapshot(&self) -> Vec<RawEntry> {
         let state = self.state.lock().unwrap();
         self.prefix.iter().chain(&state.entries).cloned().collect()
+    }
+
+    /// Returns an incremental page when the cursor still describes this live ring.
+    pub fn read_page(&self, cursor: Option<&str>, limit: usize) -> WireLogPage {
+        static EPOCH: LazyLock<u128> = LazyLock::new(|| {
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+        });
+        let key = format!("{:x}-{:x}:", *EPOCH, self.id);
+        let state = self.state.lock().unwrap();
+        let oldest = state.next - state.entries.len() as u64;
+        let since = cursor
+            .and_then(|value| value.strip_prefix(&key)?.parse::<u64>().ok())
+            .filter(|&from| from >= oldest && from <= state.next && state.next - from <= limit as u64);
+        let entries = if let Some(from) = since {
+            state.entries.range((from - oldest) as usize..).cloned().collect()
+        } else {
+            self.prefix.iter().chain(&state.entries).cloned().collect()
+        };
+        WireLogPage {
+            entries,
+            cursor: format!("{key}{}", state.next),
+            append: since.is_some(),
+            retained: self.prefix.len() + state.entries.len(),
+        }
     }
 
     pub fn file_error(&self) -> Option<String> {
@@ -150,6 +189,7 @@ impl WireLog {
         }
         state.bytes += bytes;
         state.entries.push_back(entry);
+        state.next += 1;
     }
 }
 
@@ -392,5 +432,30 @@ mod tests {
         let entries = log.snapshot();
         assert!(entries[1].text.contains("safe"));
         assert_eq!(entries[2].text, r#"{"id":5,"redacted":true}"#);
+    }
+
+    #[test]
+    fn raw_page_copies_only_unseen_entries_and_resets_an_evicted_cursor() {
+        let log = WireLog::new((size_of::<RawEntry>() + 1) * 2);
+        log.record(RawDirection::Sent, "a".into());
+        let first = log.read_page(None, 2);
+        assert_eq!(first.entries.len(), 1);
+        assert!(!first.append);
+        log.record(RawDirection::Received, "b".into());
+        let next = log.read_page(Some(&first.cursor), 2);
+        assert!(next.append);
+        assert_eq!(next.entries.iter().map(|entry| entry.text.as_str()).collect::<Vec<_>>(), ["b"]);
+        assert!(log.read_page(Some(&next.cursor), 2).entries.is_empty());
+        log.record(RawDirection::Received, "c".into());
+        let advanced = log.read_page(Some(&next.cursor), 2);
+        assert_eq!(advanced.retained, 2);
+        assert!(advanced.append);
+        for text in ["d", "e"] {
+            log.record(RawDirection::Received, text.into());
+        }
+        let reset = log.read_page(Some(&next.cursor), 2);
+        assert!(!reset.append);
+        assert_eq!(reset.entries.iter().map(|entry| entry.text.as_str()).collect::<Vec<_>>(), ["d", "e"]);
+        assert!(!WireLog::new(4096).read_page(Some(&next.cursor), 2).append);
     }
 }

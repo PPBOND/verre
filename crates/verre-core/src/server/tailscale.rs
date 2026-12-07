@@ -37,7 +37,11 @@ impl Tailscale {
     }
 
     pub(super) async fn status(&self) -> TailscaleStatus {
-        let info = self.json(&["status", "--json"]).await.unwrap_or_default();
+        let (info, status_error) = match self.json(&["status", "--json"]).await {
+            Ok(info) if info["BackendState"].is_string() => (info, None),
+            Ok(_) => (Value::Null, Some("Tailscale returned an unrecognized status".into())),
+            Err(error) => (Value::Null, Some(error.message)),
+        };
         let dns_name = info["Self"]["DNSName"]
             .as_str()
             .map(|name| name.trim_end_matches('.').to_ascii_lowercase())
@@ -57,6 +61,7 @@ impl Tailscale {
         TailscaleStatus {
             installed: true,
             running: info["BackendState"] == "Running",
+            status_error,
             dns_name,
             https_ready,
             serve_url: None,

@@ -7,7 +7,7 @@ import { formatDuration } from "~/lib/format";
 import { lowerBound } from "~/lib/lowerBound";
 import { cn } from "~/lib/utils";
 import { threadEvents, useLiveItem } from "~/state/liveText";
-import { actions, isCatalogStub, useStore } from "~/state/store";
+import { actions, isCatalogStub, itemListChanges, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { useNow } from "../hooks";
 import { editedFilesByTurn, TurnChangesCard } from "../drawer/ChangesPanel";
@@ -270,31 +270,42 @@ function spacing(previous: Segment | undefined, current: Segment) {
   return "pt-4";
 }
 
-interface RowModel {
+interface RowPart {
   segments: Segment[];
+  keys: string[];
   answers: ReturnType<typeof answersByTurn>;
   lastTurnEndId: string | null;
   changedFiles: ReturnType<typeof editedFilesByTurn>;
+  markers: TimelineMarker[];
+}
+
+interface ClosedRows {
+  part: RowPart;
+  end: number;
+  ordinal: number;
+  turnIds: Set<string>;
+}
+
+interface RowModel {
+  closed: ClosedRows | undefined;
+  active: RowPart;
+  segments: Segment[];
+  keys: string[];
+  markers: TimelineMarker[];
+  lastTurnEndId: string | null;
 }
 
 const rowModels = new WeakMap<Item[], Map<number, RowModel>>();
 
-/** Rendering and scroll restoration share the model of the same immutable item snapshot. */
-function buildRows(items: Item[], running: boolean, dockRequests: boolean): RowModel {
-  const variant = Number(running) * 2 + Number(dockRequests);
-  let models = rowModels.get(items);
-  if (!models) {
-    models = new Map();
-    rowModels.set(items, models);
-  }
-  const cached = models.get(variant);
-  if (cached) return cached;
-  const visibleItems = items.filter(
-    (item) =>
+function buildPart(items: Item[], running: boolean, dockRequests: boolean, turnIds?: Set<string>): RowPart {
+  const visibleItems = items.filter((item) => {
+    if (turnIds && item.turnId) turnIds.add(item.turnId);
+    return (
       (item.type !== "agent_message" || item.streaming || item.text.trim() !== "") &&
       (item.type !== "reasoning" || item.streaming || item.text.trim() !== "") &&
-      !(dockRequests && isPendingRequest(item)),
-  );
+      !(dockRequests && isPendingRequest(item))
+    );
+  });
   const preambles = foldedPreambleIds(visibleItems, running);
   const segments = segment(visibleItems, running, preambles);
   let lastTurnEndId: string | null = null;
@@ -305,7 +316,70 @@ function buildRows(items: Item[], running: boolean, dockRequests: boolean): RowM
       break;
     }
   }
-  const model = { segments, answers: answersByTurn(items, running, preambles), lastTurnEndId, changedFiles: editedFilesByTurn(items) };
+  return {
+    segments,
+    keys: segments.map(rowKey),
+    answers: answersByTurn(items, running, preambles),
+    lastTurnEndId,
+    changedFiles: editedFilesByTurn(items),
+    markers: timelineMarkers(items),
+  };
+}
+
+/** A live update reuses the completed prefix unless it touched those items. */
+function buildRows(items: Item[], running: boolean, dockRequests: boolean): RowModel {
+  const variant = Number(running) * 2 + Number(dockRequests);
+  let models = rowModels.get(items);
+  if (!models) {
+    models = new Map();
+    rowModels.set(items, models);
+  }
+  const cached = models.get(variant);
+  if (cached) return cached;
+  const change = itemListChanges.get(items);
+  const previousItems = change?.previous.deref();
+  const previousModels = previousItems ? rowModels.get(previousItems) : undefined;
+  const previous = previousModels?.get(variant) ?? previousModels?.get(variant ^ 2);
+  const end = items.findLastIndex((item) => item.type === "turn_end") + 1;
+  const ordinal = items[end - 1]?.ordinal;
+  let closed: ClosedRows | undefined;
+  if (ordinal !== undefined && (end === items.length || ordinal < items[end]!.ordinal)) {
+    if (previous?.closed?.end === end && (change?.from ?? 0) >= end) {
+      closed = previous.closed;
+    } else {
+      const completed = end === items.length ? items : items.slice(0, end);
+      const turnIds = new Set<string>();
+      closed = { part: buildPart(completed, false, dockRequests, turnIds), end, ordinal, turnIds };
+    }
+  }
+  let tail = closed ? items.slice(end) : items;
+  // Edits can arrive late from a completed turn. Preserve whole-history grouping in that case.
+  if (closed && tail.some((item) => item.turnId && closed!.turnIds.has(item.turnId))) {
+    closed = undefined;
+    tail = items;
+  }
+  const active = buildPart(tail, running, dockRequests);
+  const stablePrefix = previous && previous.closed === closed;
+  const keys = stablePrefix && previous.active.keys.length === active.keys.length &&
+      active.keys.every((key, index) => key === previous.active.keys[index])
+    ? previous.keys
+    : closed ? (active.keys.length ? closed.part.keys.concat(active.keys) : closed.part.keys) : active.keys;
+  const markers = stablePrefix && previous.active.markers.length === active.markers.length &&
+      active.markers.every((marker, index) => {
+        const prior = previous.active.markers[index]!;
+        return prior.id === marker.id && prior.ordinal === marker.ordinal &&
+          prior.approval === marker.approval && prior.label === marker.label;
+      })
+    ? previous.markers
+    : closed ? (active.markers.length ? closed.part.markers.concat(active.markers) : closed.part.markers) : active.markers;
+  const model = {
+    closed,
+    active,
+    segments: closed ? (active.segments.length ? closed.part.segments.concat(active.segments) : closed.part.segments) : active.segments,
+    keys,
+    markers,
+    lastTurnEndId: active.lastTurnEndId ?? closed?.part.lastTurnEndId ?? null,
+  };
   models.set(variant, model);
   return model;
 }
@@ -565,7 +639,7 @@ const TimelineRows = memo(function TimelineRows({ rows, previous, bottom, model,
   const hasMore = useStore((s) => !!s.open[threadId]?.hasMore);
   const editable = useMemo(() => (canEdit ? turnOpeners(loaded, hasMore) : new Set<string>()), [canEdit, loaded, hasMore]);
   const observed = useStore((s) => !!(s.threads[threadId] ?? s.open[threadId]?.summary)?.live) || running;
-  const { answers, lastTurnEndId, changedFiles } = model;
+  const { lastTurnEndId } = model;
   const { lastUserMessageId, latestTurnStart } = useMemo(() => {
     const latest = loaded.findLast((item) => item.type === "user_message");
     return {
@@ -626,6 +700,9 @@ const TimelineRows = memo(function TimelineRows({ rows, previous, bottom, model,
           const isLastTurn = current.item.type === "turn_end" && current.item.id === lastTurnEndId;
           const fork = forkFor(current.item, isLastTurn);
           const item = current.item;
+          const { answers, changedFiles } = model.closed && item.ordinal <= model.closed.ordinal
+            ? model.closed.part
+            : model.active;
           const answer = item.type === "turn_end" ? answers.ends.get(item.id) : answers.fallbacks.get(item.id);
           const readAnswer = answer ? () => answers.read(answer) : undefined;
           const { turnId } = item;
@@ -766,8 +843,9 @@ function RewindFilesDialog({
     actions
       .rewindFiles(threadId, userMessageId, false)
       .then((result) => {
+        const skippedLinks = Array.isArray(result.skippedLinks) ? result.skippedLinks.length : result.skippedLinks;
         if (!result.canRewind) setState({ phase: "ready", result });
-        else if (result.skippedLinks > 0) setState({ phase: "skipped", count: result.skippedLinks });
+        else if (skippedLinks > 0) setState({ phase: "skipped", count: skippedLinks });
         else {
           toast.success(t("history.rewound"));
           onClose();
@@ -942,12 +1020,12 @@ function ScrollingTimeline({
   const effectiveStartRef = useRef(effectiveStart);
   effectiveStartRef.current = effectiveStart;
   const windowRows = useMemo(() => ({
-    keys: segments.map(rowKey),
+    keys: model.keys,
     estimate: (index: number) => {
       const row = segments[index]!;
       return row.kind === "group" || row.item.type === "turn_end" ? 48 : 104;
     },
-  }), [segments]);
+  }), [model.keys]);
   const canLoadMore = firstRow > 0 || !!thread?.hasMore;
   const restoreAnchorId = restoreAnchorRef.current?.itemId;
   const savedAnchor = !restoredRef.current && restoreAnchorId
@@ -963,7 +1041,7 @@ function ScrollingTimeline({
   const reconcileViewportRef = useRef(reconcileViewport);
   reconcileViewportRef.current = reconcileViewport;
   const rows = useMemo(() => segments.slice(windowStart, windowEnd), [segments, windowStart, windowEnd]);
-  const markers = useMemo(() => isPrimary ? timelineMarkers(items) : [], [isPrimary, items]);
+  const markers = isPrimary ? model.markers : [];
 
   const renderedRow = useCallback((scroller: HTMLElement, itemId: string) => {
     const item = threadEvents.get(threadId)?.items.get(itemId);

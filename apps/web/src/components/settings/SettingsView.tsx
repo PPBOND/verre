@@ -931,7 +931,7 @@ function RemoteSection() {
   };
 
   const address = remote?.externalUrl ?? remote?.tailscale.serveUrl ?? remote?.lanUrl;
-  const tailscaleSetup = !!remote && !remoteClient && !address && !tailscaleReady(remote.tailscale);
+  const tailscaleSetup = !!remote && !remoteClient && !address && !remote.tailscale.statusError && !tailscaleReady(remote.tailscale);
   useEffect(() => {
     if (!tailscaleSetup) return;
     const recheck = () => {
@@ -977,10 +977,10 @@ function RemoteSection() {
           </Row> : null}
           {!address ? <Row
             label={t("settings.tailscale")}
-            hint={t("settings.remoteEnableHint")}
+            hint={tailscale.statusError ?? t("settings.remoteEnableHint")}
           >
             <Badge variant={!tailscale.installed ? "error" : tailscale.running ? "success" : "warning"}>
-              {!tailscale.installed ? t("settings.tailscaleMissing") : tailscale.running ? t("settings.tailscaleRunning") : t("settings.tailscaleStopped")}
+              {tailscale.statusError ? t("settings.tailscaleStatusError") : !tailscale.installed ? t("settings.tailscaleMissing") : tailscale.running ? t("settings.tailscaleRunning") : t("settings.tailscaleStopped")}
             </Badge>
             {tailscale.running ? <Button size="sm" variant="outline" disabled={busy} onClick={() => set({ enabled: true, tailscaleServe: true, lan: false })}>
               {t("settings.tailscaleServe")}

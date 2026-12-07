@@ -3,7 +3,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rusqlite::{
@@ -104,7 +104,8 @@ struct IndexReaders {
 
 struct ReadConnection {
     path: PathBuf,
-    connection: OnceLock<Option<Mutex<Connection>>>,
+    connection: OnceLock<Mutex<Connection>>,
+    retry_at: Mutex<Option<Instant>>,
 }
 
 impl ReadConnection {
@@ -112,21 +113,39 @@ impl ReadConnection {
         Self {
             path,
             connection: OnceLock::new(),
+            retry_at: Mutex::new(None),
         }
     }
 
     fn connection(&self) -> Option<&Mutex<Connection>> {
-        self.connection
-            .get_or_init(|| {
-                let connection = Connection::open_with_flags(
-                    &self.path,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )
-                .ok()?;
-                connection.busy_timeout(Duration::from_secs(5)).ok()?;
-                Some(Mutex::new(connection))
-            })
-            .as_ref()
+        if let Some(connection) = self.connection.get() {
+            return Some(connection);
+        }
+        let mut retry_at = self.retry_at.lock().unwrap();
+        if let Some(connection) = self.connection.get() {
+            return Some(connection);
+        }
+        if retry_at.is_some_and(|deadline| Instant::now() < deadline) {
+            return None;
+        }
+        let opened = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .and_then(|connection| {
+            connection.busy_timeout(Duration::from_secs(5))?;
+            Ok(connection)
+        });
+        match opened {
+            Ok(connection) => Some(self.connection.get_or_init(|| Mutex::new(connection))),
+            Err(error) => {
+                if retry_at.is_none() {
+                    eprintln!("Verre could not open a read-only index connection: {error}");
+                }
+                *retry_at = Some(Instant::now() + Duration::from_secs(5));
+                None
+            }
+        }
     }
 }
 
@@ -2076,5 +2095,17 @@ mod tests {
 
         let upgraded = Index::open(root.path()).unwrap();
         assert_eq!(indexed(&upgraded), None);
+    }
+
+    #[test]
+    fn reader_retries_after_a_transient_open_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("index.db");
+        let reader = ReadConnection::new(path.clone());
+        assert!(reader.connection().is_none());
+        drop(Connection::open(path).unwrap());
+        assert!(reader.connection().is_none());
+        *reader.retry_at.lock().unwrap() = Some(Instant::now());
+        assert!(reader.connection().is_some());
     }
 }

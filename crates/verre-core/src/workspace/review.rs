@@ -1,7 +1,9 @@
 use std::{
-    io::{BufRead, BufReader, Read},
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     sync::Arc,
+    time::SystemTime,
 };
 
 use sha2::{Digest, Sha256};
@@ -22,7 +24,68 @@ const CONTEXT_SCAN_LIMIT: usize = 8 * 1024 * 1024;
 const CONTEXT_LINE_STRIDE: usize = 128;
 
 #[derive(Default)]
-pub(crate) struct ContextCache(tokio::sync::Mutex<Option<OldContext>>);
+pub(crate) struct ContextCache {
+    old: tokio::sync::Mutex<Option<OldContext>>,
+    review: tokio::sync::Mutex<Option<CachedReview>>,
+}
+
+struct CachedReview {
+    root: PathBuf,
+    head: String,
+    requested_path: String,
+    requested_old_path: Option<String>,
+    inputs: ReviewInputs,
+    result: Arc<GitReviewResult>,
+}
+
+type Stamp = Option<(SystemTime, u64)>;
+
+#[derive(PartialEq, Eq)]
+struct ReviewInputs {
+    file: (PathBuf, Stamp),
+    old_file: Option<(PathBuf, Stamp)>,
+    index: (PathBuf, Stamp),
+    attributes: Vec<Stamp>,
+}
+
+fn stamp(path: &Path) -> io::Result<Stamp> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(Some((metadata.modified()?, metadata.len()))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn review_inputs(root: &Path, raw: &str, old: Option<&str>) -> Option<ReviewInputs> {
+    let read = |raw| {
+        let (_, path) = checked_path(root, raw).ok()?;
+        let stamp = stamp(&path).ok()?;
+        Some((path, stamp))
+    };
+    let file = read(raw)?;
+    let old_file = match old {
+        Some(old) => Some(read(old)?),
+        None => None,
+    };
+    let dotgit = root.join(".git");
+    let gitdir = if dotgit.is_dir() {
+        dotgit
+    } else {
+        let mut link = String::new();
+        File::open(dotgit).ok()?.take(4096).read_to_string(&mut link).ok()?;
+        let path = Path::new(link.trim_end_matches(['\n', '\r']).strip_prefix("gitdir: ")?);
+        root.join(path)
+    };
+    let index = gitdir.join("index");
+    let index = (index.clone(), stamp(&index).ok()?);
+    let mut attributes = vec![stamp(&gitdir.join("config")).ok()?, stamp(&gitdir.join("info/attributes")).ok()?];
+    for (path, _) in std::iter::once(&file).chain(old_file.as_ref()) {
+        for dir in path.parent()?.ancestors().take_while(|dir| dir.starts_with(root)) {
+            attributes.push(stamp(&dir.join(".gitattributes")).ok()?);
+        }
+    }
+    Some(ReviewInputs { file, old_file, index, attributes })
+}
 
 struct OldContext {
     root: PathBuf,
@@ -188,12 +251,12 @@ impl Repository {
             }
             paths.push(old);
         }
+        // The command runs at the worktree root. Older Git rejects --no-relative.
         let mut args = vec![
             "diff",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
-            "--no-relative",
             "--word-diff=none",
             "--submodule=short",
             "--ignore-submodules=dirty",
@@ -347,10 +410,40 @@ impl Repository {
             return Ok(Vec::new());
         };
         let commit = head.line().to_owned();
-        let latest = self
-            .clone()
-            .review_at(&params.path, params.old_path.as_deref(), Some(head), None)
-            .await?;
+        let inputs = review_inputs(self.root(), &params.path, params.old_path.as_deref());
+        let cached = {
+            let cache = cache.review.lock().await;
+            cache.as_ref().filter(|entry| {
+                entry.root == self.root()
+                    && entry.head == commit
+                    && entry.requested_path == params.path
+                    && entry.requested_old_path == params.old_path
+                    && inputs.as_ref() == Some(&entry.inputs)
+            }).map(|entry| entry.result.clone())
+        };
+        let latest = if let Some(result) = cached {
+            result
+        } else {
+            let mut result = self
+                .clone()
+                .review_at(&params.path, params.old_path.as_deref(), Some(head), None)
+                .await?;
+            result.rows = Vec::new();
+            let result = Arc::new(result);
+            if let Some(inputs) = inputs {
+                if review_inputs(self.root(), &params.path, params.old_path.as_deref()).as_ref() == Some(&inputs) {
+                    *cache.review.lock().await = Some(CachedReview {
+                        root: self.root().to_owned(),
+                        head: commit.clone(),
+                        requested_path: params.path.clone(),
+                        requested_old_path: params.old_path.clone(),
+                        inputs,
+                        result: result.clone(),
+                    });
+                }
+            }
+            result
+        };
         if latest.snapshot != params.snapshot {
             return Err(bad_request(
                 "The reviewed snapshot changed. Refresh the diff",
@@ -368,12 +461,12 @@ impl Repository {
                         .is_some_and(|end| gap.count.is_none_or(|count| end <= count))
             })
             .ok_or_else(|| bad_request("The requested rows are outside an unchanged gap"))?;
-        let Some(old_path) = latest.old_path else {
+        let Some(old_path) = &latest.old_path else {
             return Ok(Vec::new());
         };
         let spec = format!("{commit}:{old_path}");
         let old_read = async {
-            let mut cached = cache.0.lock().await;
+            let mut cached = cache.old.lock().await;
             if let Some(entry) = cached
                 .as_ref()
                 .filter(|entry| entry.root == self.root() && entry.object == spec)

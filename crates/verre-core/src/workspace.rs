@@ -295,11 +295,20 @@ impl Repository {
     }
 
     pub(crate) async fn worktrees(&self) -> Result<WorktreesResult> {
+        // Older Windows Git lacks -z. Windows paths cannot contain line breaks.
+        let (args, separator): (&[&str], u8) = if cfg!(windows) {
+            (
+                &["-c", "core.quotepath=false", "worktree", "list", "--porcelain"],
+                b'\n',
+            )
+        } else {
+            (&["worktree", "list", "--porcelain", "-z"], 0)
+        };
         let output = self
-            .run(&["worktree", "list", "--porcelain", "-z"], usize::MAX)
+            .run(args, usize::MAX)
             .await?
             .ok_or_else(|| internal("Could not list Git worktrees"))?;
-        Ok(parse_worktrees(&output.data, &self.root))
+        Ok(parse_worktrees(&output.data, &self.root, separator))
     }
 }
 
@@ -319,12 +328,18 @@ pub async fn git_diff(cwd: &Path, rel_path: &str) -> Result<GitDiffResult> {
         .await
 }
 
-fn parse_worktrees(data: &[u8], root: &Path) -> WorktreesResult {
+fn parse_worktrees(data: &[u8], root: &Path, separator: u8) -> WorktreesResult {
     let mut result = WorktreesResult {
         is_repo: true,
         ..Default::default()
     };
-    let mut fields = data.split(|byte| *byte == 0);
+    let mut fields = data.split(|byte| *byte == separator).map(|line| {
+        if separator == b'\n' {
+            line.strip_suffix(b"\r").unwrap_or(line)
+        } else {
+            line
+        }
+    });
     while let Some(path) = fields.find_map(|field| field.strip_prefix(b"worktree ")) {
         let path = files::normalize(Path::new(String::from_utf8_lossy(path).as_ref()));
         let is_main = result.main_root.is_none();
@@ -1511,7 +1526,8 @@ mod tests {
             .is_none());
         let main = temp.path().join("main repo");
         fs::create_dir(&main).unwrap();
-        git(&main, &["init", "--initial-branch=verre-main"]);
+        git(&main, &["init", "-q"]);
+        git(&main, &["symbolic-ref", "HEAD", "refs/heads/verre-main"]);
         git(
             &main,
             &[
@@ -1532,11 +1548,11 @@ mod tests {
                 "add",
                 "-b",
                 "verre-linked",
-                "../linked checkout",
+                "../linked 中文 checkout",
             ],
         );
         git(&main, &["worktree", "add", "--detach", "../detached"]);
-        let linked = files::normalize(&temp.path().join("linked checkout"));
+        let linked = files::normalize(&temp.path().join("linked 中文 checkout"));
         fs::create_dir(linked.join("nested")).unwrap();
         let index = fs::read(main.join(".git/index")).unwrap();
         let worktrees = Repository::discover(&linked.join("nested"))

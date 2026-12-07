@@ -1,5 +1,5 @@
-import { ChevronRightIcon, FileDiffIcon, XIcon } from "lucide-react";
-import { useMemo, useState } from "react";
+import { ChevronRightIcon, FileDiffIcon, PanelRightCloseIcon, PanelRightOpenIcon, XIcon } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
 import type { Item, ToolContent } from "~/api/types";
 import { useT } from "~/i18n";
 import { cn } from "~/lib/utils";
@@ -11,6 +11,7 @@ import { OpenFileButton } from "../OpenFileButton";
 import { Button } from "../ui/button";
 import { Tip } from "../ui/overlay";
 import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
+import { ChangedFilesTree, Counts } from "./ChangedFilesTree";
 
 type DiffContent = Extract<ToolContent, { type: "diff" }>;
 
@@ -105,17 +106,6 @@ function splitPath(path: string) {
   return index < 0 ? { dir: "", name: path } : { dir: path.slice(0, index + 1), name: path.slice(index + 1) };
 }
 
-export function Counts({ additions, deletions }: { additions: number | null; deletions: number | null }) {
-  if (!additions && !deletions) return null;
-  return (
-    <span className="shrink-0 font-mono text-xs tabular-nums">
-      {additions ? <span className="text-diff-addition-foreground">+{additions}</span> : null}
-      {additions && deletions ? " " : null}
-      {deletions ? <span className="text-diff-deletion-foreground">−{deletions}</span> : null}
-    </span>
-  );
-}
-
 function FileRow({
   path,
   additions,
@@ -174,6 +164,18 @@ export function ChangesPanel({ threadId, turnId, path }: { threadId: string; tur
     [normalizePathKey(`${git?.root}/${file.path}`), file.path])), [git]);
   const edited = useEditedFiles(threadId, turnId);
   const [open, setOpen] = useState<Record<string, boolean>>(() => path ? { [`e:${path}`]: true } : {});
+  const [selected, setSelected] = useState(path);
+  const [treeVisible, setTreeVisible] = useState(true);
+  const rows = useRef(new Map<string, HTMLDivElement>());
+  const treeControl = t(treeVisible ? "changes.hideTree" : "changes.showTree");
+  const showTree = edited.length > 0;
+
+  function revealFile(filePath: string) {
+    setSelected(filePath);
+    const key = `e:${filePath}`;
+    setOpen((current) => current[key] ? current : { ...current, [key]: true });
+    requestAnimationFrame(() => rows.current.get(filePath)?.scrollIntoView({ block: "start" }));
+  }
 
   return (
     <>
@@ -181,6 +183,11 @@ export function ChangesPanel({ threadId, turnId, path }: { threadId: string; tur
         <FileDiffIcon className="size-4 shrink-0 text-muted-foreground" />
         <span className="text-sm font-medium">{t(turnId ? "changes.turn" : "changes.title")}</span>
         <span className="flex-1" />
+        {showTree ? (
+          <Button size="icon-sm" variant="ghost" aria-label={treeControl} title={treeControl} aria-expanded={treeVisible} onClick={() => setTreeVisible(!treeVisible)}>
+            {treeVisible ? <PanelRightCloseIcon /> : <PanelRightOpenIcon />}
+          </Button>
+        ) : null}
         <Tip label={t("common.close")}>
           <Button size="icon-sm" variant="ghost" aria-label={t("common.close")} onClick={actions.closeDrawer}>
             <XIcon />
@@ -188,30 +195,36 @@ export function ChangesPanel({ threadId, turnId, path }: { threadId: string; tur
         </Tip>
       </div>
       <ThreadCwdContext value={cwd}>
-        <div className="min-h-0 flex-1 overflow-y-auto p-2">
-          {!cwd ? (
-            <p className="px-2 py-6 text-center text-sm text-muted-foreground">{t("changes.noFolder")}</p>
-          ) : edited.length === 0 ? (
-            <p className="px-2 py-6 text-center text-sm text-muted-foreground">{t("changes.notRepoEmpty")}</p>
-          ) : (
-            <>
-                  <div className="mb-1 px-2 pt-1 pb-1.5 text-xs text-muted-foreground">
-                    {turnId ? t("changes.pill", { n: edited.length }) : t("changes.notRepo")}
-                  </div>
-                  {edited.map((file) => {
-                    const absolute = /^(?:[a-z]:[\\/]|[\\/])/i.test(file.path) ? file.path : `${cwd}/${file.path.replace(/^\.[\\/]/, "")}`;
-                    const gitPath = gitPaths.get(normalizePathKey(absolute));
-                    return (
-                    <div key={file.path}>
+        <div className="flex min-h-0 flex-1">
+          <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-2">
+            {edited.length === 0 ? (
+              <p className="px-2 py-6 text-center text-sm text-muted-foreground">{t(cwd ? "changes.notRepoEmpty" : "changes.noFolder")}</p>
+            ) : (
+              <>
+                <div className="mb-1 px-2 pt-1 pb-1.5 text-xs text-muted-foreground">
+                  {turnId ? t("changes.pill", { n: edited.length }) : t("changes.notRepo")}
+                </div>
+                {edited.map((file) => {
+                  const absolute = !cwd || /^(?:[a-z]:[\\/]|[\\/])/i.test(file.path) ? file.path : `${cwd}/${file.path.replace(/^\.[\\/]/, "")}`;
+                  const gitPath = gitPaths.get(normalizePathKey(absolute));
+                  const key = `e:${file.path}`;
+                  return (
+                    <div key={file.path} ref={(element) => {
+                      if (element) rows.current.set(file.path, element);
+                      else rows.current.delete(file.path);
+                    }}>
                       <FileRow
                         path={file.path}
                         additions={file.additions}
                         deletions={file.deletions}
-                        open={!!open[`e:${file.path}`]}
-                        onToggle={() => setOpen((current) => ({ ...current, [`e:${file.path}`]: !current[`e:${file.path}`] }))}
+                        open={!!open[key]}
+                        onToggle={() => {
+                          setSelected(file.path);
+                          setOpen((current) => ({ ...current, [key]: !current[key] }));
+                        }}
                         openCwd={cwd}
                       />
-                      {open[`e:${file.path}`] ? (
+                      {open[key] ? (
                         <Expanded>
                           {gitPath ? (
                             <div className="flex justify-end border-b px-2 py-1">
@@ -228,10 +241,19 @@ export function ChangesPanel({ threadId, turnId, path }: { threadId: string; tur
                         </Expanded>
                       ) : null}
                     </div>
-                    );
-                  })}
-            </>
-          )}
+                  );
+                })}
+              </>
+            )}
+          </div>
+          {showTree ? (
+            <aside data-edited-tree className={cn("w-[clamp(8rem,28%,19rem)] shrink-0 flex-col border-s", treeVisible ? "flex" : "hidden")}>
+              <div className="shrink-0 border-b px-3 py-2 text-xs font-medium">{t("changes.pill", { n: edited.length })}</div>
+              <div className="min-h-0 flex-1 overflow-auto p-2">
+                <ChangedFilesTree files={edited} cwd={cwd} selected={selected} onSelect={revealFile} />
+              </div>
+            </aside>
+          ) : null}
         </div>
       </ThreadCwdContext>
     </>

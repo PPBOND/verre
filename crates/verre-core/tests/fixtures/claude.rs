@@ -77,10 +77,33 @@ pub async fn exercise() {
         client.call("threads.open", thread.clone()).await["thread"]["live"],
         true
     );
-    let result = client.call("threads.rewindFiles", checkpoint).await;
+    let result = client.call("threads.rewindFiles", checkpoint.clone()).await;
     assert_eq!(result["canRewind"], true);
     assert_eq!(result["dryRun"], false);
     assert_eq!(result["skippedLinks"], 1);
+    let skipped_notice_count = |opened: &Value| {
+        opened["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| {
+                item["type"] == "notice"
+                    && item["text"].as_str().is_some_and(|text| text.contains("File rewind skipped"))
+            })
+            .count()
+    };
+    assert_eq!(
+        skipped_notice_count(&client.call("threads.open", thread.clone()).await),
+        1
+    );
+    let mut modern = checkpoint;
+    modern["displaysSkippedLinks"] = json!(true);
+    let applied = client.call("threads.rewindFiles", modern).await;
+    assert_eq!(applied["skippedLinks"], 1);
+    assert_eq!(
+        skipped_notice_count(&client.call("threads.open", thread.clone()).await),
+        1
+    );
     client.call("threads.detach", thread.clone()).await;
 
     let options = set_option(&mut client, "effort", "low").await;

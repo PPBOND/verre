@@ -519,7 +519,11 @@ impl Core {
         tokio::spawn(async move {
             core.thread(&params.thread_id)
                 .await?
-                .rewind_files(&params.user_message_id, params.dry_run)
+                .rewind_files(
+                    &params.user_message_id,
+                    params.dry_run,
+                    params.displays_skipped_links.unwrap_or(false),
+                )
                 .await
         })
         .await

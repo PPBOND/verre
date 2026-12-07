@@ -1359,7 +1359,7 @@ impl Thread {
         }
     }
 
-    pub(crate) fn cancel_queued(&self, queue_id: &str) -> Result<()> {
+    pub(crate) fn cancel_queued(&self, queue_id: &str) -> Result<bool> {
         let mut state = self.state.lock().unwrap();
         if state.steering_queue.as_deref() == Some(queue_id) {
             return Err(AgentError::new(
@@ -1367,8 +1367,7 @@ impl Thread {
                 "This message is being sent.",
             ));
         }
-        state.remove_queued(&self.core(), queue_id);
-        Ok(())
+        Ok(state.remove_queued(&self.core(), queue_id))
     }
 
     pub(crate) async fn steer_queued(&self, queue_id: &str) -> Result<()> {
@@ -1717,6 +1716,7 @@ impl Thread {
         self: &Arc<Self>,
         user_message_id: &str,
         dry_run: bool,
+        displays_skipped_links: bool,
     ) -> Result<RewindFilesResult> {
         let _operation = self.operations.lock().await;
         let summary = self.state.lock().unwrap().editable_history()?;
@@ -1732,7 +1732,17 @@ impl Thread {
         }
         let session = self.attach(None).await?;
         let _guard = registry.enter(&summary.agent_id, true).await?;
-        session.rewind_files(user_message_id, dry_run).await
+        let result = session.rewind_files(user_message_id, dry_run).await?;
+        if !dry_run && !displays_skipped_links && result.can_rewind && result.skipped_links > 0 {
+            let mut state = self.state.lock().unwrap();
+            let event = state.notice_with_level(
+                NoticeLevel::Warning,
+                format!("File rewind skipped {} files because of links in their paths.", result.skipped_links),
+            );
+            state.emit(&core, event);
+            state.changed(&core);
+        }
+        Ok(result)
     }
 
     pub(crate) async fn purge(self: &Arc<Self>) -> Result<()> {
@@ -1905,15 +1915,21 @@ impl Thread {
 
     pub(crate) fn raw(&self, params: ThreadRawParams) -> Result<ThreadRawResult> {
         let session = self.state.lock().unwrap().session.clone();
-        let mut entries = if let Some(session) = session {
-            session.wire_log().snapshot()
+        let limit = page_limit(params.limit, 500, 5000);
+        let (mut entries, cursor, append, retained) = if let Some(session) = session {
+            let page = session.wire_log().read_page(params.cursor.as_deref(), limit);
+            (page.entries, Some(page.cursor), page.append, Some(page.retained as u32))
         } else {
-            self.core().home.read_raw(&params.thread_id)?
+            (self.core().home.read_raw(&params.thread_id)?, None, false, None)
         };
-        let prefix = raw_prefix_len(&entries);
-        let limit = page_limit(params.limit, 500, 5000).max(prefix);
-        entries.drain(prefix..prefix.max(entries.len().saturating_sub(limit - prefix)));
-        Ok(ThreadRawResult { entries })
+        let prefix_len = if append {
+            None
+        } else {
+            let prefix = raw_prefix_len(&entries);
+            entries.drain(prefix..prefix.max(entries.len().saturating_sub(limit.saturating_sub(prefix))));
+            Some(prefix as u32)
+        };
+        Ok(ThreadRawResult { entries, cursor, append: Some(append), prefix_len, retained })
     }
 
     fn persist_log(
@@ -2578,17 +2594,18 @@ impl Timeline {
                 .is_some_and(|at| at.elapsed() >= INDEX_TEXT_IDLE)
     }
 
-    fn remove_queued(&mut self, core: &Core, queue_id: &str) {
-        let before = self.queue.len();
-        self.queue.retain(|entry| entry.id != queue_id);
-        if self.queue.len() != before {
-            self.emit(
-                core,
-                ThreadEvent::Queue {
-                    messages: self.queue.iter().cloned().collect(),
-                },
-            );
-        }
+    fn remove_queued(&mut self, core: &Core, queue_id: &str) -> bool {
+        let Some(index) = self.queue.iter().position(|entry| entry.id == queue_id) else {
+            return false;
+        };
+        let _ = self.queue.remove(index);
+        self.emit(
+            core,
+            ThreadEvent::Queue {
+                messages: self.queue.iter().cloned().collect(),
+            },
+        );
+        true
     }
 
     fn notice(&mut self, text: String) -> ThreadEvent {

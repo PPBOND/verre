@@ -1,9 +1,10 @@
 import { CopyIcon, RefreshCwIcon, XIcon } from "lucide-react";
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { client } from "~/api/client";
 import type { RawEntry } from "~/api/types";
 import { htmlLangTag, useLang, useT } from "~/i18n";
 import { clockTime } from "~/lib/format";
+import { pageVisible } from "~/lib/desktopChrome";
 import { cn, copyText } from "~/lib/utils";
 import { actions, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
@@ -14,6 +15,18 @@ import { useHeaderChromeClass, useWindowDragProps } from "./WindowChrome";
 
 type Direction = RawEntry["direction"];
 const DIRECTIONS: Direction[] = ["spawn", "sent", "received", "stderr"];
+const LOG_LIMIT = 2000;
+const keys = new WeakMap<RawEntry, number>();
+let nextKey = 0;
+
+function entryKey(entry: RawEntry) {
+  let key = keys.get(entry);
+  if (key === undefined) {
+    key = ++nextKey;
+    keys.set(entry, key);
+  }
+  return key;
+}
 
 const directionClass: Record<Direction, string> = {
   sent: "bg-info/10 text-info-foreground",
@@ -56,22 +69,56 @@ export function RawLogPanel({ threadId }: { threadId: string }) {
   const [loading, setLoading] = useState(false);
   const version = useStore((s) => `${s.open[threadId]?.items.length ?? 0}:${s.open[threadId]?.summary.status ?? ""}`);
   const listRef = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+  const read = useMemo(() => ({
+    cursor: undefined as string | undefined,
+    prefix: 0,
+    active: true,
+    pending: false,
+    again: false,
+  }), [threadId]);
 
   const load = useCallback(async () => {
+    if (!read.active || !pageVisible()) return;
+    if (read.pending) {
+      read.again = true;
+      return;
+    }
+    read.pending = true;
     setLoading(true);
     try {
-      const result = await client().request("threads.raw", { threadId, limit: 2000 });
-      setEntries(result.entries);
+      do {
+        read.again = false;
+        const result = await client().request("threads.raw", { threadId, limit: LOG_LIMIT, cursor: read.cursor });
+        if (!read.active) return;
+        read.cursor = result.cursor;
+        if (!result.append) read.prefix = result.prefixLen ?? 0;
+        if (result.append && result.entries.length === 0) continue;
+        const list = listRef.current;
+        follow.current = !list || list.scrollHeight - list.clientHeight - list.scrollTop < 24;
+        const prefix = read.prefix;
+        setEntries((previous) => {
+          if (!result.append || !previous) return result.entries;
+          const budget = Math.max(prefix, Math.min(LOG_LIMIT, result.retained ?? LOG_LIMIT));
+          const additions = result.entries.slice(Math.max(0, result.entries.length - budget + prefix));
+          const keep = Math.max(prefix, previous.length - budget + prefix + additions.length);
+          return [...previous.slice(0, prefix), ...previous.slice(keep), ...additions];
+        });
+      } while (read.again && pageVisible());
     } catch (error) {
-      toast.error(errorMessage(error));
+      if (read.active) toast.error(errorMessage(error));
     } finally {
-      setLoading(false);
+      read.pending = false;
+      if (read.active) setLoading(false);
     }
-  }, [threadId]);
+  }, [threadId, read]);
 
   useEffect(() => {
+    read.active = true;
+    follow.current = true;
     setEntries(null);
-  }, [threadId]);
+    return () => { read.active = false; };
+  }, [read]);
 
   useEffect(() => {
     const handle = setTimeout(() => void load(), 150);
@@ -79,8 +126,18 @@ export function RawLogPanel({ threadId }: { threadId: string }) {
   }, [load, version]);
 
   useEffect(() => {
+    const onVisibility = () => { if (pageVisible()) void load(); };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("verre:window-visibility", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("verre:window-visibility", onVisibility);
+    };
+  }, [load]);
+
+  useLayoutEffect(() => {
     const list = listRef.current;
-    if (list) list.scrollTop = list.scrollHeight;
+    if (list && follow.current) list.scrollTop = list.scrollHeight;
   }, [entries]);
 
   const shown = (entries ?? []).filter((entry) => !filter || entry.direction === filter);
@@ -140,7 +197,7 @@ export function RawLogPanel({ threadId }: { threadId: string }) {
             {entries[0]?.direction !== "spawn" ? (
               <p className="border-b px-4 py-2 font-sans text-xs text-muted-foreground">{t("raw.dropped")}</p>
             ) : null}
-            {shown.map((entry, index) => <RawLine key={`${entry.ts}-${index}`} entry={entry} />)}
+            {shown.map((entry) => <RawLine key={entryKey(entry)} entry={entry} />)}
           </>
         )}
       </div>

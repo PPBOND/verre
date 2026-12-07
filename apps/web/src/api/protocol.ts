@@ -108,6 +108,7 @@ export interface Methods {
   "threads.start": [ThreadStartParams, ThreadResult];
   "threads.send": [ThreadSendParams, Empty];
   "threads.cancelQueued": [ThreadQueueCancelParams, Empty];
+  "threads.editQueued": [ThreadQueueCancelParams, Empty];
   "threads.steerQueued": [ThreadQueueCancelParams, Empty];
   "threads.fork": [ThreadForkParams, ThreadResult];
   "threads.interrupt": [ThreadIdParams, Empty];
