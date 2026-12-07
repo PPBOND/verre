@@ -808,11 +808,11 @@ fn apply_stats(files: &mut [GitFileChange], data: &[u8]) {
     }
 }
 
-fn has_git_component(path: &Path) -> bool {
+pub(crate) fn has_git_component(path: &Path) -> bool {
     path.iter().any(|part| part.eq_ignore_ascii_case(".git"))
 }
 
-fn relative_path(path: &str) -> Result<PathBuf> {
+pub(crate) fn relative_path(path: &str) -> Result<PathBuf> {
     let path_buf = Path::new(path);
     if !path_buf
         .components()
@@ -834,7 +834,7 @@ fn relative_path(path: &str) -> Result<PathBuf> {
         .collect())
 }
 
-fn contained_path(root: &Path, path: &Path) -> Result<PathBuf> {
+pub(crate) fn contained_path(root: &Path, path: &Path) -> Result<PathBuf> {
     let target = root.join(path);
     let mut existing = target.as_path();
     loop {

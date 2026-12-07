@@ -15,7 +15,7 @@ use verre_agent_api::{AgentError, Result, SessionRecord};
 use verre_proto::{rpc::*, *};
 
 use crate::{
-    bad_request, files,
+    bad_request, files, git,
     home::{AgentState, Home},
     internal, not_found, now, page_limit, rate_limits,
     registry::Registry,
@@ -60,6 +60,7 @@ pub struct Core {
     pub(crate) sessions: Sessions,
     pub(crate) history_edits: tokio::sync::RwLock<()>,
     git_context: review::ContextCache,
+    git: Arc<git::Caches>,
     #[cfg(feature = "codex")]
     pub(crate) codex_rollouts: RwLock<Option<crate::history::CodexRollouts>>,
     pub(crate) events: broadcast::Sender<Arc<ServerEvent>>,
@@ -134,6 +135,7 @@ impl Core {
             sessions: Sessions::default(),
             history_edits: tokio::sync::RwLock::default(),
             git_context: review::ContextCache::default(),
+            git: Arc::default(),
             #[cfg(feature = "codex")]
             codex_rollouts: RwLock::default(),
             events: broadcast::channel(1024).0,
@@ -528,6 +530,73 @@ impl Core {
         })
         .await
         .map_err(internal)?
+    }
+
+    pub(crate) async fn git_log(
+        self: &Arc<Self>,
+        cwd: &Path,
+        params: GitLogParams,
+        remote: bool,
+    ) -> Result<GitLogResult> {
+        self.with_git(cwd, remote, move |caches, repo| caches.log(repo, &params))
+            .await
+    }
+
+    pub(crate) async fn git_commit(
+        self: &Arc<Self>,
+        cwd: &Path,
+        params: GitCommitParams,
+        remote: bool,
+    ) -> Result<GitCommitResult> {
+        self.with_git(cwd, remote, move |caches, repo| {
+            caches.commit(repo, &params)
+        })
+        .await
+    }
+
+    pub(crate) async fn git_blame(
+        self: &Arc<Self>,
+        cwd: &Path,
+        params: GitBlameParams,
+        remote: bool,
+    ) -> Result<GitBlameResult> {
+        self.with_git(cwd, remote, move |caches, repo| caches.blame(repo, &params))
+            .await
+    }
+
+    /// Runs `work` on a worker thread with the work tree containing `cwd`, which remote clients may
+    /// reach only inside a known project, then schedules the sweep that drops idle walks.
+    async fn with_git<T: Send + 'static>(
+        &self,
+        cwd: &Path,
+        remote: bool,
+        work: impl FnOnce(&git::Caches, &git::Repo) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let projects = remote.then(|| self.projects()).transpose()?;
+        let caches = self.git.clone();
+        let cwd = cwd.to_owned();
+        let result = tokio::task::spawn_blocking(move || {
+            let repo = git::Repo::open(&cwd)?
+                .ok_or_else(|| bad_request("Workspace is not inside a Git work tree"))?;
+            if let Some(projects) = &projects {
+                check_project_path(repo.root(), projects)?;
+            }
+            work(&caches, &repo)
+        })
+        .await
+        .map_err(internal)?;
+        if self.git.start_sweeper() {
+            let caches = self.git.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(git::IDLE).await;
+                    if !caches.sweep() {
+                        break;
+                    }
+                }
+            });
+        }
+        result
     }
 
     async fn remote_repository(&self, cwd: &Path) -> Result<Option<workspace::Repository>> {

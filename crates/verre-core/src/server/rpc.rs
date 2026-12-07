@@ -551,6 +551,21 @@ async fn call(
                     .await?,
             )
         }
+        "workspace.gitLog" => {
+            let params: GitLogParams = parse(params)?;
+            let cwd = workspace_cwd(state, client, &params.cwd)?;
+            output(core.git_log(&cwd, params, client.remote()).await?)
+        }
+        "workspace.gitCommit" => {
+            let params: GitCommitParams = parse(params)?;
+            let cwd = workspace_cwd(state, client, &params.cwd)?;
+            output(core.git_commit(&cwd, params, client.remote()).await?)
+        }
+        "workspace.gitBlame" => {
+            let params: GitBlameParams = parse(params)?;
+            let cwd = workspace_cwd(state, client, &params.cwd)?;
+            output(core.git_blame(&cwd, params, client.remote()).await?)
+        }
         "workspace.listFiles" => {
             let params: WorkspaceFileParams = parse(params)?;
             let cwd = workspace_cwd(state, client, &params.cwd)?;

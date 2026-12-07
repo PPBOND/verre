@@ -17,6 +17,7 @@ antigravity-store = ["acp", "dep:verre-store-antigravity"]
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
 getrandom = "0.3"
+gix = { version = "0.90.0", default-features = false, features = ["blame", "max-performance", "sha1", "sha256"] }
 humantime = "2"
 ignore = "0.4"
 mime_guess = "2"
