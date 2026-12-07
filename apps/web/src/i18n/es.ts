@@ -557,8 +557,6 @@ export const es: Record<MessageKey, string> = {
   "git.blameChanged": "El archivo cambió después de abrirlo. La autoría queda en pausa hasta recargar.",
   "git.reload": "Recargar",
   "git.lanes": "Carriles {from}–{to} de {total}",
-  "git.lanesLeft": "Mostrar carriles a la izquierda",
-  "git.lanesRight": "Mostrar carriles a la derecha",
   "notify.finished": "Terminado",
   "notify.needsInput": "Necesita tu respuesta",
   "notify.failed": "Error",

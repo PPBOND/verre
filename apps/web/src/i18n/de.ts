@@ -557,8 +557,6 @@ export const de: Record<MessageKey, string> = {
   "git.blameChanged": "Die Datei wurde nach dem Öffnen geändert. Blame ist bis zum Neuladen angehalten.",
   "git.reload": "Neu laden",
   "git.lanes": "Spuren {from}–{to} von {total}",
-  "git.lanesLeft": "Spuren links anzeigen",
-  "git.lanesRight": "Spuren rechts anzeigen",
   "notify.finished": "Fertig",
   "notify.needsInput": "Eingabe nötig",
   "notify.failed": "Fehlgeschlagen",

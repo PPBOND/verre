@@ -529,8 +529,6 @@ export const zh: Record<MessageKey, string> = {
   "git.blameChanged": "文件在打开后被修改，追溯已暂停，重新加载后继续。",
   "git.reload": "重新加载",
   "git.lanes": "泳道 {from}–{to}，共 {total}",
-  "git.lanesLeft": "显示左侧泳道",
-  "git.lanesRight": "显示右侧泳道",
   "notify.finished": "已完成",
   "notify.needsInput": "需要你的输入",
   "notify.failed": "运行失败",

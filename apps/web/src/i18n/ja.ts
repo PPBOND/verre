@@ -557,8 +557,6 @@ export const ja: Record<MessageKey, string> = {
   "git.blameChanged": "開いた後にファイルが変更されました。再読み込みするまで Blame を停止します。",
   "git.reload": "再読み込み",
   "git.lanes": "レーン {from}–{to}／{total}",
-  "git.lanesLeft": "左のレーンを表示",
-  "git.lanesRight": "右のレーンを表示",
   "notify.finished": "完了",
   "notify.needsInput": "入力が必要です",
   "notify.failed": "失敗",
