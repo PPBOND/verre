@@ -223,9 +223,9 @@ impl Walk {
             let refs = self.labels.get(&id).map_or(&[][..], Vec::as_slice);
             commits.push(summary(repo, id, refs)?);
         }
-        let graph = self
-            .layout
-            .rows(start, end, lanes, |row| (&self.ids[row], self.parents_of(row)));
+        let graph = self.layout.rows(start, end, lanes, |row| {
+            (&self.ids[row], self.parents_of(row))
+        });
         Ok(GitLogResult {
             snapshot: self.snapshot.clone(),
             start: start as u32,
