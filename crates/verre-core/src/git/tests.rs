@@ -32,6 +32,8 @@ impl Fixture {
             clock: 1_700_000_000,
         };
         fixture.git(&["init", "-q", "-b", "main"]);
+        // Explicit, so neither git nor Verre picks up the machine's setting.
+        fixture.git(&["config", "core.autocrlf", "false"]);
         fixture
     }
 
@@ -39,8 +41,6 @@ impl Fixture {
         let output = Command::new("git")
             .current_dir(cwd)
             .args([
-                "-c",
-                "core.autocrlf=false",
                 "-c",
                 "commit.gpgsign=false",
                 "-c",
@@ -115,6 +115,8 @@ fn log(
                 scope: Some(scope),
                 start,
                 count,
+                lane_start: None,
+                lane_count: None,
             },
         )
         .unwrap()
@@ -608,14 +610,93 @@ fn blame_matches_git_and_marks_work_tree_lines() {
 }
 
 #[test]
-fn blame_treats_a_crlf_checkout_as_committed() {
+fn blame_converts_line_endings_like_git() {
+    struct Case {
+        autocrlf: &'static str,
+        attributes: Option<&'static str>,
+        committed: &'static str,
+        work_tree: &'static str,
+    }
+    let lf = "one
+two
+three
+";
+    let crlf = "one
+two
+three
+";
+    let second_crlf = "one
+two
+three
+";
+    let cases = [
+        Case { autocrlf: "true", attributes: None, committed: lf, work_tree: crlf },
+        Case { autocrlf: "input", attributes: None, committed: lf, work_tree: crlf },
+        Case { autocrlf: "false", attributes: None, committed: lf, work_tree: crlf },
+        Case { autocrlf: "false", attributes: Some("*.txt text
+"), committed: lf, work_tree: crlf },
+        Case { autocrlf: "false", attributes: Some("*.txt eol=crlf
+"), committed: lf, work_tree: crlf },
+        Case { autocrlf: "true", attributes: Some("*.txt text=auto
+"), committed: lf, work_tree: crlf },
+        Case { autocrlf: "false", attributes: Some("*.txt -text
+"), committed: lf, work_tree: second_crlf },
+        Case { autocrlf: "true", attributes: Some("*.txt -text
+"), committed: lf, work_tree: second_crlf },
+        Case { autocrlf: "true", attributes: Some("*.txt binary
+"), committed: lf, work_tree: crlf },
+    ];
+    for case in cases {
+        let mut f = Fixture::new();
+        f.git(&["config", "core.autocrlf", case.autocrlf]);
+        if let Some(attributes) = case.attributes {
+            f.write(".gitattributes", attributes);
+        }
+        f.write("file.txt", case.committed);
+        f.commit("add");
+        f.write("file.txt", case.work_tree);
+        let expected = porcelain_blame(&f, "file.txt");
+        let repo = f.repo();
+        let found = blame_lines(&Caches::default(), &repo, "file.txt", 1, 3);
+        assert_eq!(
+            found, expected,
+            "autocrlf={} attributes={:?}",
+            case.autocrlf, case.attributes
+        );
+    }
+
+    // `text=auto` leaves CRLF alone when the index already has it, as Git does.
     let mut f = Fixture::new();
-    f.write("crlf.txt", "one\ntwo\n");
-    let id = f.commit("lf");
-    f.write("crlf.txt", "one\r\ntwo\r\n");
+    f.write("file.txt", crlf);
+    let first = f.commit("committed with CRLF");
+    f.write(".gitattributes", "*.txt text=auto
+");
+    f.commit("attributes");
+    f.write("file.txt", "one
+TWO
+three
+");
+    let expected = porcelain_blame(&f, "file.txt");
+    assert_eq!(expected[0].0, first);
     let repo = f.repo();
-    let found = blame_lines(&Caches::default(), &repo, "crlf.txt", 1, 2);
-    assert_eq!(found, [(id.clone(), 1), (id, 2)]);
+    let caches = Caches::default();
+    assert_eq!(blame_lines(&caches, &repo, "file.txt", 1, 3), expected);
+
+    // The result names the text version `workspace.readFile` shows for the same bytes.
+    let result = caches
+        .blame(
+            &repo,
+            &GitBlameParams {
+                cwd: String::new(),
+                path: "file.txt".into(),
+                start_line: 1,
+                end_line: 1,
+            },
+        )
+        .unwrap();
+    let shown = crate::workspace::read_file(Some(&f.dir), "file.txt", false).unwrap();
+    assert_eq!(result.file_snapshot, shown.review.map(|review| review.snapshot));
+    assert!(result.file_snapshot.is_some());
 }
 
 #[test]
@@ -763,18 +844,22 @@ fn rejects_paths_outside_the_work_tree() {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&outside, f.dir.join("link.txt")).unwrap();
-        let error = caches
-            .blame(
-                &repo,
-                &GitBlameParams {
-                    cwd: String::new(),
-                    path: "link.txt".into(),
-                    start_line: 1,
-                    end_line: 1,
-                },
-            )
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::BadRequest);
+        // An alias inside the work tree that resolves into Git metadata.
+        std::os::unix::fs::symlink(".git", f.dir.join("meta")).unwrap();
+        for path in ["link.txt", "meta/config", "meta/HEAD"] {
+            let error = caches
+                .blame(
+                    &repo,
+                    &GitBlameParams {
+                        cwd: String::new(),
+                        path: path.into(),
+                        start_line: 1,
+                        end_line: 1,
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::BadRequest, "{path}");
+        }
     }
     let error = caches
         .log(
@@ -785,6 +870,8 @@ fn rejects_paths_outside_the_work_tree() {
                 scope: None,
                 start: 0,
                 count: 1,
+                lane_start: None,
+                lane_count: None,
             },
         )
         .unwrap_err();

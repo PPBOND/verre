@@ -13,4 +13,8 @@ color: number,
 /**
  * Lanes used by this row, at least `lane + 1`.
  */
-width: number, lines: Array<GitGraphLine>, };
+width: number, 
+/**
+ * Lines that cross the requested lanes; `from` and `to` count from lane 0.
+ */
+lines: Array<GitGraphLine>, };

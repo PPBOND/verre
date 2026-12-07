@@ -16,14 +16,19 @@ use std::{
 use gix::{
     blame::{BlameRanges, Start},
     bstr::{BStr, BString, ByteSlice},
-    objs::tree::EntryMode,
+    config::tree::Core,
+    objs::{tree::EntryMode, Find},
+    worktree::stack::state::attributes::Source as AttributeSource,
     ObjectId,
 };
 use verre_agent_api::Result;
 use verre_proto::rpc::{GitBlameRange, GitBlameResult};
 
 use super::{bstr, is_binary, lines, rename, summary, Repo};
-use crate::{bad_request, internal, workspace::review::fingerprint};
+use crate::{
+    bad_request, internal,
+    workspace::{self, review::fingerprint},
+};
 
 const BLOCK: u32 = 512;
 const MAX_LINES: u32 = 2_000;
@@ -35,6 +40,8 @@ pub(super) struct File {
     contents: Vec<u8>,
     head: Option<ObjectId>,
     pub(super) snapshot: String,
+    /// The `review.snapshot` `workspace.readFile` reports for these bytes.
+    file_snapshot: Option<String>,
     line_count: u32,
 }
 
@@ -47,27 +54,22 @@ impl File {
         if !metadata.is_file() {
             return Err(bad_request("Expected a regular file"));
         }
-        let resolved = crate::workspace::contained_path(&repo.root, relative)?;
-        let mut contents = Vec::new();
+        let resolved = workspace::work_tree_file(&repo.root, relative)?;
+        let mut raw = Vec::new();
         fs::File::open(resolved)
             .map_err(|_| unopenable())?
             .take(MAX_BYTES + 1)
-            .read_to_end(&mut contents)
+            .read_to_end(&mut raw)
             .map_err(internal)?;
-        if contents.len() as u64 > MAX_BYTES {
+        if raw.len() as u64 > MAX_BYTES {
             return Err(bad_request("File is too large to blame"));
         }
-        if is_binary(&contents) {
+        if is_binary(&raw) {
             return Err(bad_request("Binary files cannot be blamed"));
         }
+        let file_snapshot = workspace::text_snapshot(&raw);
+        let contents = to_git(&repo.repo, path, raw)?;
         let head = repo.head()?;
-        if let Some(head) = head {
-            if contents.contains_str("\r\n") && !committed_has_cr(&repo.repo, head, path)? {
-                // Git stores these lines without CR (core.autocrlf or a text attribute); compare the
-                // same way so a CRLF checkout does not read as changed everywhere.
-                contents = contents.replace("\r\n", "\n");
-            }
-        }
         let snapshot = fingerprint(&[
             b"blame",
             head.as_ref().map_or(&[][..], |id| id.as_bytes()),
@@ -80,25 +82,81 @@ impl File {
             contents,
             head,
             snapshot,
+            file_snapshot,
         })
     }
 }
 
-/// Whether HEAD's version of `path` contains a carriage return; true when it has none to compare.
-fn committed_has_cr(repo: &gix::Repository, head: ObjectId, path: &str) -> Result<bool> {
-    let tree = repo
-        .find_commit(head)
-        .map_err(internal)?
-        .tree()
-        .map_err(internal)?;
-    let Some(entry) = tree.lookup_entry_by_path(path).map_err(internal)? else {
-        return Ok(true);
+/// The file's bytes as `git add` would store them, so lines Git sees as unchanged blame to their
+/// commits. Applies the built-in `text`, `eol`, `working-tree-encoding` and `ident` conversions from
+/// the work tree's attributes and `core.autocrlf`; configured filter drivers are external commands
+/// and never run.
+fn to_git(git: &gix::Repository, path: &str, raw: Vec<u8>) -> Result<Vec<u8>> {
+    use gix::filter::plumbing::{
+        eol,
+        pipeline::{convert::ToGitOutcome, CrlfRoundTripCheck, Options},
+        Pipeline,
     };
-    if !entry.mode().is_blob() {
-        return Ok(true);
-    }
-    let blob = repo.find_blob(entry.object_id()).map_err(internal)?;
-    Ok(blob.data.contains(&b'\r'))
+    let config = git.config_snapshot();
+    let auto_crlf = match config.string("core.autocrlf") {
+        Some(value) => Core::AUTO_CRLF
+            .try_into_autocrlf(value.as_bstr())
+            .unwrap_or_default(),
+        None => super::system_auto_crlf(),
+    };
+    let eol = config
+        .string("core.eol")
+        .and_then(|value| Core::EOL.try_into_eol(value.as_bstr()).ok());
+    let mut pipeline = Pipeline::new(
+        gix::command::Context::default(),
+        git.object_hash(),
+        Options {
+            drivers: Vec::new(),
+            eol_config: eol::Configuration { auto_crlf, eol },
+            crlf_roundtrip_check: CrlfRoundTripCheck::Skip,
+            encodings_with_roundtrip_check: Vec::new(),
+        },
+    );
+    let index = gix::index::State::new(git.object_hash());
+    let mut attributes = git
+        .attributes_only(&index, AttributeSource::WorktreeThenIdMapping)
+        .map_err(internal)?;
+    let entry = attributes
+        .at_path(path, Some(gix::index::entry::Mode::FILE))
+        .map_err(internal)?;
+    // `text=auto` keeps CRLF that the index already has; Git asks the index, so do the same.
+    let mut index_object = |buf: &mut Vec<u8>| -> gix::Result<Option<()>> {
+        let Ok(index) = git.open_index() else {
+            return Ok(None);
+        };
+        let Some(entry) = index.entry_by_path(bstr(path)) else {
+            return Ok(None);
+        };
+        Ok(match git.objects.try_find(&entry.id, buf) {
+            Ok(Some(object)) if object.kind == gix::objs::Kind::Blob => Some(()),
+            _ => None,
+        })
+    };
+    let converted = match pipeline
+        .convert_to_git(
+            raw.as_slice(),
+            Path::new(path),
+            &mut |_, attributes| {
+                entry.matching_attributes(attributes);
+            },
+            &mut index_object,
+        )
+        .map_err(internal)?
+    {
+        ToGitOutcome::Unchanged(_) => None,
+        ToGitOutcome::Buffer(data) => Some(data.to_vec()),
+        ToGitOutcome::Process(mut read) => {
+            let mut data = Vec::new();
+            read.read_to_end(&mut data).map_err(internal)?;
+            Some(data)
+        }
+    };
+    Ok(converted.unwrap_or(raw))
 }
 
 #[derive(Clone)]
@@ -137,6 +195,7 @@ impl Cached {
         let mut result = GitBlameResult {
             path: file.path.clone(),
             snapshot: file.snapshot.clone(),
+            file_snapshot: file.file_snapshot.clone(),
             line_count: file.line_count,
             ..Default::default()
         };

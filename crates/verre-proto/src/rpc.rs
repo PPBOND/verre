@@ -983,6 +983,11 @@ pub struct GitLogParams {
     pub start: u32,
     /// Rows wanted from `start`, capped at 500.
     pub count: u32,
+    /// First graph lane the client shows. Default 0.
+    pub lane_start: Option<u16>,
+    /// Graph lanes the client shows from `lane_start`, capped at 64; lines that miss them are left
+    /// out of `graph`, so a wide graph costs what is on screen. Default 32.
+    pub lane_count: Option<u16>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1054,6 +1059,7 @@ pub struct GitGraphRow {
     pub color: u16,
     /// Lanes used by this row, at least `lane + 1`.
     pub width: u16,
+    /// Lines that cross the requested lanes; `from` and `to` count from lane 0.
     pub lines: Vec<GitGraphLine>,
 }
 
@@ -1134,8 +1140,14 @@ pub struct GitBlameParams {
 #[ts(export)]
 pub struct GitBlameResult {
     pub path: String,
-    /// Changes when HEAD or the file's contents change.
+    /// Changes when HEAD or the file's contents as Git sees them change.
     pub snapshot: String,
+    /// `review.snapshot` of `workspace.readFile` for the bytes blamed. When it differs from the
+    /// text on screen, the lines belong to another version of the file. Missing for files that
+    /// are not shown as text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub file_snapshot: Option<String>,
     pub line_count: u32,
     /// The requested lines that exist, in order and without gaps.
     pub ranges: Vec<GitBlameRange>,

@@ -29,7 +29,12 @@ function dropTrailingEmpty(lines: string[]) {
 }
 
 /** Where blame is read from, and what to do with it, while the file is shown with blame. */
-type BlameOptions = { cwd: string; path: string; revision: number; truncated: boolean; onOpen: (id: string) => void; onReload: () => void };
+type BlameOptions = {
+  cwd: string; path: string; revision: number; truncated: boolean;
+  /** `review.snapshot` of the text on screen, which the blame must have been computed for. */
+  fileSnapshot: string | null;
+  onOpen: (id: string) => void; onReload: () => void;
+};
 
 /** Lines the way the core counts them: a final line break does not start another line. */
 function coreLineCount(text: string) {
@@ -49,7 +54,8 @@ function BlameNotice({ blame, options, text }: { blame: Blame; options: BlameOpt
       </div>
     );
   }
-  if (options.truncated || lineCount === null || lineCount === coreLineCount(text)) return null;
+  const changed = blame.state.stale || (!options.truncated && lineCount !== null && lineCount !== coreLineCount(text));
+  if (!changed) return null;
   return (
     <div role="status" className="flex shrink-0 items-center gap-2 border-b bg-warning-surface px-3 py-1 text-xs text-warning-foreground">
       <span className="min-w-0 flex-1">{t("git.blameChanged")}</span>
@@ -64,7 +70,10 @@ function SourceView({ text, language, line, jump, area, lastLine, review, blameO
   lastLine: number; review: ReturnType<typeof useReview>; blameOptions?: BlameOptions;
 }) {
   const highlight = useHighlighter();
-  const blame = useBlame({ cwd: blameOptions?.cwd ?? "", path: blameOptions?.path ?? "", revision: blameOptions?.revision ?? 0, enabled: !!blameOptions });
+  const blame = useBlame({
+    cwd: blameOptions?.cwd ?? "", path: blameOptions?.path ?? "", revision: blameOptions?.revision ?? 0,
+    fileSnapshot: blameOptions?.fileSnapshot ?? null, enabled: !!blameOptions,
+  });
   const plain = useMemo(() => dropTrailingEmpty(text.split(/\r?\n/)), [text]);
   const html = useMemo(() => {
     if (!highlight || !language || text.length > HIGHLIGHT_LIMIT || plain.length > REVIEW_WINDOW_THRESHOLD) return null;
@@ -259,7 +268,7 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
   }, [loaded, cwd]);
   const repoPath = result && gitStatus?.isRepo && gitStatus.root ? repoRelativePath(gitStatus.root, cwd, result.resolvedPath) : null;
   const blame = blameOn && repoPath && content?.kind === "text" ? {
-    cwd, path: repoPath, revision: attempt, truncated: content.truncated,
+    cwd, path: repoPath, revision: attempt, truncated: content.truncated, fileSnapshot: result?.review?.snapshot ?? null,
     onOpen: setCommit, onReload: () => setAttempt((n) => n + 1),
   } : undefined;
   const toggleBlame = () => {

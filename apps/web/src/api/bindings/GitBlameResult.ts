@@ -4,9 +4,15 @@ import type { GitCommitSummary } from "./GitCommitSummary";
 
 export type GitBlameResult = { path: string, 
 /**
- * Changes when HEAD or the file's contents change.
+ * Changes when HEAD or the file's contents as Git sees them change.
  */
-snapshot: string, lineCount: number, 
+snapshot: string, 
+/**
+ * `review.snapshot` of `workspace.readFile` for the bytes blamed. When it differs from the
+ * text on screen, the lines belong to another version of the file. Missing for files that
+ * are not shown as text.
+ */
+fileSnapshot?: string, lineCount: number, 
 /**
  * The requested lines that exist, in order and without gaps.
  */
