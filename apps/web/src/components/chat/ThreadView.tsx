@@ -274,7 +274,7 @@ function ChangesPill({ threadId, cwd }: { threadId: string; cwd: string | null }
   const t = useT();
   const status = useStore((s) => (cwd ? s.gitStatus[cwd] : undefined));
   const edited = useEditedFiles(status?.isRepo ? undefined : threadId);
-  const active = useStore((s) => s.rightDrawer?.kind === "changes");
+  const active = useStore((s) => s.rightDrawer?.kind === "changes" && !s.rightDrawer.turnId);
   const files = status?.isRepo ? status.files : edited;
   const [additions, deletions] = useMemo(() => {
     let additions = 0;
@@ -567,6 +567,7 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
       commands={commands}
       queue={thread.queue}
       onCancelQueued={(queueId) => void actions.cancelQueued(summary.id, queueId)}
+      onEditQueued={(entry) => actions.editQueued(summary.id, entry)}
       onSteerQueued={(queueId) => actions.steerQueued(summary.id, queueId)}
       onOptionChange={(optionId, value) => {
         const option = thread.options.find((entry) => entry.id === optionId);

@@ -12,15 +12,13 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::Mutex;
 use verre_agent_api::AgentError;
 use verre_core::{
-    updater::{GithubReleasesUpdater, UpdateDriver, UpdateFuture},
+    updater::{release_url, GithubReleasesUpdater, UpdateDriver, UpdateFuture, RELEASES_PAGE, UPDATER_ENDPOINT},
     Core,
 };
 use verre_proto::rpc::{ErrorCode, ServerEvent, UpdateCheckResult, UpdateInstallResult};
 
 use crate::CoreShutdown;
 
-const UPDATER_ENDPOINT: &str =
-    "https://github.com/EveningStudy/verre/releases/latest/download/latest.json";
 const UPDATER_PUBKEY: Option<&str> = option_env!("VERRE_UPDATER_PUBKEY");
 
 pub struct DesktopUpdater {
@@ -88,10 +86,7 @@ impl UpdateDriver for DesktopUpdater {
                                         latest_version: Some(version.clone()),
                                         available: true,
                                         can_auto_install: true,
-                                        release_url: Some(format!(
-                                            "https://github.com/EveningStudy/verre/releases/tag/v{}",
-                                            version.trim_start_matches(['v', 'V'])
-                                        )),
+                                        release_url: Some(release_url(&version)),
                                         notes,
                                         published_at,
                                     });
@@ -103,10 +98,7 @@ impl UpdateDriver for DesktopUpdater {
                                         latest_version: Some(current),
                                         available: false,
                                         can_auto_install: false,
-                                        release_url: Some(
-                                            "https://github.com/EveningStudy/verre/releases/latest"
-                                                .to_owned(),
-                                        ),
+                                        release_url: Some(RELEASES_PAGE.to_owned()),
                                         notes: None,
                                         published_at: None,
                                     });
@@ -278,7 +270,7 @@ impl UpdateDriver for DesktopUpdater {
             let check = self.fallback.check().await?;
             let url = check
                 .release_url
-                .unwrap_or_else(|| "https://github.com/EveningStudy/verre/releases/latest".into());
+                .unwrap_or_else(|| RELEASES_PAGE.into());
             self.app
                 .opener()
                 .open_url(&url, None::<&str>)

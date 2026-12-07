@@ -71,7 +71,10 @@ export function relativeToCwd(path: string, cwd: string | null | undefined) {
   if (!cwd) return path;
   const normalized = path.replace(/\\/g, "/");
   const root = cwd.replace(/\\/g, "/").replace(/\/$/, "");
-  return normalized.toLowerCase().startsWith(`${root.toLowerCase()}/`) ? normalized.slice(root.length + 1) : normalized;
+  const inside = WINDOWS_PATH.test(cwd)
+    ? normalized.toLowerCase().startsWith(`${root.toLowerCase()}/`)
+    : normalized.startsWith(`${root}/`);
+  return inside ? normalized.slice(root.length + 1) : normalized;
 }
 
 /** Agents report versions as `name 1.2.3 (hash)` or plain `1.2.3`; show the number. */

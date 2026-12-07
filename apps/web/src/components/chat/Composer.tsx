@@ -1,6 +1,7 @@
-import { AlertTriangleIcon, ArrowUpIcon, FileIcon, GaugeIcon, ImagePlusIcon, PlusIcon, SlashIcon, SlidersHorizontalIcon, SparklesIcon, XIcon } from "lucide-react";
+import { AlertTriangleIcon, ArrowUpIcon, FileIcon, GaugeIcon, ImagePlusIcon, PencilIcon, PlusIcon, SlashIcon, SlidersHorizontalIcon, SparklesIcon, XIcon } from "lucide-react";
 import { Fragment, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { client } from "~/api/client";
+import { RpcFailure } from "~/api/protocol";
 import type { AgentInfo, ConfigOption, ContentBlock, MentionKind, MentionTarget, QueuedMessage, SlashCommand, ThreadSendMode, ThreadUsage } from "~/api/types";
 import { htmlLangTag, useLang, useT } from "~/i18n";
 import { basename, formatTokens } from "~/lib/format";
@@ -76,9 +77,9 @@ function mentionTargets(agentId: string, cwd: string): Promise<MentionTarget[]> 
   const targets: Promise<MentionTarget[]> = client()
     .request("agents.mentions", { agentId, cwd })
     .then((result) => result.targets)
-    .catch(() => {
+    .catch((error: unknown) => {
       if (targetCache.get(key)?.targets === targets) targetCache.delete(key);
-      return [];
+      throw error;
     });
   targetCache.set(key, { at: Date.now(), targets });
   return targets;
@@ -162,6 +163,7 @@ export interface ComposerProps {
   onStop?: () => void;
   queue?: QueuedMessage[];
   onCancelQueued?: (queueId: string) => void;
+  onEditQueued?: (entry: QueuedMessage) => Promise<boolean>;
   onSteerQueued?: (queueId: string) => Promise<void>;
   running?: boolean;
   midTurnInput?: boolean;
@@ -184,9 +186,10 @@ export function Composer(props: ComposerProps) {
   const [highlightKey, setHighlightKey] = useState<string | null>(null);
   const [files, setFiles] = useState<{ cwd: string; paths: string[] }>({ cwd: "", paths: [] });
   const fileRequest = useRef(0);
-  const [targets, setTargets] = useState<{ key: string; list: MentionTarget[] }>({ key: "", list: [] });
+  const [targets, setTargets] = useState<{ key: string; list: MentionTarget[]; error?: unknown }>({ key: "", list: [] });
   const [sending, setSending] = useState(false);
   const [steeringQueued, setSteeringQueued] = useState<string | null>(null);
+  const [editingQueued, setEditingQueued] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -263,13 +266,15 @@ export function Composer(props: ComposerProps) {
   const canTarget = !!agentId && !!props.agent?.capabilities.mentionTargets && !!props.cwd && !props.readOnly;
   const targetKey = canTarget ? `${agentId}\n${props.cwd}` : "";
   const targetsOpen = canTarget && trigger !== null;
+  const targetError = targetsOpen && targets.key === targetKey ? targets.error : undefined;
   useEffect(() => {
     if (!targetsOpen || !agentId || !props.cwd) return;
     let current = true;
     const key = `${agentId}\n${props.cwd}`;
-    void mentionTargets(agentId, props.cwd).then((list) => {
-      if (current) setTargets({ key, list });
-    });
+    void mentionTargets(agentId, props.cwd).then(
+      (list) => { if (current) setTargets({ key, list }); },
+      (error: unknown) => { if (current) setTargets({ key, list: [], error }); },
+    );
     return () => {
       current = false;
     };
@@ -438,7 +443,7 @@ export function Composer(props: ComposerProps) {
   };
 
   const hasContent = draft.trim().length > 0 || attachments.length > 0 || reviews.length > 0 || replies.length > 0;
-  const canSend = hasContent && !props.readOnly && !props.sendBlocked && !sending;
+  const canSend = hasContent && !props.readOnly && !props.sendBlocked && !sending && editingQueued === null;
   const unconfirmed = useStore((s) => !!s.unconfirmedDrafts[props.draftKey]);
   const runningSendMode = usePrefs((s) => s.runningSendMode);
   const canSteer = !!props.running && !!props.midTurnInput;
@@ -495,12 +500,29 @@ export function Composer(props: ComposerProps) {
   };
 
   const steerQueued = async (queueId: string) => {
-    if (!props.onSteerQueued || steeringQueued) return;
+    if (!props.onSteerQueued || steeringQueued || editingQueued) return;
     setSteeringQueued(queueId);
     try {
       await props.onSteerQueued(queueId);
     } finally {
       setSteeringQueued(null);
+    }
+  };
+
+  const editQueued = async (entry: QueuedMessage) => {
+    if (!props.onEditQueued || props.readOnly || steeringQueued || editingQueued || sending) return;
+    setEditingQueued(entry.id);
+    try {
+      if (!await props.onEditQueued(entry)) return;
+      setTrigger(null);
+      requestAnimationFrame(() => {
+        const area = textareaRef.current;
+        if (area?.dataset.composer !== props.draftKey) return;
+        area.focus();
+        area.setSelectionRange(area.value.length, area.value.length);
+      });
+    } finally {
+      setEditingQueued(null);
     }
   };
 
@@ -571,23 +593,38 @@ export function Composer(props: ComposerProps) {
                     size="icon-xs"
                     variant="ghost"
                     aria-label={t("composer.steer")}
-                    disabled={steeringQueued !== null}
+                    disabled={steeringQueued !== null || editingQueued !== null}
                     onClick={() => void steerQueued(entry.id)}
                   >
                     {steeringQueued === entry.id ? <Spinner className="size-3.5" /> : <ArrowUpIcon />}
                   </Button>
                 </Tip>
               ) : null}
+              {props.onEditQueued ? (
+                <Tip label={t("composer.editQueued")}>
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={t("composer.editQueued")}
+                    disabled={props.readOnly || sending || steeringQueued !== null || editingQueued !== null}
+                    onClick={() => void editQueued(entry)}
+                  >
+                    {editingQueued === entry.id ? <Spinner className="size-3.5" /> : <PencilIcon />}
+                  </Button>
+                </Tip>
+              ) : null}
               {props.onCancelQueued ? (
-                <button
-                  type="button"
-                  aria-label={t("composer.cancelQueued")}
-                  disabled={steeringQueued === entry.id}
-                  onClick={() => props.onCancelQueued?.(entry.id)}
-                  className="inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground"
-                >
-                  <XIcon className="size-3" />
-                </button>
+                <Tip label={t("composer.cancelQueued")}>
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={t("composer.cancelQueued")}
+                    disabled={steeringQueued === entry.id || editingQueued === entry.id}
+                    onClick={() => props.onCancelQueued?.(entry.id)}
+                  >
+                    <XIcon />
+                  </Button>
+                </Tip>
               ) : null}
             </div>
           ))}
@@ -611,14 +648,19 @@ export function Composer(props: ComposerProps) {
           void addFiles(event.dataTransfer.files);
         }}
       >
-        {trigger && (suggestions.length > 0 || trigger.kind === "mention") ? (
+        {trigger && (suggestions.length > 0 || trigger.kind === "mention" || targetError) ? (
           <div className="dropdown-glass absolute inset-x-0 bottom-full z-20 mb-2 overflow-hidden rounded-xl shadow-[0_16px_40px_-18px_rgb(0_0_0/55%)]">
+            {targetError ? <p role="status" className="px-3 py-2 text-xs text-warning-foreground">
+              {targetError instanceof RpcFailure && targetError.code === "not_resumable"
+                ? t("composer.skillsUnsupported")
+                : t("composer.skillsLoadFailed", { detail: errorMessage(targetError) })}
+            </p> : null}
             <div ref={listRef} className="max-h-64 overflow-y-auto p-1" role="listbox">
               {suggestions.length === 0 ? (
-                <>
+                trigger.kind === "mention" ? <>
                   <div className="px-2 pt-1 pb-1 text-xs font-medium text-muted-foreground">{t("composer.files")}</div>
                   <div className="px-2 py-1.5 text-sm text-muted-foreground">{t("composer.noFiles")}</div>
-                </>
+                </> : null
               ) : (
                 suggestions.map((suggestion, index) => (
                   <Fragment key={suggestion.key}>

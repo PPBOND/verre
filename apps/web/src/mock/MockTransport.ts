@@ -763,6 +763,14 @@ export class MockTransport implements Transport {
       this.setQueue(params.threadId, messages.filter((item) => item.id !== params.queueId));
       return {};
     },
+    "threads.editQueued": (params) => {
+      const messages = this.queues.get(params.threadId) ?? [];
+      if (!messages.some((entry) => entry.id === params.queueId)) {
+        throw new RpcFailure("not_found", "The message is no longer queued.");
+      }
+      this.setQueue(params.threadId, messages.filter((entry) => entry.id !== params.queueId));
+      return {};
+    },
     "threads.steerQueued": (params) => {
       const messages = this.queues.get(params.threadId) ?? [];
       const item = messages.find((entry) => entry.id === params.queueId);
@@ -848,7 +856,12 @@ export class MockTransport implements Transport {
       this.updateSummary(this.thread(params.threadId), { live: false });
       return {};
     },
-    "threads.raw": (params) => ({ entries: this.thread(params.threadId).raw.slice(-(params.limit ?? 2000)) }),
+    "threads.raw": ({ threadId, limit = 2000, cursor }) => {
+      const raw = this.thread(threadId).raw;
+      const from = cursor === undefined ? NaN : Number(cursor);
+      const append = Number.isSafeInteger(from) && from >= 0 && from <= raw.length && raw.length - from <= limit;
+      return { entries: raw.slice(append ? from : -limit), cursor: String(raw.length), append };
+    },
     "threads.rollback": (params) => {
       const thread = this.thread(params.threadId);
       if (this.runs.has(params.threadId)) throw new RpcFailure("busy", "A turn is already running");

@@ -535,12 +535,14 @@ pub struct ThreadSideQuestionResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
+#[ts(export, optional_fields)]
 pub struct ThreadRewindFilesParams {
     pub thread_id: String,
     pub user_message_id: String,
     #[serde(default)]
     pub dry_run: bool,
+    /// The client displays skipped-link warnings itself.
+    pub displays_skipped_links: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -557,7 +559,7 @@ pub struct RewindFilesResult {
     pub deletions: Option<u64>,
     /// How many files the agent left alone because a link made restoring them unsafe.
     /// Only a real rewind reports it; a preview always says 0.
-    #[ts(type = "number")]
+    #[ts(type = "number | string[]")]
     pub skipped_links: u64,
 }
 
@@ -622,14 +624,19 @@ pub struct ThreadAcknowledgeFailureParams {
 pub struct ThreadRawParams {
     pub thread_id: String,
     pub limit: Option<u32>,
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
+#[ts(export, optional_fields)]
 pub struct ThreadRawResult {
     /// Oldest first. Empty for history that was never attached in Verre.
     pub entries: Vec<RawEntry>,
+    pub cursor: Option<String>,
+    pub append: Option<bool>,
+    pub prefix_len: Option<u32>,
+    pub retained: Option<u32>,
 }
 
 // --- search ------------------------------------------------------------------------------------
@@ -1268,6 +1275,9 @@ pub struct SettingsUpdateParams {
 pub struct TailscaleStatus {
     pub installed: bool,
     pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub status_error: Option<String>,
     /// This machine's MagicDNS name, e.g. `host.tailnet.ts.net`.
     pub dns_name: Option<String>,
     /// The tailnet has MagicDNS and HTTPS certificates turned on, which Serve needs.

@@ -33,6 +33,7 @@ import type {
 import { translate } from "~/i18n";
 import { pageVisible } from "~/lib/desktopChrome";
 import { normalizePathKey } from "~/lib/format";
+import { lowerBound } from "~/lib/lowerBound";
 import { randomId } from "~/lib/utils";
 import {
   type NotificationKind,
@@ -265,11 +266,24 @@ function sortItems(items: Item[]) {
   return items.sort((a, b) => a.ordinal - b.ordinal);
 }
 
-function upsertItem(items: Item[], item: Item) {
-  const index = items.findIndex((existing) => existing.id === item.id);
-  if (index < 0) return sortItems([...items, item]);
+export const itemListChanges = new WeakMap<Item[], { previous: WeakRef<Item[]>; from: number }>();
+
+function upsertItem(items: Item[], item: Item, previous?: Item) {
+  const previousOrdinal = previous?.ordinal ?? item.ordinal;
+  let index = lowerBound(items, (entry) => entry.ordinal >= previousOrdinal);
+  while (items[index]?.ordinal === previousOrdinal && items[index]?.id !== item.id) index++;
+  if (items[index]?.id !== item.id) index = previous ? items.findIndex((entry) => entry.id === item.id) : -1;
   const next = items.slice();
-  next[index] = item;
+  let from = index;
+  if (index >= 0 && items[index]!.ordinal === item.ordinal) {
+    next[index] = item;
+  } else {
+    if (index >= 0) next.splice(index, 1);
+    const insertion = lowerBound(next, (entry) => entry.ordinal > item.ordinal);
+    next.splice(insertion, 0, item);
+    from = index < 0 ? insertion : Math.min(index, insertion);
+  }
+  itemListChanges.set(next, { previous: new WeakRef(items), from });
   return next;
 }
 
@@ -379,11 +393,13 @@ function mergeSummaries(threads: ThreadSummary[]) {
 function applyThreadEvent(threadId: string, stream: NonNullable<ReturnType<typeof threadEvents.get>>, event: ThreadEvent) {
   switch (event.type) {
     case "item_added":
-    case "item_updated":
+    case "item_updated": {
+      const previous = stream.items.get(event.item.id);
       stream.items.set(event.item.id, event.item);
       stream.changed.delete(event.item.id);
-      patchOpen(threadId, (thread) => ({ items: upsertItem(thread.items, event.item) }));
+      patchOpen(threadId, (thread) => ({ items: upsertItem(thread.items, event.item, previous) }));
       break;
+    }
     case "text_delta": {
         const item = stream.changed.get(event.itemId) ?? stream.items.get(event.itemId);
         if (!item) return;
@@ -404,7 +420,7 @@ function applyThreadEvent(threadId: string, stream: NonNullable<ReturnType<typeo
         if ((updated.type === "agent_message" || updated.type === "reasoning") && !updated.streaming) {
           stream.items.set(updated.id, updated);
           stream.changed.delete(updated.id);
-          patchOpen(threadId, (thread) => ({ items: upsertItem(thread.items, updated) }));
+          patchOpen(threadId, (thread) => ({ items: upsertItem(thread.items, updated, item) }));
         } else {
           trackTextDelta(item, updated, event.delta);
           emitLiveText(threadId, updated);
@@ -1150,7 +1166,8 @@ export const actions = {
   },
 
   toggleChangesDrawer() {
-    set({ rightDrawer: get().rightDrawer?.kind === "changes" ? null : { kind: "changes" } });
+    const drawer = get().rightDrawer;
+    set({ rightDrawer: drawer?.kind === "changes" && !drawer.turnId ? null : { kind: "changes" } });
   },
 
   openChildrenDrawer(parentId: string) {
@@ -1348,6 +1365,27 @@ export const actions = {
       .catch((error) => toast.error(errorMessage(error)));
   },
 
+  async editQueued(threadId: string, entry: QueuedMessage) {
+    const language = resolvedLanguage(usePrefs.getState().language);
+    if (entry.content.some((block) => block.type === "image" && !block.data)) {
+      toast.info(translate(language, "composer.editQueuedImageUnavailable"));
+      return false;
+    }
+    let uncertain = false;
+    try {
+      await client().request("threads.editQueued", { threadId, queueId: entry.id });
+    } catch (error) {
+      if (!(error instanceof RpcFailure) || error.code !== "disconnected") {
+        toast.error(errorMessage(error));
+        return false;
+      }
+      uncertain = true;
+    }
+    actions.restoreDraft(threadId, entry.content);
+    if (uncertain) toast.info(translate(language, "composer.editQueuedUnknown"));
+    return true;
+  },
+
   async steerQueued(threadId: string, queueId: string) {
     try {
       await client().request("threads.steerQueued", { threadId, queueId });
@@ -1505,7 +1543,7 @@ export const actions = {
   },
 
   async rewindFiles(threadId: string, userMessageId: string, dryRun: boolean): Promise<RewindFilesResult> {
-    const result = await client().request("threads.rewindFiles", { threadId, userMessageId, dryRun });
+    const result = await client().request("threads.rewindFiles", { threadId, userMessageId, dryRun, displaysSkippedLinks: true });
     if (!dryRun && result.canRewind) {
       const cwd = threadCwd(threadId);
       if (cwd) void actions.refreshGitStatus(cwd);

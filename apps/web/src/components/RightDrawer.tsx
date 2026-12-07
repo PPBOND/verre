@@ -104,7 +104,14 @@ function ChildSessionsList({ parentId }: { parentId: string }) {
     () => Object.values(threads).filter((thread) => thread.parent?.threadId === parentId).sort((a, b) => (a.createdAt ?? a.updatedAt) - (b.createdAt ?? b.updatedAt)),
     [threads, parentId],
   );
-  const calls = useMemo(() => new Map(children.map((child) => [child.id, callOfChild(items ?? [], child.id)])), [children, items]);
+  const calls = useMemo(() => {
+    const byChild = new Map<string, NonNullable<ReturnType<typeof callOfChild>>>();
+    for (const item of items ?? []) {
+      if (item.type !== "tool_call") continue;
+      for (const childId of item.childThreadIds) byChild.set(childId, item);
+    }
+    return byChild;
+  }, [items]);
 
   useEffect(() => {
     setLoading(true);

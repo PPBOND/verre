@@ -6,10 +6,20 @@ use verre_proto::rpc::{ErrorCode, ServerEvent, UpdateCheckResult, UpdateInstallR
 
 use crate::internal;
 
-const LATEST_RELEASE_API: &str = "https://api.github.com/repos/EveningStudy/verre/releases/latest";
-const RELEASE_BY_TAG_API: &str = "https://api.github.com/repos/EveningStudy/verre/releases/tags/v";
-const RELEASES_PAGE: &str = "https://github.com/EveningStudy/verre/releases/latest";
-const REPO_URL_PREFIX: &str = "https://github.com/EveningStudy/verre/";
+const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+pub const RELEASES_PAGE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest");
+pub const UPDATER_ENDPOINT: &str =
+    concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest/download/latest.json");
+const REPO_URL_PREFIX: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/");
+
+fn release_api(path: &str) -> String {
+    let repo = REPOSITORY.trim_start_matches("https://github.com/");
+    format!("https://api.github.com/repos/{repo}/releases/{path}")
+}
+
+pub fn release_url(version: &str) -> String {
+    format!("{REPOSITORY}/releases/tag/v{}", normalize_version(version))
+}
 
 pub type UpdateFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
@@ -65,7 +75,7 @@ impl UpdateDriver for GithubReleasesUpdater {
 pub async fn check_github_latest() -> Result<UpdateCheckResult> {
     let current = env!("CARGO_PKG_VERSION").to_owned();
     let response = github_client()?
-        .get(LATEST_RELEASE_API)
+        .get(release_api("latest"))
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -143,7 +153,7 @@ pub async fn release_notes(version: &str) -> Option<String> {
     let fetch = async {
         let response = github_client()
             .ok()?
-            .get(format!("{RELEASE_BY_TAG_API}{version}"))
+            .get(release_api(&format!("tags/v{version}")))
             .header("Accept", "application/vnd.github+json")
             .send()
             .await

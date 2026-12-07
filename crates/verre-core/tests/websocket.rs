@@ -1618,13 +1618,32 @@ async fn exercise_send_modes(fake: &Fake, first: &mut Client, second: &mut Clien
         "Promote this",
         "Reject queued steering",
         "Last queued",
+        "Return this to the composer",
     ] {
         first.call("threads.send", send("queue", text)).await;
     }
     let snapshot = second.call("threads.open", json!({"threadId": id})).await;
     let queue = snapshot["queue"].as_array().unwrap();
-    assert_eq!(queue.len(), 4);
+    assert_eq!(queue.len(), 5);
     assert_eq!(fake.prompts.lock().unwrap().len(), before);
+    let editable = json!({"threadId": id, "queueId": queue[4]["id"]});
+    let (left, right) = tokio::join!(
+        first.request("threads.editQueued", editable.clone()),
+        second.request("threads.editQueued", editable),
+    );
+    assert_eq!(
+        [&left, &right]
+            .iter()
+            .filter(|reply| reply.get("result").is_some())
+            .count(),
+        1
+    );
+    let rejected_edit = if left.get("error").is_some() { left } else { right };
+    assert_eq!(rejected_edit["error"]["code"], "not_found");
+    let snapshot = second.call("threads.open", json!({"threadId": id})).await;
+    assert_eq!(snapshot["queue"], json!(queue[..4]));
+    assert_eq!(fake.prompts.lock().unwrap().len(), before);
+    let queue = snapshot["queue"].as_array().unwrap();
     let promoted = json!({"threadId": id, "queueId": queue[1]["id"]});
     let rejected = json!({"threadId": id, "queueId": queue[2]["id"]});
     assert_eq!(
@@ -1667,7 +1686,7 @@ async fn exercise_send_modes(fake: &Fake, first: &mut Client, second: &mut Clien
     first
         .call("threads.interrupt", json!({"threadId": id}))
         .await;
-    println!("Queue ordering, rejection retention and deduplicated steering passed");
+    println!("Queue ordering, editing, rejection retention and deduplicated steering passed");
 }
 
 fn hello() -> Value {

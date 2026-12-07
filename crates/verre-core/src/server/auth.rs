@@ -243,6 +243,7 @@ impl Auth {
                 tailscale: TailscaleStatus {
                     installed: tailscale.get().is_some(),
                     running: false,
+                    status_error: None,
                     dns_name: None,
                     https_ready: false,
                     serve_url: None,

@@ -402,11 +402,18 @@ async fn call(
             }
             empty()
         }
-        "threads.cancelQueued" => {
+        "threads.cancelQueued" | "threads.editQueued" => {
             let params: ThreadQueueCancelParams = parse(params)?;
-            core.thread(&params.thread_id)
+            let removed = core
+                .thread(&params.thread_id)
                 .await?
                 .cancel_queued(&params.queue_id)?;
+            if method == "threads.editQueued" && !removed {
+                return Err(AgentError::new(
+                    ErrorCode::NotFound,
+                    "The message is no longer queued.",
+                ));
+            }
             empty()
         }
         "threads.steerQueued" => {

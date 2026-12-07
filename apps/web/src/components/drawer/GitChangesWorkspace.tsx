@@ -1,6 +1,5 @@
-import { ChevronRightIcon, FileDiffIcon, FolderIcon, GitBranchIcon, PanelRightCloseIcon, PanelRightOpenIcon, RefreshCwIcon, XIcon } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import type { GitFileChange } from "~/api/types";
+import { FileDiffIcon, GitBranchIcon, PanelRightCloseIcon, PanelRightOpenIcon, RefreshCwIcon, XIcon } from "lucide-react";
+import { useEffect, useState } from "react";
 import { useT } from "~/i18n";
 import { cn } from "~/lib/utils";
 import { actions, useStore } from "~/state/store";
@@ -8,67 +7,8 @@ import { OpenFileButton } from "../OpenFileButton";
 import { Button } from "../ui/button";
 import { Spinner } from "../ui/primitives";
 import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
-import { Counts } from "./ChangesPanel";
+import { ChangedFilesTree } from "./ChangedFilesTree";
 import { GitReview } from "./GitReview";
-
-type Node = { folders: Map<string, Node>; files: GitFileChange[] };
-const branch = (): Node => ({ folders: new Map(), files: [] });
-function changeTree(files: GitFileChange[]) {
-  const root = branch();
-  for (const file of files) {
-    let current = root;
-    for (const name of file.path.split("/").slice(0, -1)) {
-      let folder = current.folders.get(name);
-      if (!folder) { folder = branch(); current.folders.set(name, folder); }
-      current = folder;
-    }
-    current.files.push(file);
-  }
-  return root;
-}
-
-const STATUS: Record<string, [string, string]> = {
-  modified: ["M", "text-warning-foreground"], replaced: ["M", "text-warning-foreground"],
-  added: ["A", "text-success-foreground"], untracked: ["U", "text-success-foreground"],
-  deleted: ["D", "text-destructive-foreground"], renamed: ["R", "text-info-foreground"],
-};
-
-function Folder({ name, prefix, node, selected, select }: { name: string; prefix: string; node: Node; selected: string; select: (file: GitFileChange) => void }) {
-  const [open, setOpen] = useState(() => selected.startsWith(prefix));
-  return (
-    <div>
-      <button type="button" aria-expanded={open} title={prefix} onClick={() => setOpen(!open)}
-        className="flex h-8 w-full items-center gap-1.5 rounded-md px-2 text-start text-xs hover:bg-accent">
-        <ChevronRightIcon className={cn("size-3 shrink-0 text-muted-foreground", open && "rotate-90")} />
-        <FolderIcon className="size-3.5 shrink-0 text-muted-foreground" />
-        <span className="truncate">{name}</span>
-      </button>
-      {open ? <div className="ms-3 border-s ps-1"><Tree node={node} prefix={prefix} selected={selected} select={select} /></div> : null}
-    </div>
-  );
-}
-
-function Tree({ node, prefix, selected, select }: { node: Node; prefix: string; selected: string; select: (file: GitFileChange) => void }) {
-  return (
-    <>
-      {[...node.folders].map(([name, child]) =>
-        <Folder key={name} name={name} node={child} prefix={`${prefix}${name}/`} selected={selected} select={select} />
-      )}
-      {node.files.map((file) => {
-        const [letter, color] = STATUS[file.status] ?? ["?", "text-muted-foreground"];
-        const name = file.path.slice(prefix.length);
-        return (
-          <button type="button" key={file.path} title={file.path} aria-current={selected === file.path || undefined}
-            onClick={() => select(file)} className={cn("flex h-8 w-full min-w-0 items-center gap-2 rounded-md px-2 text-start text-xs hover:bg-accent", selected === file.path && "bg-accent")}>
-            <span className={cn("w-3 shrink-0 font-mono font-semibold", color)} aria-hidden>{letter}</span>
-            <span className="min-w-0 flex-1 truncate font-mono">{name}</span>
-            <Counts additions={file.additions} deletions={file.deletions} />
-          </button>
-        );
-      })}
-    </>
-  );
-}
 
 export function GitChangesWorkspace({ cwd, active, initialPath }: { cwd: string; active: boolean; initialPath?: string }) {
   const t = useT();
@@ -80,7 +20,6 @@ export function GitChangesWorkspace({ cwd, active, initialPath }: { cwd: string;
   const [refreshing, setRefreshing] = useState(false);
   const [revision, setRevision] = useState(0);
   const files = status?.files;
-  const tree = useMemo(() => changeTree(files ?? []), [files]);
 
   useEffect(() => {
     if (active) void actions.refreshGitStatus(cwd);
@@ -102,7 +41,7 @@ export function GitChangesWorkspace({ cwd, active, initialPath }: { cwd: string;
     <section data-git-workspace className={cn("min-h-0 min-w-0 flex-1 flex-col", active ? "flex" : "hidden")}>
       <header {...drag} className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b px-3", chrome)}>
         <FileDiffIcon className="size-4 shrink-0 text-muted-foreground" />
-        <span className="shrink-0 text-sm font-medium">{t("changes.title")}</span>
+        <span className="min-w-0 truncate text-sm font-medium">{t("changes.gitTitle")}</span>
         {status?.branch ? <span className="flex min-w-0 items-center gap-1 truncate font-mono text-xs text-muted-foreground"><GitBranchIcon className="size-3 shrink-0" />{status.branch}</span> : null}
         <span className="flex-1" />
         <Button size="icon-sm" variant="ghost" aria-label={t("changes.refresh")} title={t("changes.refresh")} disabled={refreshing} onClick={() => void refresh()}>
@@ -128,7 +67,7 @@ export function GitChangesWorkspace({ cwd, active, initialPath }: { cwd: string;
         <aside data-git-tree className={cn("w-[clamp(8rem,28%,19rem)] shrink-0 flex-col border-s", treeVisible ? "flex" : "hidden")}>
           <div className="shrink-0 border-b px-3 py-2 text-xs font-medium">{t("changes.workingTree", { n: files?.length ?? 0 })}</div>
           <div className="min-h-0 flex-1 overflow-auto p-2">
-            <Tree node={tree} prefix="" selected={file?.path ?? ""} select={(entry) => setSelectedPath(entry.path)} />
+            <ChangedFilesTree files={files} selected={file?.path} onSelect={setSelectedPath} />
           </div>
         </aside>
       </div>

@@ -5,4 +5,4 @@ export type ThreadRawResult = {
 /**
  * Oldest first. Empty for history that was never attached in Verre.
  */
-entries: Array<RawEntry>, };
+entries: Array<RawEntry>, cursor?: string, append?: boolean, prefixLen?: number, retained?: number, };
