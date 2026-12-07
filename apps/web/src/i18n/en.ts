@@ -555,8 +555,6 @@ export const en = {
   "git.blameChanged": "The file changed on disk after it was opened. Blame is paused until you reload.",
   "git.reload": "Reload",
   "git.lanes": "Lanes {from}–{to} of {total}",
-  "git.lanesLeft": "Show lanes to the left",
-  "git.lanesRight": "Show lanes to the right",
   "notify.finished": "Finished",
   "notify.needsInput": "Needs your input",
   "notify.failed": "Failed",

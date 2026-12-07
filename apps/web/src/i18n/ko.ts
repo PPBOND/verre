@@ -557,8 +557,6 @@ export const ko: Record<MessageKey, string> = {
   "git.blameChanged": "파일을 연 뒤 변경되었습니다. 다시 불러올 때까지 Blame을 멈춥니다.",
   "git.reload": "다시 불러오기",
   "git.lanes": "레인 {from}–{to} / {total}",
-  "git.lanesLeft": "왼쪽 레인 보기",
-  "git.lanesRight": "오른쪽 레인 보기",
   "notify.finished": "완료됨",
   "notify.needsInput": "입력이 필요합니다",
   "notify.failed": "실패",
