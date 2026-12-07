@@ -1,6 +1,8 @@
 mod autostart;
 mod core;
 mod fonts;
+#[cfg(target_os = "windows")]
+mod ssh_terminal;
 mod updater;
 #[cfg(target_os = "windows")]
 mod webview_memory;
@@ -92,7 +94,9 @@ pub fn run() -> Result<()> {
         .invoke_handler(tauri::generate_handler![
             list_font_families,
             launch_at_login,
-            set_launch_at_login
+            set_launch_at_login,
+            #[cfg(target_os = "windows")]
+            ssh_terminal::ssh_terminal
         ])
         .plugin(
             tauri_plugin_opener::Builder::new()
@@ -112,6 +116,8 @@ pub fn run() -> Result<()> {
             updater.build()
         })
         .setup(move |app| {
+            #[cfg(target_os = "windows")]
+            app.manage(ssh_terminal::Terminal::default());
             let tag = tag.as_deref();
             let handle_app = app.handle().clone();
             let core = tauri::async_runtime::block_on(crate::core::start());
@@ -161,6 +167,8 @@ pub fn run() -> Result<()> {
             ..
         } => show_main_window(app),
         RunEvent::ExitRequested { api, code, .. } => {
+            #[cfg(target_os = "windows")]
+            app.state::<ssh_terminal::Terminal>().reset(true);
             if let Some(state) = app.try_state::<CoreShutdown>() {
                 if let Some(shutdown) = state.0.lock().unwrap().take() {
                     api.prevent_exit();
@@ -270,6 +278,12 @@ fn core_window(
     let (platform, chrome) = (std::env::consts::OS, "native");
 
     let embedded_core = handle.embedded_core.strong_count() > 0;
+    #[cfg(target_os = "windows")]
+    let builder = builder.on_page_load(|window, payload| {
+        if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+            window.state::<ssh_terminal::Terminal>().reset(false);
+        }
+    });
     let window = builder
         .initialization_script(format!(
             r#"window.__VERRE_DESKTOP__ = {{ platform: "{platform}", chrome: "{chrome}", maximized: false, embeddedCore: {embedded_core} }};"#
@@ -298,6 +312,12 @@ fn core_window(
     watch_window_close(&window, handle.embedded_core.clone());
     #[cfg(target_os = "windows")]
     {
+        let app = app.clone();
+        window.on_window_event(move |event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                app.state::<ssh_terminal::Terminal>().reset(true);
+            }
+        });
         watch_window_maximized(&window);
         allow_loopback_microphone(&window, allowed_mic_origin);
         webview_memory::install(&window);

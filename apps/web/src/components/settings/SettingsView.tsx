@@ -36,7 +36,7 @@ import type {
 import type { RemoteSetParams } from "~/api/bindings/RemoteSetParams";
 import type { TailscaleStatus } from "~/api/bindings/TailscaleStatus";
 import { htmlLangTag, LOCALE_LABELS, LOCALES, useT } from "~/i18n";
-import { getDesktopChrome, getLaunchAtLogin, setLaunchAtLogin } from "~/lib/desktopChrome";
+import { getDesktopChrome, getLaunchAtLogin, hasWindowsDesktopBridge, setLaunchAtLogin } from "~/lib/desktopChrome";
 import { relativeTime, shortVersion } from "~/lib/format";
 import {
   hasPopup,
@@ -74,11 +74,13 @@ import {
   setRunningSendMode,
   setSidebarActivityDays,
   setSidebarOrder,
+  setSshBackground,
   setTheme,
   setUsageDisplay,
   usePrefs,
+  useSshBackground,
 } from "~/state/prefs";
-import { type SettingsSection, actions, useStore } from "~/state/store";
+import { type SettingsSection, actions, useIsLocalDesktop, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { AgentIcon } from "../AgentIcon";
 import { BUILTIN_AGENT_IDS, CustomAgents } from "./CustomAgents";
@@ -1418,8 +1420,48 @@ function FontFamilyRow({
   );
 }
 
+function SshBackgroundRow() {
+  const t = useT();
+  const background = useSshBackground();
+  const custom = usePrefs((state) => state.sshBackground);
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <Row label={t("ssh.background")}>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <input
+          type="color"
+          value={background}
+          aria-label={t("ssh.background")}
+          className="size-7 cursor-pointer rounded-md bg-transparent"
+          onChange={(event) => { setDraft(null); setSshBackground(event.currentTarget.value); }}
+        />
+        <Input
+          value={draft ?? background}
+          aria-label={t("ssh.backgroundHex")}
+          spellCheck={false}
+          maxLength={7}
+          className="h-7 w-24 font-mono text-xs"
+          onChange={(event) => setDraft(event.currentTarget.value)}
+          onBlur={() => {
+            if (draft !== null) setSshBackground(draft.trim());
+            setDraft(null);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") event.currentTarget.blur();
+            if (event.key === "Escape") { event.stopPropagation(); setDraft(null); }
+          }}
+        />
+        <Button size="xs" variant="outline" disabled={custom === null} onClick={() => setSshBackground(null)}>
+          {t("ssh.followTheme")}
+        </Button>
+      </div>
+    </Row>
+  );
+}
+
 function AppearanceSection() {
   const t = useT();
+  const localDesktop = useIsLocalDesktop();
   const theme = usePrefs((s) => s.theme);
   const fontStyle = usePrefs((s) => s.fontStyle);
   const chatFontSize = usePrefs((s) => s.chatFontSize);
@@ -1462,6 +1504,7 @@ function AppearanceSection() {
             ]}
           />
         </Row>
+        {localDesktop && hasWindowsDesktopBridge() ? <SshBackgroundRow /> : null}
       </Group>
       <ThemeGallery />
       <Group className="mt-3">

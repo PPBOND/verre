@@ -141,6 +141,8 @@ export interface PrefsData {
   unreadCompleted?: Record<string, boolean>;
   /** Opaque background of the active palette; the desktop shell paints its window with it. */
   themeBg?: string;
+  sshBackground?: string | null;
+  sshRecent?: string[];
   /** Where dangerous/bypass permission modes are remembered: per project (default) or globally per agent. */
   bypassMemoryScope?: BypassMemoryScope;
   /** Show the agent's rate-limit windows in the composer footer. */
@@ -154,6 +156,7 @@ export interface PrefsData {
   agentOptions?: Record<string, AgentOptionMemory>;
 }
 
+const SSH_RECENT = 6;
 const CACHE_KEY = "verre:prefs";
 const query = new URLSearchParams(location.search);
 
@@ -318,6 +321,8 @@ function customThemes(value: unknown): CustomTheme[] {
 
 interface UiPrefs {
   theme: ThemePref;
+  sshBackground: string | null;
+  sshRecent: string[];
   language: LanguagePref;
   sidebarActivityDays: number;
   hideDisabledAgentHistory: boolean;
@@ -359,6 +364,8 @@ function paletteOverride(prefs: PrefsData): string | null {
 function derived(prefs: PrefsData): UiPrefs {
   return {
     theme: pick(prefs.theme, THEMES, "system", query.get("theme")),
+    sshBackground: sshBackgroundOf(prefs.sshBackground),
+    sshRecent: Array.isArray(prefs.sshRecent) ? prefs.sshRecent.filter((target) => typeof target === "string" && target.length <= 255).slice(0, SSH_RECENT) : [],
     language: normalizeLanguagePref(query.get("lang")) ?? normalizeLanguagePref(prefs.language) ?? "system",
     sidebarActivityDays: activityDays(prefs.sidebarActivityDays),
     hideDisabledAgentHistory: prefs.hideDisabledAgentHistory ?? true,
@@ -390,6 +397,32 @@ function derived(prefs: PrefsData): UiPrefs {
 }
 
 export const usePrefs = create<UiPrefs>(() => derived(data));
+
+function sshBackgroundOf(value: unknown): string | null {
+  return typeof value === "string" && /^#[\da-f]{6}$/i.test(value) ? value.toLowerCase() : null;
+}
+
+export function setSshBackground(value: string | null) {
+  const sshBackground = sshBackgroundOf(value);
+  if (value !== null && sshBackground === null) return;
+  savePrefs({ sshBackground });
+  usePrefs.setState({ sshBackground });
+}
+
+export function rememberSshTarget(target: string) {
+  const sshRecent = [target, ...usePrefs.getState().sshRecent.filter((item) => item !== target)].slice(0, SSH_RECENT);
+  savePrefs({ sshRecent });
+  usePrefs.setState({ sshRecent });
+}
+
+export function useSshBackground() {
+  return usePrefs((state) => {
+    if (state.sshBackground) return state.sshBackground;
+    const resolved = resolveTheme(state.themeId, state.customThemes);
+    const mode = themeMode(resolved, preferredMode(state.theme, state.systemDark));
+    return themeTokens(resolved, mode).bgHex;
+  });
+}
 
 const FONT_FAMILIES: Record<FontStyle, string> = { sans: "var(--font-sans)", serif: "var(--font-serif)", mono: "var(--font-mono)" };
 const CHAT_MAX_WIDTHS: Record<ChatWidth, string> = { standard: "46rem", wide: "60rem", full: "100%" };

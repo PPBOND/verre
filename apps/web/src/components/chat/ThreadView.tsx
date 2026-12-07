@@ -114,11 +114,11 @@ export function ThreadView({ threadId }: { threadId: string }) {
           ) : (
             <>
               <Timeline threadId={threadId} dockRequests isPrimary />
-              <div className="shrink-0 px-(--workspace-gutter) pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
+              <div className="flex max-h-[calc(100%_-_var(--workspace-topbar-height))] shrink-0 flex-col px-(--workspace-gutter) pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
                 {thread ? (
                   <>
                     <DockedRequests thread={thread} />
-                    <ThreadComposer thread={thread} />
+                    <div className="shrink-0"><ThreadComposer thread={thread} /></div>
                   </>
                 ) : null}
               </div>
@@ -152,6 +152,7 @@ function DockedRequests({ thread }: { thread: OpenThread }) {
     const options = first.body.options;
     const onKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || !/^[1-9]$/.test(event.key)) return;
+      if (event.target instanceof Element && event.target.closest("[data-ssh-terminal-surface]")) return;
       const field = editable(event.target);
       if (field && !(field instanceof HTMLTextAreaElement && field.value === "")) return;
       if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]')) return;
@@ -166,7 +167,7 @@ function DockedRequests({ thread }: { thread: OpenThread }) {
 
   if (pending.length === 0) return null;
   return (
-    <div className="mx-auto mb-2 flex max-h-[45vh] w-full max-w-(--chat-content-max-width) flex-col gap-2 overflow-y-auto">
+    <div className="mx-auto mb-2 flex min-h-0 max-h-[45vh] w-full max-w-(--chat-content-max-width) flex-col gap-2 overflow-y-auto">
       {pending.map((item, index) => (
         <div key={item.id} data-item-id={item.id} data-docked-request tabIndex={-1} className="rounded-xl focus-visible:outline-2 focus-visible:outline-ring">
           <RequestItem item={item} threadId={threadId} shortcuts={index === 0} />

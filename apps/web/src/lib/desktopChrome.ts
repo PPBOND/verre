@@ -63,6 +63,10 @@ export function getDesktopChrome(): DesktopChromeState {
   return state;
 }
 
+export function hasWindowsDesktopBridge(): boolean {
+  return state.platform === "windows" && state.chrome !== "web" && Boolean(window.__TAURI_INTERNALS__?.invoke);
+}
+
 export function pageVisible(): boolean {
   return !document.hidden && !window.__VERRE_DESKTOP__?.background;
 }
