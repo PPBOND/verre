@@ -19,7 +19,7 @@ import { VoiceButton } from "./VoiceButton";
 import { ComposerReplies } from "./ComposerReplies";
 import { ComposerSendButton } from "./ComposerSendButton";
 
-/** `@` offers files and the agent's own mention targets, such as Codex skills. */
+/** `@` offers files and agent targets. A leading `/` offers commands and skills. */
 type Trigger = { kind: "mention" | "command"; query: string; start: number; end: number };
 
 function findTrigger(text: string, caret: number): Trigger | null {
@@ -262,7 +262,7 @@ export function Composer(props: ComposerProps) {
   const codexDraft = agentId === "codex" && props.agent?.installed === true;
   const canTarget = !!agentId && !!props.agent?.capabilities.mentionTargets && !!props.cwd && !props.readOnly;
   const targetKey = canTarget ? `${agentId}\n${props.cwd}` : "";
-  const targetsOpen = canTarget && trigger?.kind === "mention";
+  const targetsOpen = canTarget && trigger !== null;
   useEffect(() => {
     if (!targetsOpen || !agentId || !props.cwd) return;
     let current = true;
@@ -277,21 +277,10 @@ export function Composer(props: ComposerProps) {
 
   const suggestions = useMemo((): Suggestion[] => {
     if (!trigger) return [];
-    if (trigger.kind === "command") {
-      const query = trigger.query.toLowerCase();
-      return props.commands
-        .filter((command) => command.name.toLowerCase().includes(query))
-        .map((command) => ({
-          key: `command:${command.name}`,
-          kind: "command",
-          label: `/${command.name}`,
-          detail: command.description ?? command.inputHint ?? "",
-          insert: `/${command.name} `,
-        }));
-    }
     const query = trigger.query.toLowerCase();
     const available = targets.key === targetKey ? targets.list : [];
-    const skills = rankTargets(available, query, query ? 30 : 6).map(
+    const candidates = trigger.kind === "command" ? available.filter((target) => target.kind === "skill") : available;
+    const agentSuggestions = rankTargets(candidates, query, query ? 30 : 6).map(
       (target): Suggestion => ({
         key: `${target.kind}:${target.insert}`,
         kind: target.kind,
@@ -300,8 +289,20 @@ export function Composer(props: ComposerProps) {
         insert: `${target.insert} `,
       }),
     );
+    if (trigger.kind === "command") {
+      const commands = props.commands
+        .filter((command) => command.name.toLowerCase().includes(query))
+        .map((command): Suggestion => ({
+          key: `command:${command.name}`,
+          kind: "command",
+          label: `/${command.name}`,
+          detail: command.description ?? command.inputHint ?? "",
+          insert: `/${command.name} `,
+        }));
+      return [...commands, ...agentSuggestions];
+    }
     return [
-      ...skills,
+      ...agentSuggestions,
       ...(files.cwd === props.cwd ? files.paths.filter((path) => stillMatches(path, trigger.query)) : []).map(
         (path): Suggestion => ({ key: `file:${path}`, kind: "file", label: basename(path), detail: path, insert: `@${path} `, path }),
       ),
@@ -514,7 +515,7 @@ export function Composer(props: ComposerProps) {
   const limitsVisible = showLimits && limits.limits.length > 0;
   const speed = props.usage?.outputSpeed;
   const canMention = Boolean(props.cwd) && !props.readOnly;
-  const canCommand = props.commands.length > 0 && !props.readOnly;
+  const canCommand = !props.readOnly && (props.commands.length > 0 || canTarget);
 
   const queuedPreview = (content: ContentBlock[]) => {
     const text = content
