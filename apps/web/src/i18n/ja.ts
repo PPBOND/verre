@@ -2,6 +2,18 @@ import type { MessageKey } from "./en";
 
 export const ja: Record<MessageKey, string> = {
   "app.name": "Verre",
+  "ssh.background": "SSH ターミナルの背景色",
+  "ssh.backgroundHex": "SSH 背景色の16進コード",
+  "ssh.followTheme": "テーマに従う",
+  "ssh.title": "SSH ターミナル",
+  "ssh.host": "SSH エイリアスまたは user@host",
+  "ssh.connect": "接続",
+  "ssh.close": "切断して閉じる",
+  "ssh.resize": "SSH ターミナルの高さを変更",
+  "ssh.bottom": "末尾に移動",
+  "ssh.exited": "SSH が終了しました（{code}）",
+  "ssh.newConnection": "新しい接続",
+  "ssh.inputLimit": "入力が大きすぎるか、入力キューがいっぱいです",
   "composer.speedStreamed": "ストリーミング出力の開始からリクエスト終了までの出力速度",
   "composer.speedApprox": "リクエスト送信から終了までの推定出力速度",
   "selection.quote": "引用",

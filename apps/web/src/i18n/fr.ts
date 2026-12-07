@@ -2,6 +2,18 @@ import type { MessageKey } from "./en";
 
 export const fr: Record<MessageKey, string> = {
   "app.name": "Verre",
+  "ssh.background": "Arrière-plan du terminal SSH",
+  "ssh.backgroundHex": "Couleur hexadécimale du fond SSH",
+  "ssh.followTheme": "Suivre le thème",
+  "ssh.title": "Terminal SSH",
+  "ssh.host": "Alias SSH ou user@host",
+  "ssh.connect": "Connecter",
+  "ssh.close": "Déconnecter et fermer",
+  "ssh.resize": "Ajuster la hauteur du terminal SSH",
+  "ssh.bottom": "Aller en bas",
+  "ssh.exited": "SSH s’est arrêté ({code})",
+  "ssh.newConnection": "Nouvelle connexion",
+  "ssh.inputLimit": "La saisie est trop longue ou la file d’attente est pleine",
   "composer.speedStreamed": "Débit de la première sortie en continu à la fin de la requête",
   "composer.speedApprox": "Débit estimé de l’envoi à la fin de la requête",
   "selection.quote": "Citer",

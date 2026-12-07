@@ -2,6 +2,18 @@ import type { MessageKey } from "./en";
 
 export const ko: Record<MessageKey, string> = {
   "app.name": "Verre",
+  "ssh.background": "SSH 터미널 배경색",
+  "ssh.backgroundHex": "SSH 배경색 16진수",
+  "ssh.followTheme": "테마 따르기",
+  "ssh.title": "SSH 터미널",
+  "ssh.host": "SSH 별칭 또는 user@host",
+  "ssh.connect": "연결",
+  "ssh.close": "연결 끊고 닫기",
+  "ssh.resize": "SSH 터미널 높이 조정",
+  "ssh.bottom": "맨 아래로 이동",
+  "ssh.exited": "SSH가 종료됨({code})",
+  "ssh.newConnection": "새 연결",
+  "ssh.inputLimit": "터미널 입력이 너무 크거나 대기열이 가득 찼습니다",
   "composer.speedStreamed": "첫 스트리밍 출력부터 요청 종료까지의 출력 속도",
   "composer.speedApprox": "요청 전송부터 종료까지의 추정 출력 속도",
   "selection.quote": "인용",
