@@ -731,49 +731,61 @@ fn blame_reads_attributes_from_the_index_when_the_work_tree_copy_is_missing() {
     const LF: &str = "one\ntwo\nthree\n";
     const SECOND_CRLF: &str = "one\ntwo\r\nthree\n";
     const ZERO: &str = "0000000000000000000000000000000000000000";
-    for (attributes, file) in [
+    let layouts = [
         (".gitattributes", "file.txt"),
         ("sub/.gitattributes", "sub/file.txt"),
-    ] {
+    ];
+    // Git reads an executable `.gitattributes` from the index as well as a plain one.
+    for ((attributes, file), mode) in layouts
+        .into_iter()
+        .flat_map(|layout| [(layout, "100644"), (layout, "100755")])
+    {
         let mut f = Fixture::new();
         f.git(&["config", "core.autocrlf", "true"]);
+        // Keeps the staged mode when the work tree file's differs, as on Windows.
+        f.git(&["config", "core.filemode", "false"]);
         f.write(attributes, "*.txt -text\n");
         f.write(file, LF);
+        f.git(&["add", "-A"]);
+        if mode == "100755" {
+            f.git(&["update-index", "--chmod=+x", attributes]);
+        }
         f.commit("add");
+        assert!(f.git(&["ls-files", "-s", attributes]).starts_with(mode));
         fs::remove_file(f.dir.join(attributes)).unwrap();
         f.write(file, SECOND_CRLF);
         assert!(f
             .git(&["check-attr", "text", "--", file])
             .contains("text: unset"));
         let expected = porcelain_blame(&f, file);
-        assert_eq!(expected[1].0, ZERO, "{attributes}");
+        assert_eq!(expected[1].0, ZERO, "{attributes} {mode}");
         let repo = f.repo();
         let caches = Caches::default();
         assert_eq!(
             blame_lines(&caches, &repo, file, 1, 3),
             expected,
-            "{attributes}"
+            "{attributes} {mode}"
         );
 
         // A work tree copy still wins over the index.
         f.write(attributes, "*.txt text\n");
         let expected = porcelain_blame(&f, file);
-        assert_ne!(expected[1].0, ZERO, "{attributes}");
+        assert_ne!(expected[1].0, ZERO, "{attributes} {mode}");
         assert_eq!(
             blame_lines(&caches, &repo, file, 1, 3),
             expected,
-            "{attributes}"
+            "{attributes} {mode}"
         );
 
         // Removing the entry from the index is seen by the same caches.
         fs::remove_file(f.dir.join(attributes)).unwrap();
         f.git(&["rm", "-q", "--cached", attributes]);
         let expected = porcelain_blame(&f, file);
-        assert_ne!(expected[1].0, ZERO, "{attributes}");
+        assert_ne!(expected[1].0, ZERO, "{attributes} {mode}");
         assert_eq!(
             blame_lines(&caches, &repo, file, 1, 3),
             expected,
-            "{attributes}"
+            "{attributes} {mode}"
         );
     }
 
