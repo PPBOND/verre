@@ -29,7 +29,7 @@ use verre_proto::{
 };
 
 pub use binary::resolve_binary;
-pub use mapping::recorded_file_change;
+pub use mapping::{image_content, recorded_file_change, user_content};
 
 const SOURCE_KINDS: &[&str] = &[
     "cli",

@@ -558,7 +558,7 @@ pub(in crate::history) fn projection_find(
                 Ok(header) if header.kind != "userMessage" => None,
                 _ => serde_json::from_str(raw)
                     .ok()
-                    .and_then(|item| projected_item(item, None, None))
+                    .and_then(|item| projected_item(item, None, None, false))
                     .and_then(|item| {
                         let text = message_text(&item.kind)?;
                         search.find(&item.id, ordinal, &text)
@@ -684,6 +684,14 @@ fn read_rollouts(parts: &[PathBuf], id: &str, include_items: bool) -> Result<Tra
                     content: string(payload, "message")
                         .into_iter()
                         .map(|text| ContentBlock::Text { text })
+                        .chain(
+                            payload["images"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .map(verre_agent_codex::image_content),
+                        )
                         .collect(),
                 },
                 Some("agent_message") if row["type"] == "event_msg" => ItemKind::AgentMessage {
@@ -710,7 +718,12 @@ fn read_rollouts(parts: &[PathBuf], id: &str, include_items: bool) -> Result<Tra
                         "exitCode": payload["exit_code"],
                         "status": if payload["type"] == "exec_command_begin" { "inProgress" } else { "completed" },
                     });
-                    if let Some(item) = projected_item(raw, ts, string(payload, "turn_id").or_else(|| active_turn.clone())) {
+                    if let Some(item) = projected_item(
+                        raw,
+                        ts,
+                        string(payload, "turn_id").or_else(|| active_turn.clone()),
+                        true,
+                    ) {
                         upsert_rollout_item(&mut items, &mut positions, item);
                     }
                     continue;
@@ -799,7 +812,7 @@ fn rollout_item(event: &Value, ts: Option<i64>, active_turn: Option<&str>) -> Op
             return None;
         }
     };
-    projected_item(mapped, ts, turn_id())
+    projected_item(mapped, ts, turn_id(), true)
 }
 
 fn completed_file_change(item: &Value) -> bool {
@@ -887,6 +900,7 @@ fn projection_item(row: &Row<'_>) -> Result<Option<ItemDraft>> {
         raw,
         row.get(2).map_err(internal)?,
         row.get(1).map_err(internal)?,
+        true,
     ))
 }
 
@@ -897,7 +911,12 @@ fn take_text(raw: &mut Value, key: &str) -> Option<String> {
     }
 }
 
-fn projected_item(mut raw: Value, ts: Option<i64>, turn_id: Option<String>) -> Option<ItemDraft> {
+fn projected_item(
+    mut raw: Value,
+    ts: Option<i64>,
+    turn_id: Option<String>,
+    include_attachments: bool,
+) -> Option<ItemDraft> {
     let id = take_text(&mut raw, "id")?;
     let item_type = raw.get_mut("type")?.take();
     let kind = match item_type.as_str()? {
@@ -908,7 +927,14 @@ fn projected_item(mut raw: Value, ts: Option<i64>, turn_id: Option<String>) -> O
             content: raw["content"]
                 .as_array()?
                 .iter()
-                .filter_map(|part| string(part, "text").map(|text| ContentBlock::Text { text }))
+                .filter_map(|part| {
+                    if include_attachments {
+                        if let Some(block) = verre_agent_codex::user_content(part) {
+                            return Some(block);
+                        }
+                    }
+                    string(part, "text").map(|text| ContentBlock::Text { text })
+                })
                 .collect(),
         },
         "agentMessage" => ItemKind::AgentMessage {
@@ -990,6 +1016,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restores_user_images_when_reopening_a_rollout() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.jsonl");
+        let row = json!({"type":"event_msg","payload":{
+            "type":"user_message", "message":"See diagram", "images":["data:image/png;base64,aW1hZ2U="]
+        }});
+        fs::write(&path, row.to_string()).unwrap();
+
+        let transcript = read_rollouts(&[path], "thread", true).unwrap();
+        let ItemKind::UserMessage { content } = &transcript.items[0].kind else {
+            panic!("expected a user message");
+        };
+        assert!(matches!(content.as_slice(), [
+            ContentBlock::Text { text }, ContentBlock::Image { mime_type, data: Some(data), uri: None },
+        ] if text == "See diagram" && mime_type == "image/png" && data == "aW1hZ2U="));
+    }
+
+    #[test]
     fn restores_completed_file_changes_when_reopening_a_rollout() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("history.jsonl");
@@ -1031,6 +1075,7 @@ mod tests {
             ]}),
             Some(1),
             Some("turn-2".to_owned()),
+            true,
         ).unwrap();
         assert_eq!(item.turn_id.as_deref(), Some("turn-2"));
         let ItemKind::ToolCall(tool) = item.kind else { panic!("Missing file-change item"); };
@@ -1351,7 +1396,9 @@ mod tests {
         assert!(!previous.has_more);
         for (ordinal, item) in [
             (20, json!({"id": "output", "type": "commandExecution", "aggregatedOutput": "ANSWER".repeat(2048)})),
-            (21, json!({"id": "user", "type": "userMessage", "content": [{"text": "ANSWER"}, {"text": "ÄÖ"}]})),
+            (21, json!({"id": "user", "type": "userMessage", "content": [
+                {"text": "ANSWER"}, {"type": "image", "url": "data:image/png;base64,aW1hZ2U="}, {"text": "ÄÖ"},
+            ]})),
             (22, json!({"id": "answer", "type": "agentMessage", "text": "ÄÖ äö"})),
         ] {
             conn.execute(
@@ -1360,6 +1407,14 @@ mod tests {
             )
             .unwrap();
         }
+        let page = projection_page(root.path(), "session", u64::MAX, 2)
+            .unwrap()
+            .unwrap();
+        let ItemKind::UserMessage { content } = &page.items[0].kind else {
+            panic!("expected a user message");
+        };
+        assert!(matches!(&content[1], ContentBlock::Image { mime_type, data: Some(data), uri: None }
+            if mime_type == "image/png" && data == "aW1hZ2U="));
         let visit = projection_find(root.path(), "session", "answer\näö")
             .unwrap()
             .unwrap();

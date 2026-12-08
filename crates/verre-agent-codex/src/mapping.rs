@@ -90,30 +90,31 @@ pub(crate) fn input(content: Vec<ContentBlock>) -> Result<Value> {
     Ok(json!(items?))
 }
 
-fn user_content(input: &Value) -> Option<ContentBlock> {
+pub fn image_content(url: &str) -> ContentBlock {
+    if let Some((mime, data)) = url
+        .strip_prefix("data:")
+        .and_then(|value| value.split_once(";base64,"))
+    {
+        ContentBlock::Image {
+            mime_type: mime.into(),
+            data: Some(data.into()),
+            uri: None,
+        }
+    } else {
+        ContentBlock::Image {
+            mime_type: String::new(),
+            data: None,
+            uri: Some(url.into()),
+        }
+    }
+}
+
+pub fn user_content(input: &Value) -> Option<ContentBlock> {
     Some(match input["type"].as_str()? {
         "text" => ContentBlock::Text {
             text: string(input, "text")?,
         },
-        "image" => {
-            let url = string(input, "url").or_else(|| string(input, "fileId"))?;
-            if let Some((mime, data)) = url
-                .strip_prefix("data:")
-                .and_then(|value| value.split_once(";base64,"))
-            {
-                ContentBlock::Image {
-                    mime_type: mime.into(),
-                    data: Some(data.into()),
-                    uri: None,
-                }
-            } else {
-                ContentBlock::Image {
-                    mime_type: String::new(),
-                    data: None,
-                    uri: Some(url),
-                }
-            }
-        }
+        "image" => image_content(input["url"].as_str().or_else(|| input["fileId"].as_str())?),
         "localImage" => ContentBlock::Image {
             mime_type: String::new(),
             data: None,

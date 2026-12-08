@@ -88,6 +88,7 @@ import type { VoiceTranscribeParams } from "./bindings/VoiceTranscribeParams";
 import type { VoiceTranscribeResult } from "./bindings/VoiceTranscribeResult";
 import type { WorkspaceFileParams } from "./bindings/WorkspaceFileParams";
 import type { WorkspaceFileResult } from "./bindings/WorkspaceFileResult";
+import type { FilePreviewContent } from "./bindings/FilePreviewContent";
 import type { WorkspacePathParams } from "./bindings/WorkspacePathParams";
 import type { WorktreesResult } from "./bindings/WorktreesResult";
 
@@ -144,6 +145,7 @@ export interface Methods {
   "workspace.listFiles": [WorkspaceFileParams, FsEntry[]];
   "workspace.saveReview": [ReviewSaveParams, ReviewNote];
   "workspace.readFile": [WorkspaceFileParams, WorkspaceFileResult];
+  "workspace.inlineImage": [WorkspaceFileParams, FilePreviewContent];
   "workspace.worktrees": [WorkspacePathParams, WorktreesResult];
   "workspace.openExternal": [OpenExternalParams, Empty];
   "app.notify": [NotifyParams, Empty];

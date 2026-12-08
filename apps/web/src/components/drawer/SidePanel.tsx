@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { useT } from "~/i18n";
 import { actions, type SideQuestion, useStore } from "~/state/store";
 import { Markdown } from "../chat/Markdown";
+import { ThreadCwdContext } from "../chat/threadContext";
 import { Button } from "../ui/button";
 import { Tip } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
@@ -15,6 +16,7 @@ export function SidePanel({ threadId }: { threadId: string }) {
   const drag = useWindowDragProps();
   const chromeClass = useHeaderChromeClass("drawer");
   const entries = useStore((s) => s.sideQuestions[threadId] ?? NONE);
+  const cwd = useStore((s) => (s.threads[threadId] ?? s.open[threadId]?.summary)?.cwd ?? null);
   const supported = useStore((s) => {
     const summary = s.threads[threadId] ?? s.open[threadId]?.summary;
     return !!summary?.resumable && !!s.agents.find((agent) => agent.id === summary.agentId)?.capabilities.sideQuestion;
@@ -66,7 +68,9 @@ export function SidePanel({ threadId }: { threadId: string }) {
             </div>
             {entry.answer !== null ? (
               <div className="min-w-0 text-sm leading-relaxed">
-                <Markdown text={entry.answer} />
+                <ThreadCwdContext value={cwd}>
+                  <Markdown text={entry.answer} previewImages />
+                </ThreadCwdContext>
               </div>
             ) : entry.error !== null ? (
               <div className="flex items-start gap-2 text-sm text-error-foreground">
