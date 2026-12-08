@@ -6,14 +6,14 @@ import { saveSshLogin, usePrefs, type SshLoginPref } from "~/state/prefs";
 import { Button } from "../ui/button";
 import { Kbd, Switch } from "../ui/primitives";
 import { Segmented } from "../ui/segmented";
-import { pickSshIdentity, type SshAuthentication, type SshLogin } from "./SshSurface";
+import { pickSshIdentity, type SshAuthentication, type SshLogin, type SshStart } from "./SshSurface";
 
 export function SshLoginForm({ target, connecting, error, onBack, onConnect, onNativePending }: {
   target: string;
   connecting: boolean;
   error: string;
   onBack: () => void;
-  onConnect: (login: SshLogin) => Promise<boolean>;
+  onConnect: (login: SshLogin) => Promise<SshStart>;
   onNativePending: (pending: boolean) => void;
 }) {
   const t = useT();
@@ -71,7 +71,7 @@ export function SshLoginForm({ target, connecting, error, onBack, onConnect, onN
           remember_password: auth === "password" && remember,
           password: auth === "password" && password ? password : null,
           identity: auth === "private_key" ? identity : null,
-        }).then((started) => { if (started) saveSshLogin(target, remembered); });
+        }).then((result) => { if (result === "started") saveSshLogin(target, remembered); });
       }}
       onKeyDown={(event) => {
         if (event.key !== "Escape" || busy) return;

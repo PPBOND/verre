@@ -16,6 +16,9 @@ export type SshLogin = {
   identity: string | null;
 };
 
+/** How a session start ended: only a failure reopens the sign-in form, and only a start saves the sign-in choice. */
+export type SshStart = "started" | "failed" | "cancelled";
+
 type Request =
   | ({ op: "connect"; cols: number; rows: number; background: number } & SshLogin)
   | { op: "frame"; since: number | null; cols: number; rows: number; scroll: number; background: number }

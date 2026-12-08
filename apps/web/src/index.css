@@ -403,6 +403,43 @@ kbd,
   width: 10px;
 }
 
+/* The blame column's edge: each row carries a slice of the handle, so the whole edge lights up together. */
+[data-blame-root]:has([data-blame-handle]:hover) [data-blame-handle],
+[data-blame-root][data-blame-resizing] [data-blame-handle] {
+  background: linear-gradient(to right, transparent 3px, color-mix(in srgb, var(--color-ring) 70%, transparent) 3px 5px, transparent 5px);
+}
+
+/* The rows of the commit under the pointer. */
+[data-blame-root] [data-blame-lit] {
+  background-color: color-mix(in srgb, var(--color-foreground) 6%, transparent);
+}
+
+/* The blame cells size against the pane (CELL_WIDTH in GitBlame.tsx keeps 200px for the code). */
+[data-blame-root] {
+  container: blame / inline-size;
+}
+
+/* A narrow column: chosen below 160px, or squeezed below it by a pane under 360px. */
+[data-blame-root][data-blame-narrow] [data-blame-subject] {
+  display: none;
+}
+
+@container blame (width < 360px) {
+  [data-blame-subject] {
+    display: none;
+  }
+}
+
+/* Age bar shades, as in GitLens: hot orange within 90 days, cold blue after, each fading with age. */
+[data-blame-age="0"] { border-inline-end-color: #f66a0a; }
+[data-blame-age="1"] { border-inline-end-color: color-mix(in srgb, #f66a0a 80%, transparent); }
+[data-blame-age="2"] { border-inline-end-color: color-mix(in srgb, #f66a0a 62%, transparent); }
+[data-blame-age="3"] { border-inline-end-color: color-mix(in srgb, #f66a0a 45%, transparent); }
+[data-blame-age="4"] { border-inline-end-color: color-mix(in srgb, #0a60f6 75%, transparent); }
+[data-blame-age="5"] { border-inline-end-color: color-mix(in srgb, #0a60f6 58%, transparent); }
+[data-blame-age="6"] { border-inline-end-color: color-mix(in srgb, #0a60f6 42%, transparent); }
+[data-blame-age="7"] { border-inline-end-color: color-mix(in srgb, #0a60f6 28%, transparent); }
+
 .thread-scrollbar::-webkit-scrollbar {
   width: 8px;
 }

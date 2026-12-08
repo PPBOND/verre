@@ -6,6 +6,7 @@ import { useT } from "~/i18n";
 import { basename, formatBytes } from "~/lib/format";
 import { cn, copyText } from "~/lib/utils";
 import { actions, useIsLocalDesktop, useStore } from "~/state/store";
+import { usePrefs } from "~/state/prefs";
 import { errorMessage, toast } from "~/state/toast";
 import { splitHighlighted, useHighlighter } from "../chat/highlight";
 import { ReviewMarkdown } from "../chat/Markdown";
@@ -14,7 +15,7 @@ import { ContextMenu, MenuItem, Tip } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
 import { Segmented } from "../ui/segmented";
 import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
-import { type Blame, BlameCell, useBlame } from "./GitBlame";
+import { type Blame, BlameCell, BlameHover, blameRootProps, useBlame } from "./GitBlame";
 import { type CommitFile, CommitFileDiff } from "./CommitFileDiff";
 import { CommitDetail, FileHistory, repoRelativePath } from "./GitHistory";
 import { overlaps, ReviewCode, ReviewControls, ReviewGutter, ReviewLines, REVIEW_WINDOW_THRESHOLD, useReview } from "./Review";
@@ -37,14 +38,8 @@ type BlameOptions = {
   onOpen: (id: string) => void; onReload: () => void;
 };
 
-/** Lines the way the core counts them: a final line break does not start another line. */
-function coreLineCount(text: string) {
-  let breaks = 0;
-  for (let index = text.indexOf("\n"); index >= 0; index = text.indexOf("\n", index + 1)) breaks += 1;
-  return breaks + (text && !text.endsWith("\n") ? 1 : 0);
-}
-
-function BlameNotice({ blame, options, text }: { blame: Blame; options: BlameOptions; text: string }) {
+/** `textLines` counts lines the way the core does: a final line break does not start another line. */
+function BlameNotice({ blame, options, textLines }: { blame: Blame; options: BlameOptions; textLines: number }) {
   const t = useT();
   const { lineCount, error } = blame.state;
   if (error !== null) {
@@ -55,7 +50,7 @@ function BlameNotice({ blame, options, text }: { blame: Blame; options: BlameOpt
       </div>
     );
   }
-  const changed = blame.state.stale || (!options.truncated && lineCount !== null && lineCount !== coreLineCount(text));
+  const changed = blame.state.stale || (!options.truncated && lineCount !== null && lineCount !== textLines);
   if (!changed) return null;
   return (
     <div role="status" className="flex shrink-0 items-center gap-2 border-b bg-warning-surface px-3 py-1 text-xs text-warning-foreground">
@@ -79,6 +74,8 @@ function SourceView({ text, language, line, jump, area, lastLine, review, blameO
     cwd: blameOptions?.cwd ?? "", path: blameOptions?.path ?? "", revision: blameOptions?.revision ?? 0,
     fileSnapshot: blameOptions?.fileSnapshot ?? null, enabled: !!blameOptions,
   });
+  const blameWidth = usePrefs((s) => s.blameWidth);
+  const blameRoot = useRef<HTMLDivElement>(null);
   const plain = useMemo(() => dropTrailingEmpty(text.split(/\r?\n/)), [text]);
   const html = useMemo(() => {
     if (!highlight || !language || text.length > HIGHLIGHT_LIMIT || plain.length > REVIEW_WINDOW_THRESHOLD) return null;
@@ -90,7 +87,7 @@ function SourceView({ text, language, line, jump, area, lastLine, review, blameO
   const gutter = `${String(plain.length).length + 1}ch`;
   return (
     <>
-      {blameOptions ? <BlameNotice blame={blame} options={blameOptions} text={text} /> : null}
+      {blameOptions ? <BlameNotice blame={blame} options={blameOptions} textLines={text === "" ? 0 : plain.length} /> : null}
       <ContextMenu
         disabled={!onTrace}
         content={() => {
@@ -113,7 +110,8 @@ function SourceView({ text, language, line, jump, area, lastLine, review, blameO
           );
         }}
       >
-        <div className="flex min-h-0 flex-1 flex-col" onContextMenuCapture={(event) => {
+        <div ref={blameRoot} {...(blameOptions ? blameRootProps(blameWidth) : undefined)}
+          className="flex min-h-0 flex-1 flex-col" onContextMenuCapture={(event) => {
           const row = event.target instanceof Element ? event.target.closest("[data-review-row]") : null;
           clicked.current = {
             line: row ? Number(row.getAttribute("data-review-row")) + 1 : null,
@@ -140,6 +138,7 @@ function SourceView({ text, language, line, jump, area, lastLine, review, blameO
               );
             }}
           />
+          {blameOptions ? <BlameHover blame={blame} root={blameRoot} /> : null}
         </div>
       </ContextMenu>
     </>

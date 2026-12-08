@@ -256,7 +256,7 @@ export function ReviewControls({ review, onJump, visible = true }: { review: Rev
   );
 }
 
-const ROW_HEIGHT = 20;
+export const ROW_HEIGHT = 20;
 /** What the red and green rows of a diff mean; sits at the end of the file's header row. */
 export function DiffLegend() {
   const t = useT();
