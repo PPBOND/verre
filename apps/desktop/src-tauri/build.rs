@@ -14,6 +14,13 @@ fn main() {
     }
     tauri_build::build();
 
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu")
+    {
+        // MinGW's automatic exports can exhaust the PE export ordinal table.
+        println!("cargo:rustc-link-arg-cdylib=-Wl,--exclude-all-symbols");
+    }
+
     if cfg!(not(target_os = "windows"))
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
         && std::env::var("PROFILE").as_deref() == Ok("release")
