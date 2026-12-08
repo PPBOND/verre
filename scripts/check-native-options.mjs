@@ -176,7 +176,6 @@ const CLAUDE_FLAGS = {
 const CLAUDE_MODEL_FIELDS = {
   description: "verre",
   displayName: "verre",
-  overflow: "unused: every model is listed",
   resolvedModel: "verre",
   supportedEffortLevels: "verre",
   supportsAdaptiveThinking: "unused",
@@ -277,7 +276,10 @@ async function claude() {
   console.log(`claude ${run("claude", ["--version"]).trim()}`);
   const cwd = mkdtempSync(join(tmpdir(), "verre-claude-check-"));
   try {
-    return compare("Claude flag", flags, CLAUDE_FLAGS) + compare("Claude model", await claudeModels(cwd), CLAUDE_MODEL_FIELDS);
+    const models = await claudeModels(cwd);
+    // Older catalogues can mark overflow entries; Verre lists every model.
+    models.delete("overflow");
+    return compare("Claude flag", flags, CLAUDE_FLAGS) + compare("Claude model", models, CLAUDE_MODEL_FIELDS);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

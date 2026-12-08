@@ -216,6 +216,27 @@ function routeToUrl(route: Route) {
   return `${path}${search ? `?${search}` : ""}`;
 }
 
+const LAST_THREAD_KEY = "verre:last-thread";
+let restoringThreadId: string | null = null;
+
+function lastThread() {
+  try {
+    return localStorage.getItem(LAST_THREAD_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function rememberThreadRoute(route: Route) {
+  if (route.view === "settings") return;
+  try {
+    if (route.view === "thread") localStorage.setItem(LAST_THREAD_KEY, route.threadId);
+    else localStorage.removeItem(LAST_THREAD_KEY);
+  } catch {
+    // Browser storage can be disabled.
+  }
+}
+
 function initialDrawer(panel: string | null): RightDrawer | null {
   if (panel === "raw") return { kind: "raw" };
   if (panel === "changes") return { kind: "changes" };
@@ -367,6 +388,10 @@ function clearUnread(threadId: string) {
 let summaryVersion = 0;
 const summaryUpdatedAt = new Map<string, number>();
 const summaryRemovedAt = new Map<string, number>();
+
+export function isThreadRemoved(id: string) {
+  return summaryRemovedAt.has(id);
+}
 
 function mergeSummaries(threads: ThreadSummary[]) {
   threads = threads.filter((thread) => !isExcludedCodexThread(thread));
@@ -780,7 +805,15 @@ function syncBadge() {
 export function startSync() {
   if (started) return;
   started = true;
+  const initialRoute = get().route;
+  let pendingRestore = initialRoute.view === "empty" && location.pathname === "/" ? lastThread() : null;
+  if (initialRoute.view === "thread") rememberThreadRoute(initialRoute);
   useStore.subscribe((state, previous) => {
+    if (state.route !== previous.route) {
+      pendingRestore = null;
+      if (state.route.view !== "thread" || state.route.threadId !== restoringThreadId) restoringThreadId = null;
+      rememberThreadRoute(state.route);
+    }
     if (state.app !== previous.app || state.connection !== previous.connection ||
         state.threads !== previous.threads || state.unreadCompleted !== previous.unreadCompleted ||
         state.settings !== previous.settings) syncBadge();
@@ -838,6 +871,10 @@ export function startSync() {
   });
   const seen = () => {
     if (!pageVisible()) return;
+    if (pendingRestore) {
+      restoringThreadId = pendingRestore;
+      actions.navigate({ view: "thread", threadId: pendingRestore }, true);
+    }
     const notif = resolvedNotificationSettings(get().settings);
     if (notif.badgeClear === "on_window_focus") {
       if (!badgeClearedOnFocus) {
@@ -853,6 +890,7 @@ export function startSync() {
   window.addEventListener("verre:window-visibility", reportPresence);
   window.addEventListener("verre:window-visibility", seen);
   window.addEventListener("focus", seen);
+  if (pendingRestore && pageVisible()) seen();
 }
 
 let lastReportedPresence: boolean | undefined;
@@ -1222,6 +1260,7 @@ export const actions = {
       .then((result) => {
         if (generations.get(threadId) !== generation) return;
         if (closeAfterOpen.has(threadId)) return;
+        if (restoringThreadId === threadId) restoringThreadId = null;
         resetThreadEvents(threadId, result.items, result.seq);
         const { open, threads } = get();
         set({
@@ -1246,6 +1285,11 @@ export const actions = {
         if (result.thread.childCount > 0) void loadChildren(threadId).catch(() => undefined);
       })
       .catch((error) => {
+        if (generations.get(threadId) === generation && restoringThreadId === threadId &&
+            error instanceof RpcFailure && error.code === "not_found") {
+          actions.navigate({ view: "empty" }, true);
+          return;
+        }
         toast.error(errorMessage(error));
         throw error;
       })

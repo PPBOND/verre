@@ -9,7 +9,7 @@ import { relativeTime, samePath } from "~/lib/format";
 import { cn, isMac } from "~/lib/utils";
 import { setTheme, setThemeId, usePrefs } from "~/state/prefs";
 import { BUILT_IN_THEMES, type BuiltInTheme, type CustomTheme, resolveTheme } from "~/styles/themes";
-import { actions, isCatalogStub, isExcludedCodexThread, useHiddenFilter, useStore } from "~/state/store";
+import { actions, hiddenProjectKeys, isCatalogStub, isExcludedCodexThread, isThreadRemoved, useHiddenFilter, useStore } from "~/state/store";
 import { AgentIcon } from "./AgentIcon";
 import { ThemeSwatchDot, themeDisplayName, usePreviewMode } from "./settings/ThemeStudio";
 import { isQuickChatFolder } from "./sidebar/Sidebar";
@@ -108,6 +108,7 @@ export function CommandPalette() {
   const visible = useHiddenFilter();
   const showHidden = useStore((s) => s.filters.showHidden);
   const showInternal = useStore((s) => s.filters.showInternal);
+  const hiddenKey = useMemo(() => showHidden ? "" : JSON.stringify([...hiddenProjectKeys(projects)].sort()), [projects, showHidden]);
   const themeId = usePrefs((s) => s.themeId);
   const customThemes = usePrefs((s) => s.customThemes);
   const previewMode = usePreviewMode();
@@ -145,7 +146,7 @@ export function CommandPalette() {
         .then((result) => {
           if (!current || !result) return;
           hitsQueryRef.current = q;
-          setHits(result.hits.filter((hit) => !isExcludedCodexThread(hit.thread)));
+          setHits(result.hits);
         })
         .catch(() => {
           if (current) setHits([]);
@@ -158,7 +159,7 @@ export function CommandPalette() {
       current = false;
       clearTimeout(handle);
     };
-  }, [query, showHidden, showInternal]);
+  }, [query, showHidden, showInternal, hiddenKey]);
 
   const openThread = (thread: ThreadSummary, itemId?: string) => {
     close();
@@ -201,7 +202,14 @@ export function CommandPalette() {
     if (hits !== null || themeMatches.length > 0) {
       return [
         { label: t("palette.themes"), entries: themeMatches },
-        { label: t("palette.results"), entries: (hits ?? []).map((hit) => threadEntry(hit.thread, <Snippet html={hit.snippet} />, hit.itemId)) },
+        {
+          label: t("palette.results"),
+          entries: (hits ?? []).flatMap((hit) => {
+            const thread = threads[hit.thread.id] ?? hit.thread;
+            if (isThreadRemoved(thread.id) || isExcludedCodexThread(thread) || !visible(thread)) return [];
+            return [threadEntry(thread, <Snippet html={hit.snippet} />, hit.itemId)];
+          }),
+        },
       ];
     }
     const recent = Object.values(threads)
@@ -267,6 +275,7 @@ export function CommandPalette() {
 
   const flat = sections.flatMap((section) => section.entries);
   useEffect(() => setActive(0), [hits, query]);
+  useEffect(() => setActive((index) => Math.min(index, Math.max(0, flat.length - 1))), [flat.length]);
   useEffect(() => {
     listRef.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: "nearest" });
   }, [active]);
