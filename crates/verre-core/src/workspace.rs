@@ -391,45 +391,14 @@ pub(crate) fn read_file(
     };
     let (file, metadata, resolved) = open_preview_file(&target, cwd)?;
 
-    let extension = target
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let image = match extension.as_str() {
-        "png" => Some(("image/png", b"\x89PNG\r\n\x1a\n".as_slice())),
-        "jpg" | "jpeg" => Some(("image/jpeg", b"\xff\xd8\xff".as_slice())),
-        "webp" => Some(("image/webp", b"RIFF".as_slice())),
-        "gif" => Some(("image/gif", b"GIF".as_slice())),
-        _ => None,
-    };
-    let limit = if image.is_some() {
-        IMAGE_LIMIT
-    } else {
-        TEXT_LIMIT
-    };
+    let extension = file_extension(&target);
+    let image = image_format(&extension);
+    let limit = if image.is_some() { IMAGE_LIMIT } else { TEXT_LIMIT };
     let mut data = Vec::new();
-    file.take(limit as u64 + 1)
-        .read_to_end(&mut data)
-        .map_err(internal)?;
+    file.take(limit as u64 + 1).read_to_end(&mut data).map_err(internal)?;
     let size_bytes = metadata.len().max(data.len() as u64);
-    let content = if let Some((mime_type, magic)) = image {
-        if size_bytes > IMAGE_LIMIT as u64 {
-            unsupported("Image exceeds 4 MB preview limit")
-        } else if data.starts_with(magic)
-            && match extension.as_str() {
-                "webp" => data.get(8..12) == Some(b"WEBP"),
-                "gif" => data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a"),
-                _ => true,
-            }
-        {
-            FilePreviewContent::Image {
-                mime_type: mime_type.into(),
-                base64: STANDARD.encode(data),
-            }
-        } else {
-            unsupported("Binary file cannot be previewed")
-        }
+    let content = if let Some(format) = image {
+        image_content(&data, size_bytes, format)
     } else {
         text_preview(&data, &extension)
     };
@@ -441,13 +410,124 @@ pub(crate) fn read_file(
         _ => (raw.into(), resolved.to_string_lossy().into_owned()),
     };
     let review = review::file_snapshot(&content);
-    Ok(WorkspaceFileResult {
-        path,
-        resolved_path,
-        size_bytes,
-        content,
-        review,
-    })
+    Ok(WorkspaceFileResult { path, resolved_path, size_bytes, content, review })
+}
+
+fn file_extension(path: &Path) -> String {
+    path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+type ImageFormat = (&'static str, &'static [u8]);
+
+fn image_format(extension: &str) -> Option<ImageFormat> {
+    match extension {
+        "png" => Some(("image/png", b"\x89PNG\r\n\x1a\n".as_slice())),
+        "jpg" | "jpeg" => Some(("image/jpeg", b"\xff\xd8\xff".as_slice())),
+        "webp" => Some(("image/webp", b"RIFF".as_slice())),
+        "gif" => Some(("image/gif", b"GIF".as_slice())),
+        _ => None,
+    }
+}
+
+fn image_content(data: &[u8], size_bytes: u64, (mime_type, magic): ImageFormat) -> FilePreviewContent {
+    if size_bytes > IMAGE_LIMIT as u64 {
+        return unsupported("Image exceeds 4 MB preview limit");
+    }
+    if data.starts_with(magic) && match mime_type {
+        "image/webp" => data.get(8..12) == Some(b"WEBP"),
+        "image/gif" => data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a"),
+        _ => true,
+    } {
+        FilePreviewContent::Image { mime_type: mime_type.into(), base64: STANDARD.encode(data) }
+    } else {
+        unsupported("Binary file cannot be previewed")
+    }
+}
+
+pub(crate) fn read_inline_image(cwd: &Path, raw: &str) -> Result<FilePreviewContent> {
+    let cwd = files::display_path(cwd.to_owned());
+    let path = relative_path(raw)?;
+    let format = image_format(&file_extension(&path)).ok_or_else(|| bad_request("Expected a raster image"))?;
+    let target = cwd.join(path);
+    check_preview_target(&target, Some(&cwd))?;
+    let file = open_inline_image(&target).map_err(internal)?;
+    let metadata = file.metadata().map_err(internal)?;
+    if !metadata.is_file() {
+        return Err(bad_request("Expected a regular file"));
+    }
+    if metadata.len() > IMAGE_LIMIT as u64 {
+        return Ok(unsupported("Image exceeds 4 MB preview limit"));
+    }
+    let mut data = Vec::new();
+    file.take(IMAGE_LIMIT as u64 + 1).read_to_end(&mut data).map_err(internal)?;
+    Ok(image_content(&data, data.len() as u64, format))
+}
+
+#[cfg(windows)]
+fn open_inline_image(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, GetDriveTypeW,
+    };
+
+    let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "Image preview requires a local path without links");
+    let mut components = path.components();
+    let mut prefix = match components.next() {
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)) => PathBuf::from(prefix.as_os_str()),
+        _ => return Err(denied()),
+    };
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return Err(denied());
+    }
+    prefix.push(r"\");
+    let wide: Vec<_> = prefix.as_os_str().encode_wide().chain([0]).collect();
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_RAMDISK: u32 = 6;
+    if !matches!(unsafe { GetDriveTypeW(wide.as_ptr()) }, DRIVE_FIXED | DRIVE_RAMDISK) {
+        return Err(denied());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true).share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+    // Keep verified parents open without write or delete sharing while descending.
+    let mut parents = vec![options.open(&prefix)?];
+    let mut components = components.peekable();
+    while let Some(component) = components.next() {
+        prefix.push(component.as_os_str());
+        let file = options.open(&prefix)?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(denied());
+        }
+        if components.peek().is_none() {
+            return Ok(file);
+        }
+        parents.push(file);
+    }
+    Err(denied())
+}
+
+#[cfg(unix)]
+fn open_inline_image(path: &Path) -> io::Result<fs::File> {
+    use std::os::{fd::{AsRawFd, FromRawFd}, unix::ffi::OsStrExt};
+
+    let mut parent = fs::File::open("/")?;
+    let mut parts = path.components().filter(|part| matches!(part, Component::Normal(_))).peekable();
+    while let Some(part) = parts.next() {
+        let name = std::ffi::CString::new(part.as_os_str().as_bytes())?;
+        let directory = if parts.peek().is_some() { libc::O_DIRECTORY } else { 0 };
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY | directory;
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        parent = unsafe { fs::File::from_raw_fd(fd) };
+    }
+    Ok(parent)
 }
 
 fn open_preview_file(
@@ -1375,6 +1455,29 @@ mod tests {
             review::side_path(&untracked, ReviewSide::New, 1, 2),
             Some("新文件.txt")
         );
+    }
+
+    #[test]
+    fn inline_preview_requires_a_workspace_raster_file() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("diagram.png"), b"\x89PNG\r\n\x1a\ndata").unwrap();
+        assert!(matches!(read_inline_image(root.path(), "diagram.png").unwrap(), FilePreviewContent::Image { .. }));
+        assert!(read_inline_image(root.path(), "../diagram.png").is_err());
+        assert!(read_inline_image(root.path(), "document.svg").is_err());
+
+        let nested = root.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::copy(root.path().join("diagram.png"), nested.join("diagram.png")).unwrap();
+        let link = root.path().join("linked");
+        #[cfg(unix)]
+        let symlink = std::os::unix::fs::symlink(&nested, &link);
+        #[cfg(windows)]
+        let symlink = std::os::windows::fs::symlink_dir(&nested, &link);
+        #[cfg(unix)]
+        symlink.as_ref().unwrap();
+        if symlink.is_ok() {
+            assert!(read_inline_image(root.path(), "linked/diagram.png").is_err());
+        }
     }
 
     #[test]

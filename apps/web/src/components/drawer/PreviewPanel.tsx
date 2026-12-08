@@ -13,6 +13,7 @@ import { ReviewMarkdown } from "../chat/Markdown";
 import { Button } from "../ui/button";
 import { ContextMenu, Menu, MenuCheckboxItem, MenuItem, MenuPopup, MenuTrigger, Tip } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
+import { ZoomableImage } from "../ui/ZoomableImage";
 import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
 import { type Blame, BlameCell, BlameHover, blameRootProps, useBlame } from "./GitBlame";
 import { type CommitFile, CommitFileDiff } from "./CommitFileDiff";
@@ -449,7 +450,7 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
             line={line} language={language} mode={isMarkdown ? mode : "source"} toSource={() => setMode("source")} blame={blame} onTrace={trace} />
         ) : content?.kind === "image" ? (
           <div className="flex min-h-full items-center justify-center p-4">
-            <img
+            <ZoomableImage
               src={`data:${content.mimeType};base64,${content.base64}`}
               alt={path}
               className="max-h-[75vh] max-w-full rounded-lg border object-contain"

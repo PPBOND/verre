@@ -593,6 +593,13 @@ async fn call(
             core.read_workspace_file(parse(params)?, client.remote())
                 .await?,
         ),
+        "workspace.inlineImage" => {
+            client.desktop()?;
+            let params: WorkspaceFileParams = parse(params)?;
+            output(tokio::task::spawn_blocking(move || {
+                crate::workspace::read_inline_image(Path::new(&params.cwd), &params.path)
+            }).await.map_err(internal)??)
+        }
         "workspace.worktrees" => {
             let params: WorkspacePathParams = parse(params)?;
             let cwd = workspace_cwd(state, client, &params.cwd)?;

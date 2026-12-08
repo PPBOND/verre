@@ -956,6 +956,7 @@ export class MockTransport implements Transport {
       this.reviews.set(key, [...notes.filter((existing) => existing.id !== id), note]);
       return note;
     },
+    "workspace.inlineImage": async (params) => (await this.handlers["workspace.readFile"](params)).content,
     "workspace.readFile": (params) => {
       const path = params.path.replace(/\\/g, "/");
       const resolvedPath = /^(?:[a-z]:|\/)/i.test(path) || !params.cwd ? path : `${params.cwd}\\${path.replace(/\//g, "\\")}`;

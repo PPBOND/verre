@@ -38,6 +38,7 @@ import { AgentIcon } from "../AgentIcon";
 import { Button } from "../ui/button";
 import { Tip } from "../ui/overlay";
 import { Kbd, Spinner } from "../ui/primitives";
+import { ZoomableImage } from "../ui/ZoomableImage";
 import { ChildOutcome, exitCodeOf } from "./ChildOutcome";
 import { Markdown, StreamingMarkdown } from "./Markdown";
 import { useUnobservedBefore } from "./threadContext";
@@ -135,16 +136,10 @@ export const UserMessage = memo(function UserMessage({
     <div className="group flex flex-col items-end gap-1">
       {images.length > 0 ? (
         <div className="flex max-w-[80%] flex-wrap justify-end gap-1.5">
-          {images.map((image, index) =>
-            image.type === "image" ? (
-              <img
-                key={index}
-                alt={t("item.image")}
-                src={image.data ? `data:${image.mimeType};base64,${image.data}` : (image.uri ?? undefined)}
-                className="max-h-40 max-w-56 rounded-xl border object-cover"
-              />
-            ) : null,
-          )}
+          {images.map((image, index) => {
+            const src = image.data ? `data:${image.mimeType};base64,${image.data}` : image.uri;
+            return src ? <ZoomableImage key={index} src={src} alt={t("item.image")} className="max-h-40 max-w-56 rounded-xl border object-contain" /> : null;
+          })}
         </div>
       ) : null}
       {text ? (
@@ -204,7 +199,7 @@ export const AgentMessage = memo(function AgentMessage({ item, source }: { item:
     <div data-find-text data-agent-passage className="min-w-0 px-0.5 text-sm leading-relaxed text-foreground">
       {item.text ? (item.streaming
         ? <StreamingMarkdown text={item.text} source={source} append={streamText(item)} className="streaming" />
-        : <Markdown text={item.text} />) : null}
+        : <Markdown text={item.text} previewImages />) : null}
       {item.streaming && !item.text ? <span className="inline-block h-3.5 w-1.5 animate-pulse rounded-[1px] bg-foreground/55" /> : null}
     </div>
   );
@@ -355,7 +350,7 @@ function ToolCallContent({ item, threadId, running }: {
           case "text":
             return <TextBlock key={index} text={block.text} />;
           case "image":
-            return <img key={index} alt="" src={`data:${block.mimeType};base64,${block.data}`} className="max-h-64 max-w-full rounded-lg border" />;
+            return block.data ? <ZoomableImage key={index} src={`data:${block.mimeType};base64,${block.data}`} alt={t("item.image")} className="max-h-64 max-w-full rounded-lg border" /> : null;
         }
       })}
       {deferred && !loaded ? <Spinner className="size-3.5" /> : null}

@@ -7,6 +7,7 @@ import { Tooltip as TooltipPrimitive } from "@base-ui/react/tooltip";
 import { CheckIcon, XIcon } from "lucide-react";
 import type * as React from "react";
 import { useEffect, useRef, useState } from "react";
+import { useT } from "~/i18n";
 import { cn } from "~/lib/utils";
 
 export const TooltipProvider = TooltipPrimitive.Provider;
@@ -211,6 +212,7 @@ export function PopoverPopup({
 
 export const Dialog = DialogPrimitive.Root;
 export const DialogClose = DialogPrimitive.Close;
+export const DialogTrigger = DialogPrimitive.Trigger;
 
 export function DialogPopup({
   children,
@@ -223,6 +225,7 @@ export function DialogPopup({
   showClose?: boolean;
   position?: "center" | "top";
 }) {
+  const t = useT();
   return (
     <DialogPrimitive.Portal>
       <DialogPrimitive.Backdrop className="dialog-backdrop fixed inset-0 z-50 transition-all duration-200 data-ending-style:opacity-0 data-starting-style:opacity-0" />
@@ -240,7 +243,7 @@ export function DialogPopup({
         >
           {children}
           {showClose ? (
-            <DialogPrimitive.Close className="absolute end-2 top-2 inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground sm:size-7">
+            <DialogPrimitive.Close aria-label={t("common.close")} className="absolute end-2 top-2 inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground sm:size-7">
               <XIcon className="size-4" />
             </DialogPrimitive.Close>
           ) : null}

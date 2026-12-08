@@ -3,11 +3,13 @@ import { type Token, type Tokens } from "marked";
 import { createContext, Fragment, memo, type MouseEvent, type ReactNode, use, useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "~/i18n";
 import { cn, copyText } from "~/lib/utils";
-import { normalizePathKey } from "~/lib/format";
+import { basename, normalizePathKey, relativeToCwd } from "~/lib/format";
 import type { StreamText } from "~/state/liveText";
 import { actions, useIsLocalDesktop, useStore } from "~/state/store";
 import { toast } from "~/state/toast";
 import { ContextMenu, MenuItem, MenuSeparator } from "../ui/overlay";
+import { ZoomableImage } from "../ui/ZoomableImage";
+import { loadInlineImage } from "./inlineImages";
 import { splitHighlighted, useHighlighter } from "./highlight";
 import { type FileRefToken, isClosedFence, isMathCodeLang, lexMarkdown, type MathRenderFn, type MathToken, tokensContainMath, useMathRenderer } from "./math";
 import { useThreadCwd } from "./threadContext";
@@ -80,6 +82,7 @@ const UNIX_ROOTS = new Set(["Users", "home", "usr", "opt", "etc", "var", "tmp", 
 const DOMAIN_LIKE = /^(?:www\.|[\w-]+\.(?:com|org|net|io|dev|ai|app|co|sh)$)/i;
 const RELATIVE_SEGMENT = /^[\w@.+\-()[\]]+$/;
 const NO_PREVIEW = /\.(?:exe|msi|dll|dmg|appimage|so|dylib|pkg|deb|rpm|iso|zip|7z|gz|tar|rar)$/i;
+const RASTER_IMAGE = /\.(?:png|jpe?g|gif|webp)$/i;
 
 function splitLine(value: string): FileTarget {
   const match = LINE_SUFFIX.exec(value);
@@ -334,6 +337,62 @@ function LocalLink({ href, text, children }: { href: string; text: string; child
   );
 }
 
+function WorkspaceImage({ cwd, path, alt }: { cwd: string; path: string; alt: string }) {
+  const anchor = useRef<HTMLSpanElement>(null);
+  const [src, setSrc] = useState<string | null>();
+  useEffect(() => {
+    const node = anchor.current;
+    if (!node) return;
+    let cancel: (() => void) | undefined;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry?.isIntersecting) return;
+      observer.disconnect();
+      cancel = loadInlineImage(cwd, path, setSrc);
+    }, { rootMargin: "200px" });
+    observer.observe(node);
+    return () => {
+      cancel?.();
+      observer.disconnect();
+    };
+  }, [cwd, path]);
+  if (src === null) return null;
+  return <span ref={anchor} className="block min-h-px">
+    {src ? <ZoomableImage src={src} alt={alt} className="my-2 max-h-72 max-w-full rounded-lg border object-contain" /> : null}
+  </span>;
+}
+
+function WorkspaceImagePreviews({ candidates }: { candidates: readonly (Tokens.Link | Tokens.Image)[] }) {
+  const cwd = useThreadCwd();
+  const local = useIsLocalDesktop();
+  const root = cwd?.replace(/^\\\\\?\\(?=[A-Za-z]:[\\/])/, "");
+  if (!local || !root || /^[\\/]{2}/.test(root)) return null;
+  const windows = WINDOWS_ABSOLUTE.test(root);
+  const paths = new Map<string, string>();
+  for (const { href, text } of candidates) {
+    const target = linkPath(href, true);
+    if (!target || !RASTER_IMAGE.test(target.path)) continue;
+    const prefix = root.replace(/\/$/, "") + "/";
+    const raw = windows ? target.path.replace(/^(?:\/|\\\\\?\\)(?=[A-Za-z]:[\\/])/, "") : target.path;
+    if (/^[\\/]{2}/.test(raw)) continue;
+    const path = (windows ? relativeToCwd(raw, root) : raw.startsWith(prefix) ? raw.slice(prefix.length) : raw).replace(/^\.\//, "");
+    if (isAbsolutePath(path) || (windows && /^[A-Za-z]:/.test(path)) || path.split("/").includes("..")) continue;
+    if (!paths.has(path)) paths.set(path, decode(text) || basename(path));
+  }
+  return [...paths].map(([path, alt]) => <WorkspaceImage key={JSON.stringify([root, path])} cwd={root} path={path} alt={alt} />);
+}
+
+function workspaceImagePreviews(tokens: Token[]) {
+  const candidates: (Tokens.Link | Tokens.Image)[] = [];
+  function collect(children: Token[]) {
+    for (const token of children) {
+      if (token.type === "link" || token.type === "image") candidates.push(token as Tokens.Link | Tokens.Image);
+      if (token.type !== "image" && "tokens" in token && token.tokens) collect(token.tokens);
+    }
+  }
+  collect(tokens);
+  return candidates.length ? <WorkspaceImagePreviews candidates={candidates} /> : null;
+}
+
 function TagFileRef({ path, line, endLine }: { path: string; line?: number; endLine?: number }) {
   const cwd = useThreadCwd();
   const target = useMemo<FileTarget | null>(() => {
@@ -432,7 +491,10 @@ function inlineContent(token: Token, renderMath: MathRenderFn | null, key: strin
       }
       case "image": {
         const image = token as Tokens.Image;
-        return <span key={key} className="text-muted-foreground">[{image.text || image.href}]</span>;
+        const label = image.text || image.href;
+        return !plain && !safeHref(image.href) && RASTER_IMAGE.test(image.href)
+          ? <LocalLink key={key} href={image.href} text={label}>{label}</LocalLink>
+          : <span key={key} className="text-muted-foreground">[{label}]</span>;
       }
       case "html":
         return <Fragment key={key}>{token.raw}</Fragment>;
@@ -446,19 +508,27 @@ function decode(text: string) {
   return text.replace(/&(amp|lt|gt|quot|#39);/g, (match) => entities[match] ?? match);
 }
 
-function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = ""): ReactNode {
+function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = "", previewImages = false): ReactNode {
   return tokens.map((token, index) => {
     const key = `${keyPrefix}${index}`;
     switch (token.type) {
       case "space":
       case "def":
         return null;
-      case "paragraph":
-        return <p key={key}>{inline((token as Tokens.Paragraph).tokens, renderMath, `${key}.`)}</p>;
+      case "paragraph": {
+        const children = (token as Tokens.Paragraph).tokens;
+        return <Fragment key={key}>
+          <p>{inline(children, renderMath, `${key}.`)}</p>
+          {previewImages ? workspaceImagePreviews(children) : null}
+        </Fragment>;
+      }
       case "heading": {
         const heading = token as Tokens.Heading;
         const Tag = `h${Math.min(6, heading.depth + 1)}` as "h2";
-        return <Tag key={key}>{inline(heading.tokens, renderMath, `${key}.`)}</Tag>;
+        return <Fragment key={key}>
+          <Tag>{inline(heading.tokens, renderMath, `${key}.`)}</Tag>
+          {previewImages ? workspaceImagePreviews(heading.tokens) : null}
+        </Fragment>;
       }
       case "math": {
         const math = token as MathToken;
@@ -481,7 +551,7 @@ function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = ""
         return <CodeBlock key={key} code={code.text} lang={lang} plain={code.reviewPlain} sourceLines={code.reviewCodeLines} />;
       }
       case "blockquote":
-        return <blockquote key={key}>{blocks((token as Tokens.Blockquote).tokens, renderMath, `${key}.`)}</blockquote>;
+        return <blockquote key={key}>{blocks((token as Tokens.Blockquote).tokens, renderMath, `${key}.`, previewImages)}</blockquote>;
       case "hr":
         return <hr key={key} />;
       case "list": {
@@ -489,7 +559,7 @@ function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = ""
         const items = list.items.map((item, itemIndex) => (
           <li key={itemIndex} {...reviewAttributes((item as Tokens.ListItem & ReviewSource).reviewRange)} className={item.task ? "task-list-item" : undefined}>
             {item.task ? <input type="checkbox" checked={!!item.checked} readOnly /> : null}
-            {item.loose ? blocks(item.tokens, renderMath, `${key}.${itemIndex}.`) : listItemInline(item.tokens, renderMath, `${key}.${itemIndex}.`)}
+            {item.loose ? blocks(item.tokens, renderMath, `${key}.${itemIndex}.`, previewImages) : listItemInline(item.tokens, renderMath, `${key}.${itemIndex}.`, previewImages)}
           </li>
         ));
         return list.ordered ? (
@@ -514,6 +584,7 @@ function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = ""
                   {table.header.map((cell, cellIndex) => (
                     <th key={cellIndex} style={{ textAlign: cell.align ?? undefined }}>
                       {inline(cell.tokens, renderMath)}
+                      {previewImages ? workspaceImagePreviews(cell.tokens) : null}
                     </th>
                   ))}
                 </tr>
@@ -524,6 +595,7 @@ function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = ""
                     {row.map((cell, cellIndex) => (
                       <td key={cellIndex} style={{ textAlign: cell.align ?? undefined }}>
                         {inline(cell.tokens, renderMath)}
+                        {previewImages ? workspaceImagePreviews(cell.tokens) : null}
                       </td>
                     ))}
                   </tr>
@@ -537,7 +609,10 @@ function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = ""
         return <p key={key}>{token.raw}</p>;
       case "text": {
         const text = token as Tokens.Text;
-        return <p key={key}>{text.tokens ? inline(text.tokens, renderMath, `${key}.`) : decode(text.text)}</p>;
+        return <Fragment key={key}>
+          <p>{text.tokens ? inline(text.tokens, renderMath, `${key}.`) : decode(text.text)}</p>
+          {previewImages && text.tokens ? workspaceImagePreviews(text.tokens) : null}
+        </Fragment>;
       }
       default:
         return <p key={key}>{token.raw}</p>;
@@ -545,13 +620,16 @@ function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = ""
   });
 }
 
-function listItemInline(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix: string): ReactNode {
+function listItemInline(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix: string, previewImages: boolean): ReactNode {
   return tokens.map((token, index) => {
     if (token.type === "text") {
       const text = token as Tokens.Text;
-      return <Fragment key={index}>{text.tokens ? inline(text.tokens, renderMath, `${keyPrefix}${index}.`) : decode(text.text)}</Fragment>;
+      return <Fragment key={index}>
+        {text.tokens ? inline(text.tokens, renderMath, `${keyPrefix}${index}.`) : decode(text.text)}
+        {previewImages && text.tokens ? workspaceImagePreviews(text.tokens) : null}
+      </Fragment>;
     }
-    return <Fragment key={index}>{blocks([token], renderMath, `${keyPrefix}${index}.`)}</Fragment>;
+    return <Fragment key={index}>{blocks([token], renderMath, `${keyPrefix}${index}.`, previewImages)}</Fragment>;
   });
 }
 
@@ -609,15 +687,15 @@ export function ReviewMarkdown({ text, review, visible }: { text: string; review
   );
 }
 
-export const Markdown = memo(function Markdown({ text, className, fileRefs = true }: {
-  text: string; className?: string; fileRefs?: boolean;
+export const Markdown = memo(function Markdown({ text, className, fileRefs = true, previewImages = false }: {
+  text: string; className?: string; fileRefs?: boolean; previewImages?: boolean;
 }) {
   const tokens = useMemo(() => lexMarkdown(text), [text]);
   const hasMath = useMemo(() => tokensContainMath(tokens), [tokens]);
   const renderMath = useMathRenderer(hasMath);
   return (
     <FileRefsContext value={fileRefs}>
-      <div className={cn("chat-markdown", className)}>{blocks(tokens, renderMath)}</div>
+      <div className={cn("chat-markdown", className)}>{blocks(tokens, renderMath, "", fileRefs && previewImages)}</div>
     </FileRefsContext>
   );
 });
