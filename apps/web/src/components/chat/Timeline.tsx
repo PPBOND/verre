@@ -707,7 +707,8 @@ const TimelineRows = memo(function TimelineRows({ rows, previous, bottom, model,
           const readAnswer = answer ? () => answers.read(answer) : undefined;
           const { turnId } = item;
           const isUser = item.type === "user_message";
-          const files = item.type === "turn_end" && turnId ? changedFiles.get(turnId) : undefined;
+          const closesTurn = item.type === "turn_end" || (item.type === "agent_message" && answer);
+          const files = closesTurn && turnId ? changedFiles.get(turnId) : undefined;
           const undoId = isLastTurn && canRewind && !running && latestTurnStart && latestTurnStart.turnId === turnId ? latestTurnStart.id : null;
           return (
             <div key={item.id} data-item-id={item.id} data-row-id={item.id} className={spacing(preceding, current)}>

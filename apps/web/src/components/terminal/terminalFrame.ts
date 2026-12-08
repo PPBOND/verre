@@ -19,7 +19,50 @@ export type Frame = {
   lines: [row: number, spans: Span[]][];
 };
 
-export const rgb = (value: number) => `#${value.toString(16).padStart(6, "0")}`;
+const colors = new Map<number, string>();
+
+export function rgb(value: number) {
+  let color = colors.get(value);
+  if (color === undefined) {
+    color = `#${value.toString(16).padStart(6, "0")}`;
+    if (colors.size < 4096) colors.set(value, color);
+  }
+  return color;
+}
+
+const ASCII_RUN = /^[ -~]+$/;
+const FONT = '13px Consolas, "Cascadia Mono", monospace';
+const fonts = [FONT, `bold ${FONT}`, `italic ${FONT}`, `italic bold ${FONT}`];
+
+type Pen = { ctx: CanvasRenderingContext2D; layout: string; fill: string; style: number; spacing: string[]; letterSpacing: string };
+
+// Canvas state setters re-parse CSS strings in WebView2, so only touch them when the value changes.
+const pens = new WeakMap<HTMLCanvasElement, Pen>();
+
+function penFor(canvas: HTMLCanvasElement) {
+  let pen = pens.get(canvas);
+  if (!pen) {
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (!ctx) return null;
+    pen = { ctx, layout: "", fill: "", style: -1, spacing: [], letterSpacing: "" };
+    pens.set(canvas, pen);
+  }
+  return pen;
+}
+
+function fill(pen: Pen, color: string) {
+  if (pen.fill !== color) {
+    pen.ctx.fillStyle = color;
+    pen.fill = color;
+  }
+}
+
+function letterSpacing(pen: Pen, value: string) {
+  if (pen.letterSpacing !== value) {
+    pen.ctx.letterSpacing = value;
+    pen.letterSpacing = value;
+  }
+}
 
 export function terminalSize(view: HTMLElement) {
   return {
@@ -33,52 +76,55 @@ export function paintFrame(canvas: HTMLCanvasElement, frame: Frame, dpr: number)
   const height = frame.rows * CELL_HEIGHT;
   const pxWidth = Math.round(width * dpr);
   const pxHeight = Math.round(height * dpr);
-  if (canvas.width !== pxWidth || canvas.height !== pxHeight) {
+  const pen = penFor(canvas);
+  if (!pen) return;
+  const { ctx } = pen;
+  const layout = `${pxWidth}x${pxHeight}:${width}x${height}`;
+  if (pen.layout !== layout) {
+    pen.layout = layout;
     canvas.width = pxWidth;
     canvas.height = pxHeight;
     canvas.style.width = `${width}px`;
     canvas.style.height = `${height}px`;
+    // Resizing a canvas resets its whole drawing state.
+    pen.fill = "";
+    pen.style = -1;
+    pen.letterSpacing = "";
+    ctx.setTransform(pxWidth / width, 0, 0, pxHeight / height, 0, 0);
+    ctx.textBaseline = "alphabetic";
   }
-  const ctx = canvas.getContext("2d", { alpha: false });
-  if (!ctx) return;
-  ctx.setTransform(pxWidth / width, 0, 0, pxHeight / height, 0, 0);
-  ctx.textBaseline = "alphabetic";
   const background = rgb(frame.background);
   if (frame.full) {
-    ctx.fillStyle = background;
+    fill(pen, background);
     ctx.fillRect(0, 0, width, height);
   }
-  let lastStyle = -1;
-  let spacing = "0px";
   for (const [row, spans] of frame.lines) {
     const y = row * CELL_HEIGHT;
     if (!frame.full) {
-      ctx.fillStyle = background;
+      fill(pen, background);
       ctx.fillRect(0, y, width, CELL_HEIGHT);
     }
     for (const [col, cells, , bg] of spans) {
       if (bg === frame.background) continue;
-      ctx.fillStyle = rgb(bg);
+      fill(pen, rgb(bg));
       ctx.fillRect(col * CELL_WIDTH, y, cells * CELL_WIDTH, CELL_HEIGHT);
     }
     for (const [col, cells, fg, , style, value] of spans) {
       const x = col * CELL_WIDTH;
       const spanWidth = cells * CELL_WIDTH;
-      ctx.fillStyle = rgb(fg);
-      if ((style & 3) !== lastStyle) {
-        lastStyle = style & 3;
-        ctx.font = `${style & 2 ? "italic " : ""}${style & 1 ? "bold " : ""}13px Consolas, "Cascadia Mono", monospace`;
-        ctx.letterSpacing = "0px";
-        spacing = `${CELL_WIDTH - ctx.measureText("M").width}px`;
+      fill(pen, rgb(fg));
+      const face = style & 3;
+      if (face !== pen.style) {
+        pen.style = face;
+        ctx.font = fonts[face]!;
+        if (pen.spacing[face] === undefined) {
+          letterSpacing(pen, "0px");
+          pen.spacing[face] = `${CELL_WIDTH - ctx.measureText("M").width}px`;
+        }
       }
       // Keep ASCII runs on the same cell grid as full-width glyphs.
-      if (value.length > 1 && /^[ -~]+$/.test(value)) {
-        ctx.letterSpacing = spacing;
-        ctx.fillText(value, x, y + 13, spanWidth);
-      } else {
-        ctx.letterSpacing = "0px";
-        ctx.fillText(value, x, y + 13, spanWidth);
-      }
+      letterSpacing(pen, value.length > 1 && ASCII_RUN.test(value) ? pen.spacing[face]! : "0px");
+      ctx.fillText(value, x, y + 13, spanWidth);
       if (style & 4) ctx.fillRect(x, y + 15, spanWidth, 1);
       if (style & 8) ctx.fillRect(x, y + 9, spanWidth, 1);
     }

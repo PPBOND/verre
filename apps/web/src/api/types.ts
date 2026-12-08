@@ -26,6 +26,7 @@ export type { GitDiffResult } from "./bindings/GitDiffResult";
 export type { GitFileChange } from "./bindings/GitFileChange";
 export type { GitBlameRange } from "./bindings/GitBlameRange";
 export type { GitBlameResult } from "./bindings/GitBlameResult";
+export type { GitCommitDiffResult } from "./bindings/GitCommitDiffResult";
 export type { GitCommitResult } from "./bindings/GitCommitResult";
 export type { GitCommitSummary } from "./bindings/GitCommitSummary";
 export type { GitGraphRow } from "./bindings/GitGraphRow";

@@ -40,6 +40,15 @@ fn review_key(kind: &str, root: &Path, path: &str) -> String {
     ])
 }
 
+/// Notes on one file's changes in a commit; commits never change, so neither does the key.
+fn commit_review_key(root: &Path, commit: &str, path: &str) -> String {
+    review_key(
+        "commit",
+        root,
+        &format!("{}\0{path}", commit.to_ascii_lowercase()),
+    )
+}
+
 fn check_review_snapshot(expected: &str, actual: &str) -> Result<()> {
     if expected != actual {
         return Err(bad_request(
@@ -407,7 +416,11 @@ impl Core {
                 "Expected a review note with a valid line range and up to 4096 bytes of text",
             ));
         }
-        let (key, path) = if let Some(cwd) = cwd {
+        let (key, path) = if let Some(commit) = params.commit.clone() {
+            let cwd = cwd.ok_or_else(|| bad_request("Commit notes are on one side of a change"))?;
+            self.commit_review_target(&cwd, commit, &params, remote)
+                .await?
+        } else if let Some(cwd) = cwd {
             let (result, key) = self
                 .git_review_snapshot(&cwd, &params.path, params.old_path.as_deref(), remote)
                 .await?;
@@ -477,6 +490,38 @@ impl Core {
         tokio::task::spawn_blocking(move || core.home.save_review_note(&key, note))
             .await
             .map_err(internal)?
+    }
+
+    /// The storage key and side path for a note on a commit's changes, after checking that the
+    /// lines are on one side of a single hunk.
+    async fn commit_review_target(
+        &self,
+        cwd: &Path,
+        commit: String,
+        params: &ReviewSaveParams,
+        remote: bool,
+    ) -> Result<(String, String)> {
+        check_review_snapshot(&params.snapshot, &commit)?;
+        let diff = GitCommitDiffParams {
+            cwd: params.cwd.clone(),
+            id: commit,
+            path: params.path.clone(),
+            old_path: params.old_path.clone(),
+        };
+        let (side, start, end) = (params.side, params.start_line, params.end_line);
+        self.with_git(cwd, remote, move |caches, repo| {
+            let result = caches.commit_diff(repo, &diff)?;
+            if !review::covers(&result.rows, side, start, end) {
+                return Err(bad_request("Select complete lines on one side of a hunk"));
+            }
+            let key = commit_review_key(repo.root(), &diff.id, &result.path);
+            let path = match side {
+                ReviewSide::Old => result.old_path.unwrap_or(result.path),
+                _ => result.path,
+            };
+            Ok((key, path))
+        })
+        .await
     }
 
     pub(crate) async fn rollback_thread(
@@ -550,6 +595,22 @@ impl Core {
     ) -> Result<GitCommitResult> {
         self.with_git(cwd, remote, move |caches, repo| {
             caches.commit(repo, &params)
+        })
+        .await
+    }
+
+    pub(crate) async fn git_commit_diff(
+        self: &Arc<Self>,
+        cwd: &Path,
+        params: GitCommitDiffParams,
+        remote: bool,
+    ) -> Result<GitCommitDiffResult> {
+        let core = self.clone();
+        self.with_git(cwd, remote, move |caches, repo| {
+            let mut result = caches.commit_diff(repo, &params)?;
+            let key = commit_review_key(repo.root(), &params.id, &result.path);
+            result.notes = core.home.review_notes(&key)?;
+            Ok(result)
         })
         .await
     }
@@ -2230,6 +2291,91 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn commit_notes_stay_with_their_commit_and_side() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = files::normalize(temp.path());
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args([
+                    "-c",
+                    "user.name=Verre Test",
+                    "-c",
+                    "user.email=test@verre.invalid",
+                ])
+                .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "first"]);
+        let first = git(&["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("a.txt"), "one\nTWO\nthree\n").unwrap();
+        git(&["commit", "-q", "-am", "second"]);
+        let second = git(&["rev-parse", "HEAD"]);
+        let core = Core::new(
+            Home::open(root.join(".verre"), root.clone()).unwrap(),
+            Registry::default(),
+        );
+        let cwd = repo.to_string_lossy().into_owned();
+        let save = |id: &str, side, line, snapshot: &str| ReviewSaveParams {
+            cwd: cwd.clone(),
+            path: "a.txt".into(),
+            old_path: None,
+            id: id.repeat(16),
+            snapshot: snapshot.into(),
+            side,
+            start_line: line,
+            end_line: line,
+            context_line: None,
+            text: "why".into(),
+            commit: Some(second.clone()),
+        };
+        let dir = Some(repo.clone());
+        for (id, side) in [("01", ReviewSide::New), ("02", ReviewSide::Old)] {
+            let note = core
+                .save_review(dir.clone(), save(id, side, 2, &second), false)
+                .await
+                .unwrap();
+            assert_eq!((note.path.as_str(), note.snapshot.as_str()), ("a.txt", &second[..]));
+        }
+        for rejected in [
+            save("03", ReviewSide::New, 9, &second),
+            save("04", ReviewSide::New, 2, &first),
+            save("05", ReviewSide::Source, 2, &second),
+        ] {
+            assert!(core.save_review(dir.clone(), rejected, false).await.is_err());
+        }
+        let diff = |id: &str| GitCommitDiffParams {
+            cwd: cwd.clone(),
+            id: id.to_owned(),
+            path: "a.txt".into(),
+            old_path: None,
+        };
+        let notes = core
+            .git_commit_diff(&repo, diff(&second), false)
+            .await
+            .unwrap()
+            .notes;
+        assert_eq!(notes.len(), 2);
+        let notes = core
+            .git_commit_diff(&repo, diff(&first), false)
+            .await
+            .unwrap()
+            .notes;
+        assert!(notes.is_empty());
+    }
+
+    #[tokio::test]
     async fn source_notes_share_workspace_identity_across_absolute_and_relative_opens() {
         let temp = tempfile::tempdir().unwrap();
         let root = files::normalize(temp.path());
@@ -2288,6 +2434,7 @@ mod tests {
             end_line: 2,
             context_line: None,
             text: "absolute".into(),
+            commit: None,
         };
         assert_eq!(
             core.save_review(None, save, false).await.unwrap().path,

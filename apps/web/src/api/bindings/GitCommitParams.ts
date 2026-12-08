@@ -2,6 +2,6 @@
 
 export type GitCommitParams = { cwd: string, 
 /**
- * Full commit id.
+ * Full or abbreviated commit id, or a branch, tag or other reference name.
  */
 id: string, };

@@ -19,8 +19,10 @@ function workspacePath(root: string, path: string) {
   return root.replace(/[/\\]+$/, "") + (windows ? "\\" + path.replaceAll("/", "\\") : "/" + path);
 }
 
-export function useReview({ cwd, path, oldPath, snapshot, notes, blocked, repoRoot, resolvedPath }: {
+export function useReview({ cwd, path, oldPath, snapshot, commit, notes, blocked, repoRoot, resolvedPath }: {
   cwd: string; path: string; oldPath?: string; snapshot: string; notes: ReviewNote[]; blocked?: string;
+  /** Full id of the commit whose changes are reviewed, rather than the work tree's. */
+  commit?: string;
   repoRoot?: string; resolvedPath?: string;
 }) {
   const [added, setAdded] = useState<ReviewNote[]>([]);
@@ -74,12 +76,12 @@ export function useReview({ cwd, path, oldPath, snapshot, notes, blocked, repoRo
     setError(null);
     try {
       const { anchor: _anchor, textRange: _textRange, ...fields } = draft;
-      const note = await client().request("workspace.saveReview", { cwd, path, oldPath, snapshot, ...fields });
+      const note = await client().request("workspace.saveReview", { cwd, path, oldPath, snapshot, commit, ...fields });
       setAdded((current) => current.some((entry) => entry.id === note.id) ? current : [...current, note]);
       setDraft(null);
       setNotesOpen(false);
       if (route.view === "thread") {
-        actions.stageReview(route.threadId, { ...note, agentPath: workspacePath(repoRoot ?? cwd, resolvedPath ?? note.path) });
+        actions.stageReview(route.threadId, { ...note, agentPath: workspacePath(repoRoot ?? cwd, resolvedPath ?? note.path), commit });
       }
     } catch (err) {
       setError(errorMessage(err));
@@ -96,7 +98,7 @@ export function useReview({ cwd, path, oldPath, snapshot, notes, blocked, repoRo
     stage: (note: ReviewNote) => {
       const route = useStore.getState().route;
       if (route.view === "thread") {
-        actions.stageReview(route.threadId, { ...note, agentPath: workspacePath(repoRoot ?? cwd, resolvedPath ?? note.path) });
+        actions.stageReview(route.threadId, { ...note, agentPath: workspacePath(repoRoot ?? cwd, resolvedPath ?? note.path), commit });
         setNotesOpen(false);
       }
     },
@@ -255,6 +257,17 @@ export function ReviewControls({ review, onJump, visible = true }: { review: Rev
 }
 
 const ROW_HEIGHT = 20;
+/** What the red and green rows of a diff mean; sits at the end of the file's header row. */
+export function DiffLegend() {
+  const t = useT();
+  return (
+    <span className="flex shrink-0 items-center gap-1 text-2xs @max-[26rem]:hidden">
+      <span className="rounded bg-diff-deletion px-1.5 py-0.5 text-diff-deletion-foreground">− {t("changes.before")}</span>
+      <span className="rounded bg-diff-addition px-1.5 py-0.5 text-diff-addition-foreground">+ {t("changes.after")}</span>
+    </span>
+  );
+}
+
 export const REVIEW_WINDOW_THRESHOLD = 200;
 const OVERSCAN = 16;
 

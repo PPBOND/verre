@@ -8,8 +8,8 @@ use std::{
 };
 
 use verre_proto::rpc::{
-    ErrorCode, GitBlameParams, GitCommitParams, GitGraphPart, GitLogParams, GitLogResult,
-    GitLogScope, GitRefKind,
+    ErrorCode, GitBlameParams, GitCommitDiffParams, GitCommitDiffResult, GitCommitParams,
+    GitGraphPart, GitLogParams, GitLogResult, GitLogScope, GitRefKind, GitReviewRowKind,
 };
 
 use super::{Caches, Repo};
@@ -865,6 +865,167 @@ fn commit_detail_matches_git_numstat() {
         )
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::NotFound);
+}
+
+#[test]
+fn commit_detail_resolves_short_ids_and_ref_names() {
+    let mut f = Fixture::new();
+    f.write("a.txt", "a\n");
+    let first = f.commit("first");
+    f.git(&["tag", "-a", "v1.0", "-m", "release"]);
+    f.git(&["branch", "side"]);
+    f.write("a.txt", "b\n");
+    let second = f.commit("second");
+    let repo = f.repo();
+    let resolve = |id: &str| {
+        Caches::default().commit(
+            &repo,
+            &GitCommitParams {
+                cwd: String::new(),
+                id: id.to_owned(),
+            },
+        )
+    };
+    for (input, expected) in [
+        (&first[..7], &first),
+        (&first[..7].to_ascii_uppercase()[..], &first),
+        (" main ", &second),
+        ("v1.0", &first),
+        ("refs/heads/side", &first),
+        ("HEAD", &second),
+    ] {
+        assert_eq!(&resolve(input).unwrap().id, expected, "{input}");
+    }
+    for missing in ["nope", "0000000", "main~1", ""] {
+        assert!(resolve(missing).is_err(), "{missing}");
+    }
+    assert_eq!(resolve("nope").unwrap_err().code, ErrorCode::NotFound);
+}
+
+fn commit_diff(
+    f: &Fixture,
+    id: &str,
+    path: &str,
+    old_path: Option<&str>,
+) -> verre_agent_api::Result<GitCommitDiffResult> {
+    Caches::default().commit_diff(
+        &f.repo(),
+        &GitCommitDiffParams {
+            cwd: String::new(),
+            id: id.to_owned(),
+            path: path.to_owned(),
+            old_path: old_path.map(str::to_owned),
+        },
+    )
+}
+
+/// `git diff` hunk lines without the file header, function context and end-of-file notes.
+fn git_patch(f: &Fixture, range: &[&str], paths: &[&str]) -> Vec<String> {
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "-U3", "-M"];
+    args.extend(range);
+    args.push("--");
+    args.extend(paths);
+    f.git(&args)
+        .lines()
+        .skip_while(|line| !line.starts_with("@@"))
+        .filter(|line| !line.starts_with('\\'))
+        .map(|line| match line.strip_prefix("@@ ") {
+            Some(rest) => format!("@@ {} @@", rest.split(" @@").next().unwrap()),
+            None => line.to_owned(),
+        })
+        .collect()
+}
+
+fn patch_lines(result: &GitCommitDiffResult) -> Vec<String> {
+    result
+        .rows
+        .iter()
+        .map(|row| match row.kind {
+            GitReviewRowKind::Hunk | GitReviewRowKind::Meta => row.text.clone(),
+            GitReviewRowKind::Context => format!(" {}", row.text),
+            GitReviewRowKind::Added => format!("+{}", row.text),
+            GitReviewRowKind::Removed => format!("-{}", row.text),
+        })
+        .collect()
+}
+
+#[test]
+fn commit_file_diff_matches_git() {
+    let mut f = Fixture::new();
+    let lines = |edits: &[(usize, &str)]| -> String {
+        (1..=100)
+            .map(|n| {
+                let text = edits
+                    .iter()
+                    .find(|(line, _)| *line == n)
+                    .map_or_else(|| format!("line {n}"), |(_, text)| (*text).to_owned());
+                format!("{text}\n")
+            })
+            .collect()
+    };
+    f.write("many.txt", &lines(&[]));
+    f.write("tail.txt", "a\nb\nc\nd\ne\n");
+    f.write("old name.txt", &lines(&[]));
+    f.write("gone.txt", "one\r\ntwo\r\n");
+    f.write("bin.dat", "\0binary");
+    let root = f.commit("base");
+    f.write(
+        "many.txt",
+        &lines(&[(10, "ten"), (50, "fifty"), (55, "fifty-five")]),
+    );
+    f.write("tail.txt", "a\nb\nc\nd\nE");
+    fs::create_dir(f.dir.join("dir")).unwrap();
+    f.git(&["mv", "old name.txt", "dir/new name.txt"]);
+    f.write("dir/new name.txt", &lines(&[(99, "ninety-nine")]));
+    fs::remove_file(f.dir.join("gone.txt")).unwrap();
+    f.write("bin.dat", "\0binary2");
+    f.write("added.txt", "x\ny\n");
+    let id = f.commit("change");
+    for path in ["many.txt", "tail.txt", "gone.txt", "added.txt"] {
+        let result = commit_diff(&f, &id, path, None).unwrap();
+        assert!(!result.binary && !result.truncated, "{path}");
+        assert_eq!(
+            patch_lines(&result),
+            git_patch(&f, &[&root, &id], &[path]),
+            "{path}"
+        );
+    }
+    let gone = commit_diff(&f, &id, "gone.txt", None).unwrap();
+    assert_eq!(gone.rows[1].text, "one");
+    assert_eq!(
+        (gone.rows[1].old_line, gone.rows[1].new_line),
+        (Some(1), None)
+    );
+
+    let renamed = commit_diff(&f, &id, "dir/new name.txt", Some("old name.txt")).unwrap();
+    assert_eq!(renamed.old_path.as_deref(), Some("old name.txt"));
+    assert_eq!(
+        patch_lines(&renamed),
+        git_patch(&f, &[&root, &id], &["old name.txt", "dir/new name.txt"])
+    );
+    let ninety_nine = renamed
+        .rows
+        .iter()
+        .find(|row| row.text == "ninety-nine")
+        .unwrap();
+    assert_eq!(
+        (ninety_nine.old_line, ninety_nine.new_line),
+        (None, Some(99))
+    );
+    // Blame only knows the path in the commit; the rename is found from the trees.
+    assert_eq!(
+        commit_diff(&f, &id, "dir/new name.txt", None).unwrap(),
+        renamed
+    );
+
+    assert!(commit_diff(&f, &id, "bin.dat", None).unwrap().binary);
+    let first = commit_diff(&f, &root, "tail.txt", None).unwrap();
+    assert_eq!(patch_lines(&first)[0], "@@ -0,0 +1,5 @@");
+    assert_eq!(first.rows.len(), 6);
+    let unchanged = commit_diff(&f, &id, "missing.txt", None).unwrap_err();
+    assert_eq!(unchanged.code, ErrorCode::NotFound);
+    let outside = commit_diff(&f, &id, "../x", None).unwrap_err();
+    assert_eq!(outside.code, ErrorCode::BadRequest);
 }
 
 #[test]

@@ -123,6 +123,10 @@ export interface PrefsData {
   sidebarWidth?: number;
   drawerWidth?: number;
   fileTreeWidth?: number | null;
+  /** Width the conversation keeps beside file and Git views; null keeps half its usual width. */
+  workspaceChatWidth?: number | null;
+  gitTreeWidth?: number | null;
+  gitCommitWidth?: number | null;
   uiZoom?: number;
   hideDisabledAgentHistory?: boolean;
   lastAgent?: string;
@@ -143,6 +147,8 @@ export interface PrefsData {
   themeBg?: string;
   sshBackground?: string | null;
   sshRecent?: string[];
+  /** Last sign-in choice per SSH target; the password itself lives in the Windows credential store. */
+  sshLogins?: Record<string, SshLoginPref>;
   /** Where dangerous/bypass permission modes are remembered: per project (default) or globally per agent. */
   bypassMemoryScope?: BypassMemoryScope;
   /** Show the agent's rate-limit windows in the composer footer. */
@@ -156,7 +162,10 @@ export interface PrefsData {
   agentOptions?: Record<string, AgentOptionMemory>;
 }
 
+export type SshLoginPref = { auth: "private_key" | "password"; remember?: boolean; identity?: string };
+
 const SSH_RECENT = 6;
+const SSH_LOGINS = 32;
 const CACHE_KEY = "verre:prefs";
 const query = new URLSearchParams(location.search);
 
@@ -295,6 +304,13 @@ export function clampDrawerWidth(width: number) {
 
 export const FILE_TREE_MIN = 120;
 
+/** Beside file and Git views the conversation keeps at least this much width. */
+export const WORKSPACE_CHAT_MIN = 320;
+
+function clampWorkspaceChatWidth(width: number | null | undefined): number | null {
+  return typeof width === "number" && Number.isFinite(width) ? Math.round(Math.max(WORKSPACE_CHAT_MIN, width)) : null;
+}
+
 function clampFileTreeWidth(width: number | null | undefined): number | null {
   return typeof width === "number" && Number.isFinite(width)
     ? Math.round(Math.min(DRAWER_MAX, Math.max(FILE_TREE_MIN, width)))
@@ -323,6 +339,7 @@ interface UiPrefs {
   theme: ThemePref;
   sshBackground: string | null;
   sshRecent: string[];
+  sshLogins: Record<string, SshLoginPref>;
   language: LanguagePref;
   sidebarActivityDays: number;
   hideDisabledAgentHistory: boolean;
@@ -333,6 +350,9 @@ interface UiPrefs {
   sidebarWidth: number;
   drawerWidth: number;
   fileTreeWidth: number | null;
+  workspaceChatWidth: number | null;
+  gitTreeWidth: number | null;
+  gitCommitWidth: number | null;
   uiZoom: number;
   themeId: string;
   customThemes: CustomTheme[];
@@ -366,6 +386,7 @@ function derived(prefs: PrefsData): UiPrefs {
     theme: pick(prefs.theme, THEMES, "system", query.get("theme")),
     sshBackground: sshBackgroundOf(prefs.sshBackground),
     sshRecent: Array.isArray(prefs.sshRecent) ? prefs.sshRecent.filter((target) => typeof target === "string" && target.length <= 255).slice(0, SSH_RECENT) : [],
+    sshLogins: sshLoginsOf(prefs.sshLogins),
     language: normalizeLanguagePref(query.get("lang")) ?? normalizeLanguagePref(prefs.language) ?? "system",
     sidebarActivityDays: activityDays(prefs.sidebarActivityDays),
     hideDisabledAgentHistory: prefs.hideDisabledAgentHistory ?? true,
@@ -376,6 +397,9 @@ function derived(prefs: PrefsData): UiPrefs {
     sidebarWidth: clampSidebarWidth(typeof prefs.sidebarWidth === "number" ? prefs.sidebarWidth : SIDEBAR_DEFAULT),
     drawerWidth: clampDrawerWidth(typeof prefs.drawerWidth === "number" ? prefs.drawerWidth : 480),
     fileTreeWidth: clampFileTreeWidth(prefs.fileTreeWidth),
+    workspaceChatWidth: clampWorkspaceChatWidth(prefs.workspaceChatWidth),
+    gitTreeWidth: clampFileTreeWidth(prefs.gitTreeWidth),
+    gitCommitWidth: clampFileTreeWidth(prefs.gitCommitWidth),
     uiZoom: clampUiZoom(typeof prefs.uiZoom === "number" ? prefs.uiZoom : 1),
     themeId: paletteOverride(prefs) ?? (typeof prefs.themeId === "string" && prefs.themeId ? prefs.themeId : DEFAULT_THEME_ID),
     customThemes: customThemes(prefs.customThemes),
@@ -413,6 +437,35 @@ export function rememberSshTarget(target: string) {
   const sshRecent = [target, ...usePrefs.getState().sshRecent.filter((item) => item !== target)].slice(0, SSH_RECENT);
   savePrefs({ sshRecent });
   usePrefs.setState({ sshRecent });
+}
+
+function sshLoginsOf(value: unknown): Record<string, SshLoginPref> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const logins: Record<string, SshLoginPref> = {};
+  for (const [target, raw] of Object.entries(value).slice(-SSH_LOGINS)) {
+    if (target.length > 255 || !raw || typeof raw !== "object") continue;
+    const { auth, remember, identity } = raw as Record<string, unknown>;
+    if (auth === "password") logins[target] = remember === true ? { auth, remember } : { auth };
+    else if (auth === "private_key") logins[target] = typeof identity === "string" && identity ? { auth, identity } : { auth };
+  }
+  return logins;
+}
+
+/** Most recent last, so the oldest choice drops out first. */
+export function saveSshLogin(target: string, login: SshLoginPref) {
+  const others = Object.entries(usePrefs.getState().sshLogins).filter(([key]) => key !== target);
+  const sshLogins = sshLoginsOf(Object.fromEntries([...others, [target, login]]));
+  savePrefs({ sshLogins });
+  usePrefs.setState({ sshLogins });
+}
+
+/** Drops a host from the recent list and forgets how it signs in. */
+export function forgetSshTarget(target: string) {
+  const state = usePrefs.getState();
+  const sshRecent = state.sshRecent.filter((item) => item !== target);
+  const sshLogins = Object.fromEntries(Object.entries(state.sshLogins).filter(([key]) => key !== target));
+  savePrefs({ sshRecent, sshLogins });
+  usePrefs.setState({ sshRecent, sshLogins });
 }
 
 export function useSshBackground() {
@@ -691,6 +744,18 @@ export function setFileTreeWidth(width: number | null) {
   const fileTreeWidth = clampFileTreeWidth(width);
   savePrefs({ fileTreeWidth });
   usePrefs.setState({ fileTreeWidth });
+}
+
+export function setWorkspaceChatWidth(width: number | null) {
+  const workspaceChatWidth = clampWorkspaceChatWidth(width);
+  savePrefs({ workspaceChatWidth });
+  usePrefs.setState({ workspaceChatWidth });
+}
+
+export function setGitSideWidth(pane: "gitTreeWidth" | "gitCommitWidth", width: number | null) {
+  const value = clampFileTreeWidth(width);
+  savePrefs({ [pane]: value });
+  usePrefs.setState({ [pane]: value });
 }
 
 export function setBypassMemoryScope(bypassMemoryScope: BypassMemoryScope) {

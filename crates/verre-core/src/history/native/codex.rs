@@ -594,6 +594,7 @@ fn read_rollouts(parts: &[PathBuf], id: &str, include_items: bool) -> Result<Tra
     let mut positions = HashMap::new();
     let mut usage = ThreadUsage::default();
     let mut turn_usage = None;
+    let mut active_turn = None;
     for path in parts {
         let part = path
             .file_name()
@@ -611,16 +612,24 @@ fn read_rollouts(parts: &[PathBuf], id: &str, include_items: bool) -> Result<Tra
             if !include_items {
                 continue;
             }
+            if row["type"] == "turn_context" {
+                if let Some(turn_id) = string(payload, "turn_id") {
+                    active_turn = Some(turn_id);
+                }
+                continue;
+            }
             let ts = timestamp(&row["timestamp"]);
             let kind = match payload["type"].as_str() {
-                Some("task_started") if row["type"] == "event_msg" => {
+                Some("task_started" | "turn_started") if row["type"] == "event_msg" => {
+                    active_turn = string(payload, "turn_id");
                     turn_usage = None;
                     continue;
                 }
-                Some("task_complete") if row["type"] == "event_msg" => {
-                    if let Some(turn) = payload["turn_id"].as_str() {
+                Some("task_complete" | "turn_complete") if row["type"] == "event_msg" => {
+                    let previous = active_turn.take();
+                    if let Some(turn) = string(payload, "turn_id").or(previous) {
                         let item = ItemDraft::turn_end(
-                            turn,
+                            &turn,
                             StopReason::EndTurn,
                             ts,
                             payload["duration_ms"].as_u64(),
@@ -637,9 +646,10 @@ fn read_rollouts(parts: &[PathBuf], id: &str, include_items: bool) -> Result<Tra
                     continue;
                 }
                 Some("turn_aborted") if row["type"] == "event_msg" => {
-                    if let Some(turn) = payload["turn_id"].as_str() {
+                    let previous = active_turn.take();
+                    if let Some(turn) = string(payload, "turn_id").or(previous) {
                         let item = ItemDraft::turn_end(
-                            turn,
+                            &turn,
                             StopReason::Cancelled,
                             ts,
                             payload["duration_ms"].as_u64(),
@@ -650,8 +660,23 @@ fn read_rollouts(parts: &[PathBuf], id: &str, include_items: bool) -> Result<Tra
                     continue;
                 }
                 Some("item_started" | "item_completed") if row["type"] == "event_msg" => {
-                    if let Some(item) = rollout_item(payload, ts) {
+                    if let Some(item) = rollout_item(payload, ts, active_turn.as_deref()) {
                         upsert_rollout_item(&mut items, &mut positions, item);
+                    }
+                    continue;
+                }
+                Some("patch_apply_end") if row["type"] == "event_msg" => {
+                    if payload["success"] == true {
+                        if let Some(item) = string(payload, "call_id").and_then(|id| {
+                            verre_agent_codex::recorded_file_change(
+                                id,
+                                string(payload, "turn_id").or_else(|| active_turn.clone()),
+                                ts,
+                                &payload["changes"],
+                            )
+                        }) {
+                            upsert_rollout_item(&mut items, &mut positions, item);
+                        }
                     }
                     continue;
                 }
@@ -685,7 +710,7 @@ fn read_rollouts(parts: &[PathBuf], id: &str, include_items: bool) -> Result<Tra
                         "exitCode": payload["exit_code"],
                         "status": if payload["type"] == "exec_command_begin" { "inProgress" } else { "completed" },
                     });
-                    if let Some(item) = projected_item(raw, ts, string(payload, "turn_id")) {
+                    if let Some(item) = projected_item(raw, ts, string(payload, "turn_id").or_else(|| active_turn.clone())) {
                         upsert_rollout_item(&mut items, &mut positions, item);
                     }
                     continue;
@@ -695,7 +720,7 @@ fn read_rollouts(parts: &[PathBuf], id: &str, include_items: bool) -> Result<Tra
             items.push(ItemDraft {
                 id: format!("{id}:{part}:{index}"),
                 ts,
-                turn_id: None,
+                turn_id: string(payload, "turn_id").or_else(|| active_turn.clone()),
                 kind,
             });
         }
@@ -742,7 +767,7 @@ fn rollout_usage(info: &Value) -> Option<ThreadUsage> {
     })
 }
 
-fn rollout_item(event: &Value, ts: Option<i64>) -> Option<ItemDraft> {
+fn rollout_item(event: &Value, ts: Option<i64>, active_turn: Option<&str>) -> Option<ItemDraft> {
     let item = &event["item"];
     let item_type = item["type"].as_str();
     let Some(native_id) = string(item, "id") else {
@@ -750,7 +775,11 @@ fn rollout_item(event: &Value, ts: Option<i64>) -> Option<ItemDraft> {
         return None;
     };
     let done = event["type"] == "item_completed";
+    let turn_id = || string(event, "turn_id").or_else(|| active_turn.map(str::to_owned));
     let mapped = match item_type? {
+        "FileChange" | "fileChange" if done && completed_file_change(item) => {
+            return verre_agent_codex::recorded_file_change(native_id, turn_id(), ts, &item["changes"]);
+        }
         "UserMessage" if done => json!({
             "id": native_id, "type": "userMessage", "content": item["content"],
         }),
@@ -764,13 +793,17 @@ fn rollout_item(event: &Value, ts: Option<i64>) -> Option<ItemDraft> {
             "status": if done { item["status"].as_str().unwrap_or("completed") } else { "inProgress" },
             "completedAtMs": if done { ts } else { None },
         }),
-        "UserMessage" | "AgentMessage" => return None,
+        "UserMessage" | "AgentMessage" | "FileChange" | "fileChange" => return None,
         other => {
             verre_agent_api::drift::report("codex", "rollout item", Some(other));
             return None;
         }
     };
-    projected_item(mapped, ts, string(event, "turn_id"))
+    projected_item(mapped, ts, turn_id())
+}
+
+fn completed_file_change(item: &Value) -> bool {
+    matches!(item["status"].as_str(), None | Some("completed"))
 }
 
 fn upsert_rollout_item(
@@ -868,6 +901,9 @@ fn projected_item(mut raw: Value, ts: Option<i64>, turn_id: Option<String>) -> O
     let id = take_text(&mut raw, "id")?;
     let item_type = raw.get_mut("type")?.take();
     let kind = match item_type.as_str()? {
+        "fileChange" | "FileChange" if completed_file_change(&raw) => {
+            return verre_agent_codex::recorded_file_change(id, turn_id, ts, &raw["changes"]);
+        }
         "userMessage" => ItemKind::UserMessage {
             content: raw["content"]
                 .as_array()?
@@ -952,6 +988,56 @@ fn projected_item(mut raw: Value, ts: Option<i64>, turn_id: Option<String>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restores_completed_file_changes_when_reopening_a_rollout() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("history.jsonl");
+        let rows = [
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Edit the files"}}),
+            json!({"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"patch-1","success":true,"changes":{
+                "D:\\workspace\\src\\a.cpp":{"type":"update","unified_diff":"@@ -1 +1 @@\n-old\n+new\n"}
+            }}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","item":{"id":"patch-2","type":"FileChange","status":"completed","changes":{
+                "new.txt":{"type":"add","content":"added\n"}
+            }}}}),
+            json!({"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"failed","success":false,"changes":{
+                "skipped.txt":{"type":"add","content":"not written"}
+            }}}),
+            json!({"type":"event_msg","payload":{"type":"agent_message","message":"Edited two files"}}),
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}}),
+        ];
+        fs::write(&path, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        let transcript = read_rollouts(&[path], "thread", true).unwrap();
+        assert_eq!(transcript.items.len(), 5);
+        assert!(transcript.items.iter().all(|item| item.turn_id.as_deref() == Some("turn-1")));
+        let ItemKind::ToolCall(first) = &transcript.items[1].kind else { panic!("Missing legacy patch"); };
+        assert_eq!(first.kind, ToolKind::Edit);
+        assert!(matches!(&first.content[0],
+            ToolContent::Diff { path, unified: Some(diff), .. } if path == r"D:\workspace\src\a.cpp" && diff.contains("+new")
+        ));
+        let ItemKind::ToolCall(second) = &transcript.items[2].kind else { panic!("Missing completed file-change item"); };
+        assert!(matches!(&second.content[0],
+            ToolContent::Diff { path, new_text: Some(text), .. } if path == "new.txt" && text == "added\n"
+        ));
+    }
+
+    #[test]
+    fn projects_completed_file_changes_with_their_turn_ids() {
+        let item = projected_item(
+            json!({"id":"edit","type":"fileChange","status":"completed","changes":[
+                {"path":"src/main.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new\n"}
+            ]}),
+            Some(1),
+            Some("turn-2".to_owned()),
+        ).unwrap();
+        assert_eq!(item.turn_id.as_deref(), Some("turn-2"));
+        let ItemKind::ToolCall(tool) = item.kind else { panic!("Missing file-change item"); };
+        assert!(matches!(&tool.content[0],
+            ToolContent::Diff { path, unified: Some(diff), .. } if path == "src/main.rs" && diff.contains("+new")
+        ));
+    }
 
     #[test]
     fn threads_started_under_the_former_name_still_count_as_verre() {

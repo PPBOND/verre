@@ -43,12 +43,8 @@ pub(super) fn detail(repo: &gix::Repository, id: ObjectId) -> Result<GitCommitRe
             .map_err(internal)?,
         None => repo.empty_tree(),
     };
-    let options = gix::diff::Options::default().with_rewrites(Some(gix::diff::Rewrites {
-        limit: RENAME_LIMIT,
-        ..Default::default()
-    }));
     let changes = repo
-        .diff_tree_to_tree(Some(&base), Some(&tree), Some(options))
+        .diff_tree_to_tree(Some(&base), Some(&tree), Some(diff_options()))
         .map_err(internal)?;
     let mut files: Vec<(GitFileChange, Option<(ObjectId, ObjectId)>)> =
         changes.into_iter().filter_map(file_change).collect();
@@ -81,6 +77,14 @@ pub(super) fn detail(repo: &gix::Repository, id: ObjectId) -> Result<GitCommitRe
         files: files.into_iter().map(|(change, _)| change).collect(),
         files_truncated,
     })
+}
+
+/// Tree comparison with the rename detection the file list uses.
+pub(super) fn diff_options() -> gix::diff::Options {
+    gix::diff::Options::default().with_rewrites(Some(gix::diff::Rewrites {
+        limit: RENAME_LIMIT,
+        ..Default::default()
+    }))
 }
 
 fn signature(signature: SignatureRef<'_>) -> Result<GitSignature> {

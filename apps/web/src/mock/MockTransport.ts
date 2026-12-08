@@ -36,7 +36,7 @@ import {
   remote as remoteFixture,
   settings as settingsFixture,
 } from "./fixtures";
-import { mockGitBlame, mockGitCommit, mockGitLog } from "./git";
+import { mockGitBlame, mockGitCommit, mockGitCommitDiff, mockGitLog } from "./git";
 
 const MOCK_GIT_FILES = [
   { path: "apps/web/src/components/RawLogPanel.tsx", status: "modified", additions: 14, deletions: 3 },
@@ -939,15 +939,18 @@ export class MockTransport implements Transport {
     "workspace.gitReviewContext": () => [],
     "workspace.gitLog": (params) => mockGitLog(params),
     "workspace.gitCommit": (params) => mockGitCommit(params),
+    "workspace.gitCommitDiff": (params) => ({
+      ...mockGitCommitDiff(params), notes: this.reviews.get(`commit:${params.id}:${params.path}`) ?? [],
+    }),
     "workspace.gitBlame": (params) => {
       const file = this.handlers["workspace.readFile"]({ cwd: params.cwd, path: params.path }) as Result<"workspace.readFile">;
       if (file.content.kind !== "text") throw new RpcFailure("bad_request", "Binary files cannot be blamed");
       const { text } = file.content;
       return mockGitBlame(params, text.split("\n").length - (text.endsWith("\n") ? 1 : 0), file.review?.snapshot);
     },
-    "workspace.saveReview": ({ cwd, path, id, side, oldPath, startLine, endLine, text, snapshot }) => {
-      const key = this.reviewKey(cwd, path, side !== "source");
-      if (key !== snapshot) throw new RpcFailure("bad_request", "The reviewed snapshot changed");
+    "workspace.saveReview": ({ cwd, path, id, side, oldPath, startLine, endLine, text, snapshot, commit }) => {
+      const key = commit ? `commit:${commit}:${path}` : this.reviewKey(cwd, path, side !== "source");
+      if ((commit ?? key) !== snapshot) throw new RpcFailure("bad_request", "The reviewed snapshot changed");
       const note = { id, side, path: side === "old" ? oldPath ?? path : path, startLine, endLine, text, snapshot };
       const notes = this.reviews.get(key) ?? [];
       this.reviews.set(key, [...notes.filter((existing) => existing.id !== id), note]);

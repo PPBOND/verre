@@ -1,4 +1,9 @@
-use std::{fs::File, io::Read, path::PathBuf};
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+    path::PathBuf,
+    process::Command,
+};
 
 use serde::Serialize;
 
@@ -14,16 +19,39 @@ pub struct Host {
 
 /// Concrete `Host` aliases in the user's OpenSSH config, read-only. `Include` is not followed.
 pub fn config_hosts() -> Vec<Host> {
-    let Some(home) = std::env::var_os("USERPROFILE") else {
+    let Some(path) = config_path() else {
         return Vec::new();
     };
     let mut text = String::new();
-    let read = File::open(PathBuf::from(home).join(".ssh/config"))
-        .and_then(|file| file.take(MAX_CONFIG).read_to_string(&mut text));
+    let read = File::open(path).and_then(|file| file.take(MAX_CONFIG).read_to_string(&mut text));
     if read.is_err() {
         return Vec::new();
     }
     parse(&text)
+}
+
+fn config_path() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".ssh/config"))
+}
+
+pub fn open_config() -> io::Result<()> {
+    let path = config_path().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "Windows user profile is unavailable",
+        )
+    })?;
+    let editor = crate::conpty::system_directory()?.join("notepad.exe");
+    fs::create_dir_all(path.parent().expect("SSH config has a parent directory"))?;
+    match File::create_new(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_file() => {}
+        Err(error) => return Err(error),
+    }
+    Command::new(editor).arg(path).spawn()?;
+    Ok(())
 }
 
 #[derive(Default)]

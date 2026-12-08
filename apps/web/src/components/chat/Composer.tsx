@@ -453,7 +453,8 @@ export function Composer(props: ComposerProps) {
   const reviewLabel = (note: (typeof reviews)[number], path = note.path) => {
     const end = note.startLine === note.endLine ? "" : `–${note.endLine}`;
     const side = note.side === "source" ? "" : ` · ${t(note.side === "old" ? "review.old" : "review.new")}`;
-    return `${path}:${note.startLine}${end}${side}`;
+    const commit = note.commit ? ` @ ${note.commit.slice(0, 7)}` : "";
+    return `${path}:${note.startLine}${end}${side}${commit}`;
   };
   const submit = async (mode: ThreadSendMode = defaultSendMode) => {
     if (!canSend) return;

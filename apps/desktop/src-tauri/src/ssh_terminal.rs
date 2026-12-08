@@ -2,7 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::{State, WebviewWindow};
-use verre_ssh_terminal::{Frame, Host, Session, Size};
+use tauri_plugin_dialog::DialogExt;
+use verre_ssh_terminal::{Authentication, Frame, Host, Session, Size};
 
 const MAX_SESSIONS: usize = 8;
 
@@ -68,6 +69,12 @@ fn disconnect(active: Active) {
 pub(crate) enum Request {
     Connect {
         target: String,
+        identity: Option<String>,
+        authentication: Authentication,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        remember_password: bool,
         cols: u16,
         rows: u16,
         background: u32,
@@ -85,6 +92,11 @@ pub(crate) enum Request {
     },
     Close,
     Hosts,
+    PickIdentity,
+    OpenConfig,
+    Forget {
+        target: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -92,6 +104,7 @@ pub(crate) enum Request {
 pub(crate) enum Reply {
     Frame(Frame),
     Hosts(Vec<Host>),
+    Identity(String),
 }
 
 #[tauri::command]
@@ -105,6 +118,10 @@ pub(crate) async fn ssh_terminal(
     match request {
         Request::Connect {
             target,
+            identity,
+            authentication,
+            password,
+            remember_password,
             cols,
             rows,
             background,
@@ -128,7 +145,15 @@ pub(crate) async fn ssh_terminal(
                 });
             }
             let started = tauri::async_runtime::spawn_blocking(move || {
-                Session::connect(&target, Size::new(cols, rows), background)
+                Session::connect(
+                    &target,
+                    identity.as_deref(),
+                    authentication,
+                    password,
+                    remember_password,
+                    Size::new(cols, rows),
+                    background,
+                )
             })
             .await
             .map_err(|error| error.to_string())
@@ -179,6 +204,35 @@ pub(crate) async fn ssh_terminal(
                 .await
                 .map(|hosts| Some(Reply::Hosts(hosts)))
                 .map_err(|error| error.to_string());
+        }
+        Request::PickIdentity => {
+            return tauri::async_runtime::spawn_blocking(move || {
+                window
+                    .dialog()
+                    .file()
+                    .set_parent(&window)
+                    .set_title("SSH private key")
+                    .blocking_pick_file()
+                    .and_then(|file| file.into_path().ok())
+                    .and_then(|path| path.into_os_string().into_string().ok())
+                    .map(Reply::Identity)
+            })
+            .await
+            .map_err(|error| error.to_string());
+        }
+        Request::OpenConfig => {
+            tauri::async_runtime::spawn_blocking(verre_ssh_terminal::open_config)
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+        }
+        Request::Forget { target } => {
+            tauri::async_runtime::spawn_blocking(move || {
+                verre_ssh_terminal::forget_passwords(&target)
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
         }
     }
     Ok(None)

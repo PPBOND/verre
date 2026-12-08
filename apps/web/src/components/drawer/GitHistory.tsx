@@ -1,7 +1,7 @@
 import { ArrowLeftIcon, CopyIcon, HistoryIcon, RefreshCwIcon } from "lucide-react";
 import { type KeyboardEvent, type RefObject, type UIEvent, memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { client } from "~/api/client";
-import type { GitCommitResult, GitCommitSummary, GitGraphRow, GitLogScope, GitRefLabel } from "~/api/types";
+import type { GitCommitResult, GitCommitSummary, GitFileChange, GitGraphRow, GitLogScope, GitRefLabel } from "~/api/types";
 import type { GitGraphLine } from "~/api/bindings/GitGraphLine";
 import { type Translate, useT } from "~/i18n";
 import { relativeTime } from "~/lib/format";
@@ -9,6 +9,7 @@ import { cn, copyText } from "~/lib/utils";
 import { errorMessage, toast } from "~/state/toast";
 import { Button } from "../ui/button";
 import { Spinner } from "../ui/primitives";
+import { Counts } from "./ChangedFilesTree";
 
 const PAGE = 100;
 /** Pages kept in memory; the ones farthest from the viewport go first. */
@@ -534,7 +535,11 @@ const STATUS: Record<string, [string, string]> = {
 type DetailState = { id: string; result: GitCommitResult | null; error: string | null };
 
 /** One commit, read when it is opened: message, author, parents, refs and changed files. */
-export function CommitDetail({ cwd, id, onSelect, onBack }: { cwd: string; id: string; onSelect?: (id: string) => void; onBack?: () => void }) {
+export function CommitDetail({ cwd, id, onSelect, onBack, openPath, onOpenFile }: {
+  cwd: string; id: string; onSelect?: (id: string) => void; onBack?: () => void;
+  /** The file whose changes are shown beside the list. */
+  openPath?: string; onOpenFile: (file: GitFileChange) => void;
+}) {
   const t = useT();
   const [state, setState] = useState<DetailState>({ id, result: null, error: null });
   const [attempt, setAttempt] = useState(0);
@@ -601,15 +606,31 @@ export function CommitDetail({ cwd, id, onSelect, onBack }: { cwd: string; id: s
               ) : null}
             </dl>
             <p className="mt-4 mb-1 font-medium">{t("git.filesChanged", { n: result.files.length.toLocaleString() })}</p>
-            <ul className="space-y-0.5">
-              {result.files.map((file) => {
+            <ul className="-mx-1.5 space-y-px" onKeyDown={(event) => {
+              const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+              const index = Number((event.target as HTMLElement).closest<HTMLElement>("[data-commit-file]")?.dataset.commitFile ?? -1);
+              const next = result.files[index + step];
+              if (!step || index < 0 || !next) return;
+              event.preventDefault();
+              onOpenFile(next);
+              event.currentTarget.querySelector<HTMLElement>(`[data-commit-file="${index + step}"]`)?.focus();
+            }}>
+              {result.files.map((file, index) => {
                 const [letter, color] = STATUS[file.status] ?? ["M", "text-muted-foreground"];
+                const open = file.path === openPath;
+                const slash = file.path.lastIndexOf("/");
                 return (
-                  <li key={file.path} className="flex min-w-0 items-center gap-2 font-mono" title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}>
-                    <span className={cn("w-3 shrink-0 font-semibold", color)}>{letter}</span>
-                    <span className="min-w-0 flex-1 truncate" dir="rtl"><bdi>{file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}</bdi></span>
-                    {file.additions !== null ? <span className="shrink-0 text-success-foreground">+{file.additions}</span> : null}
-                    {file.deletions !== null ? <span className="shrink-0 text-destructive-foreground">−{file.deletions}</span> : null}
+                  <li key={file.path}>
+                    <button type="button" data-commit-file={index} aria-current={open || undefined} onClick={() => onOpenFile(file)}
+                      title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}
+                      className={cn("flex h-6 w-full min-w-0 items-center gap-1.5 rounded px-1.5 text-start hover:bg-accent", open && "bg-accent")}>
+                      <span className={cn("w-3 shrink-0 font-mono font-semibold", color)}>{letter}</span>
+                      <span className="min-w-0 truncate font-mono">{file.path.slice(slash + 1)}</span>
+                      <span className="min-w-0 flex-1 basis-0 truncate text-left text-2xs text-muted-foreground" dir="rtl">
+                        <bdi>{file.oldPath ? `${file.oldPath} → ` : ""}{slash > 0 ? file.path.slice(0, slash) : ""}</bdi>
+                      </span>
+                      <Counts additions={file.additions} deletions={file.deletions} />
+                    </button>
                   </li>
                 );
               })}
