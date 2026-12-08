@@ -127,6 +127,8 @@ export interface PrefsData {
   workspaceChatWidth?: number | null;
   gitTreeWidth?: number | null;
   gitCommitWidth?: number | null;
+  /** Width of the blame column beside source lines; null keeps its default. */
+  blameWidth?: number | null;
   uiZoom?: number;
   hideDisabledAgentHistory?: boolean;
   lastAgent?: string;
@@ -147,6 +149,8 @@ export interface PrefsData {
   themeBg?: string;
   sshBackground?: string | null;
   sshRecent?: string[];
+  /** Whether the list of SSH sessions beside the terminal is shown. */
+  sshSessionList?: boolean;
   /** Last sign-in choice per SSH target; the password itself lives in the Windows credential store. */
   sshLogins?: Record<string, SshLoginPref>;
   /** Where dangerous/bypass permission modes are remembered: per project (default) or globally per agent. */
@@ -317,6 +321,15 @@ function clampFileTreeWidth(width: number | null | undefined): number | null {
     : null;
 }
 
+export const BLAME_MIN = 96;
+export const BLAME_MAX = 720;
+
+export function clampBlameWidth(width: number | null | undefined): number | null {
+  return typeof width === "number" && Number.isFinite(width)
+    ? Math.round(Math.min(BLAME_MAX, Math.max(BLAME_MIN, width)))
+    : null;
+}
+
 function sanitizeUnreadCompleted(value: unknown): Record<string, boolean> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
   const out: Record<string, boolean> = {};
@@ -339,6 +352,7 @@ interface UiPrefs {
   theme: ThemePref;
   sshBackground: string | null;
   sshRecent: string[];
+  sshSessionList: boolean;
   sshLogins: Record<string, SshLoginPref>;
   language: LanguagePref;
   sidebarActivityDays: number;
@@ -353,6 +367,7 @@ interface UiPrefs {
   workspaceChatWidth: number | null;
   gitTreeWidth: number | null;
   gitCommitWidth: number | null;
+  blameWidth: number | null;
   uiZoom: number;
   themeId: string;
   customThemes: CustomTheme[];
@@ -386,6 +401,7 @@ function derived(prefs: PrefsData): UiPrefs {
     theme: pick(prefs.theme, THEMES, "system", query.get("theme")),
     sshBackground: sshBackgroundOf(prefs.sshBackground),
     sshRecent: Array.isArray(prefs.sshRecent) ? prefs.sshRecent.filter((target) => typeof target === "string" && target.length <= 255).slice(0, SSH_RECENT) : [],
+    sshSessionList: prefs.sshSessionList ?? true,
     sshLogins: sshLoginsOf(prefs.sshLogins),
     language: normalizeLanguagePref(query.get("lang")) ?? normalizeLanguagePref(prefs.language) ?? "system",
     sidebarActivityDays: activityDays(prefs.sidebarActivityDays),
@@ -400,6 +416,7 @@ function derived(prefs: PrefsData): UiPrefs {
     workspaceChatWidth: clampWorkspaceChatWidth(prefs.workspaceChatWidth),
     gitTreeWidth: clampFileTreeWidth(prefs.gitTreeWidth),
     gitCommitWidth: clampFileTreeWidth(prefs.gitCommitWidth),
+    blameWidth: clampBlameWidth(prefs.blameWidth),
     uiZoom: clampUiZoom(typeof prefs.uiZoom === "number" ? prefs.uiZoom : 1),
     themeId: paletteOverride(prefs) ?? (typeof prefs.themeId === "string" && prefs.themeId ? prefs.themeId : DEFAULT_THEME_ID),
     customThemes: customThemes(prefs.customThemes),
@@ -756,6 +773,17 @@ export function setGitSideWidth(pane: "gitTreeWidth" | "gitCommitWidth", width: 
   const value = clampFileTreeWidth(width);
   savePrefs({ [pane]: value });
   usePrefs.setState({ [pane]: value });
+}
+
+export function setBlameWidth(width: number | null) {
+  const blameWidth = clampBlameWidth(width);
+  savePrefs({ blameWidth });
+  usePrefs.setState({ blameWidth });
+}
+
+export function setSshSessionList(sshSessionList: boolean) {
+  savePrefs({ sshSessionList });
+  usePrefs.setState({ sshSessionList });
 }
 
 export function setBypassMemoryScope(bypassMemoryScope: BypassMemoryScope) {

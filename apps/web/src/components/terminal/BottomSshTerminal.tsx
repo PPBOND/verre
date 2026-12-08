@@ -1,11 +1,11 @@
-import { CheckIcon, ChevronDownIcon, LoaderCircleIcon, PlusIcon, ServerIcon, SquareTerminalIcon, XIcon } from "lucide-react";
+import { CheckIcon, ChevronDownIcon, LoaderCircleIcon, PanelRightCloseIcon, PanelRightOpenIcon, PlusIcon, ServerIcon, SquareTerminalIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import { useT } from "~/i18n";
 import { cn } from "~/lib/utils";
-import { rememberSshTarget, useSshBackground } from "~/state/prefs";
+import { rememberSshTarget, setSshSessionList, usePrefs, useSshBackground } from "~/state/prefs";
 import { Button } from "../ui/button";
-import { SshHostPicker } from "./SshHostPicker";
-import { SshSurface, terminalInvoke, type SshLogin } from "./SshSurface";
+import { SshHostPicker, savedLogin } from "./SshHostPicker";
+import { SshSurface, terminalInvoke, type SshLogin, type SshStart } from "./SshSurface";
 import { terminalSize } from "./terminalFrame";
 
 const DEFAULT_HEIGHT = 280;
@@ -18,6 +18,8 @@ let nextSessionId = 0;
 type Connection = {
   id: number;
   target: string;
+  /** Tells sessions on one host apart; kept for the session's life so labels never shift. */
+  ordinal: number;
   ready: boolean;
   exit: number | null;
   error: string;
@@ -52,6 +54,113 @@ function StatusDot({ session }: { session: Connection }) {
   return <span className={cn("size-1.5 shrink-0 rounded-full", session.exit === null ? "bg-emerald-500" : "bg-muted-foreground/50")} />;
 }
 
+/** Closes a header menu on a press outside it or on Escape. */
+function useMenuDismiss(open: boolean, menu: React.RefObject<HTMLElement | null>, close: () => void) {
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: globalThis.PointerEvent) => {
+      if (event.target instanceof Node && !menu.current?.contains(event.target)) close();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        close();
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open, menu, close]);
+}
+
+/** The session to show after one closes: the next one opened after it, else the newest. Ids grow in opening order. */
+function nextSession(live: ReadonlySet<number>, closed: number) {
+  let after: number | null = null;
+  let newest: number | null = null;
+  for (const id of live) {
+    if (id > closed && (after === null || id < after)) after = id;
+    if (newest === null || id > newest) newest = id;
+  }
+  return after ?? newest;
+}
+
+/** The smallest number no open session on the host uses: a closed session's number is reused, the others keep theirs. */
+function freeOrdinal(sessions: Connection[], target: string) {
+  const used = new Set(sessions.filter((session) => session.target === target).map((session) => session.ordinal));
+  let ordinal = 1;
+  while (used.has(ordinal)) ordinal += 1;
+  return ordinal;
+}
+
+function sessionLabel(target: string, ordinal: number) {
+  return ordinal > 1 ? `${target} (${ordinal})` : target;
+}
+
+/** The host truncates; the number after it stays visible. */
+function SessionName({ target, ordinal }: { target: string; ordinal: number }) {
+  return (
+    <span className="flex min-w-0 flex-1 items-baseline gap-1 font-mono text-xs">
+      <span className="min-w-0 truncate">{target}</span>
+      {ordinal > 1 ? <span className="shrink-0 tabular-nums text-muted-foreground">({ordinal})</span> : null}
+    </span>
+  );
+}
+
+type MenuPlace = { up: boolean; maxHeight: number };
+const MENU_GAP = 8;
+/** The tallest header menu: a heading, a 12rem list, a divider and one more row. */
+const MENU_HEIGHT = 264;
+
+/** Header menus open downward, or upward when a low panel leaves too little room below; the height fits the side taken. */
+function placeMenu(anchor: HTMLElement | null): MenuPlace {
+  const rect = anchor?.getBoundingClientRect();
+  if (!rect) return { up: false, maxHeight: MENU_HEIGHT };
+  const below = window.innerHeight - rect.bottom - MENU_GAP;
+  const above = rect.top - MENU_GAP;
+  const up = below < MENU_HEIGHT && above > below;
+  return { up, maxHeight: Math.floor(up ? above : below) };
+}
+
+/** The sessions beside the terminal, as in VS Code's terminal list; shown once there are two. */
+function SessionList({ sessions, selectedId, closingIds, onSelect, onClose }: {
+  sessions: Connection[];
+  selectedId: number | null;
+  closingIds: ReadonlySet<number>;
+  onSelect: (id: number) => void;
+  onClose: (id: number) => void;
+}) {
+  const t = useT();
+  return (
+    <nav aria-label={t("ssh.sessions")} className="flex w-44 shrink-0 flex-col gap-px overflow-y-auto border-s border-border/60 bg-muted/20 p-1 @max-[34rem]:hidden">
+      {sessions.map((session) => {
+        const current = session.id === selectedId;
+        const { ordinal } = session;
+        const name = sessionLabel(session.target, ordinal);
+        return (
+          <div key={session.id} className={cn("group flex h-7 shrink-0 items-center rounded-md pe-0.5",
+            current ? "bg-accent text-accent-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground")}>
+            <button type="button" aria-current={current || undefined} title={name}
+              className="flex h-full min-w-0 flex-1 items-center gap-2 ps-2 text-start text-xs"
+              onClick={() => onSelect(session.id)}>
+              <StatusDot session={session} />
+              <SessionName target={session.target} ordinal={ordinal} />
+            </button>
+            <button type="button" aria-label={`${t("ssh.disconnect")} ${name}`} title={t("ssh.disconnect")}
+              disabled={closingIds.has(session.id)}
+              className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground/70 opacity-0 transition-opacity hover:bg-background/80 hover:text-foreground focus-visible:opacity-100 disabled:opacity-40 group-hover:opacity-100"
+              onClick={() => onClose(session.id)}>
+              <XIcon className="size-3" />
+            </button>
+          </div>
+        );
+      })}
+    </nav>
+  );
+}
+
 export default function BottomSshTerminal() {
   const t = useT();
   const background = useSshBackground();
@@ -64,34 +173,29 @@ export default function BottomSshTerminal() {
   const [closingIds, setClosingIds] = useState<ReadonlySet<number>>(new Set());
   const [pickerError, setPickerError] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
+  const [hostMenuOpen, setHostMenuOpen] = useState(false);
+  const [menuPlace, setMenuPlace] = useState<MenuPlace>({ up: false, maxHeight: MENU_HEIGHT });
+  /** A host chosen outside the picker that still needs a sign-in; the picker opens on its form. */
+  const [pickerTarget, setPickerTarget] = useState<string | null>(null);
+  const recent = usePrefs((state) => state.sshRecent);
+  const logins = usePrefs((state) => state.sshLogins);
+  const listShown = usePrefs((state) => state.sshSessionList);
   const content = useRef<HTMLDivElement>(null);
   const pane = useRef<HTMLElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
+  const hostMenu = useRef<HTMLDivElement>(null);
   const liveIds = useRef(new Set<number>());
   const queues = useRef(new Map<number, SendQueue>());
 
   const selected = selectedId === null ? null : sessions.find((item) => item.id === selectedId) ?? null;
   const anyLive = sessions.some((item) => item.ready && item.exit === null);
+  const full = sessions.length >= MAX_SESSIONS;
+  const menuStyle = { maxHeight: menuPlace.maxHeight };
+  const menuSide = menuPlace.up ? "bottom-full mb-1" : "top-full mt-1";
 
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onPointerDown = (event: globalThis.PointerEvent) => {
-      if (event.target instanceof Node && !menu.current?.contains(event.target)) setMenuOpen(false);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        setMenuOpen(false);
-      }
-    };
-    window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [menuOpen]);
+  useMenuDismiss(menuOpen, menu, useCallback(() => setMenuOpen(false), []));
+  useMenuDismiss(hostMenuOpen, hostMenu, useCallback(() => setHostMenuOpen(false), []));
 
   const updateSession = useCallback((id: number, patch: Partial<Connection>) => {
     setSessions((list) => list.map((item) => (item.id === id ? { ...item, ...patch } : item)));
@@ -104,19 +208,36 @@ export default function BottomSshTerminal() {
     setPickerError("");
   }, []);
 
-  const openPicker = useCallback(() => {
+  const openPicker = useCallback((target: string | null = null) => {
     setMenuOpen(false);
+    setHostMenuOpen(false);
     setPickerError("");
+    setPickerTarget(target);
     setPickerOpen(true);
   }, []);
 
-  async function connect(login: SshLogin): Promise<boolean> {
+  /** Starts another session on a host: at once with its saved sign-in, else on the picker's form. */
+  function openTarget(target: string) {
+    setHostMenuOpen(false);
+    const login = savedLogin(target, logins[target]);
+    if (!login) {
+      openPicker(target);
+      return;
+    }
+    void connect(login).then((result) => {
+      if (result !== "failed") return;
+      setPickerTarget(target);
+      setPickerOpen(true);
+    });
+  }
+
+  async function connect(login: SshLogin): Promise<SshStart> {
     const destination = login.target;
-    if (!content.current || liveIds.current.size >= MAX_SESSIONS || connecting !== null) return false;
+    if (!content.current || liveIds.current.size >= MAX_SESSIONS || connecting !== null) return "failed";
     const id = ++nextSessionId;
     liveIds.current.add(id);
     const size = terminalSize(content.current);
-    const created: Connection = { id, target: destination, ready: false, exit: null, error: "" };
+    const created: Connection = { id, target: destination, ordinal: freeOrdinal(sessions, destination), ready: false, exit: null, error: "" };
     setConnecting(destination);
     setSessions((list) => [...list, created]);
     setPickerError("");
@@ -128,28 +249,29 @@ export default function BottomSshTerminal() {
         setSelectedId(id);
         setPickerOpen(false);
         rememberSshTarget(destination);
-        return true;
+        return "started";
       }
       await terminalInvoke(id, { op: "close" });
+      return "cancelled";
     } catch (failure) {
-      if (liveIds.current.has(id)) {
-        liveIds.current.delete(id);
-        queues.current.delete(id);
-        setSessions((list) => list.filter((item) => item.id !== id));
-        setPickerError(String(failure));
-      }
+      if (!liveIds.current.has(id)) return "cancelled";
+      liveIds.current.delete(id);
+      queues.current.delete(id);
+      setSessions((list) => list.filter((item) => item.id !== id));
+      setSelectedId((current) => (current === id ? nextSession(liveIds.current, id) : current));
+      setPickerError(String(failure));
+      return "failed";
     } finally {
       setConnecting(null);
     }
-    return false;
   }
 
   async function closeSession(id: number, foldWhenEmpty: boolean) {
     if (!liveIds.current.has(id)) return;
     liveIds.current.delete(id);
     queues.current.delete(id);
-    const remaining = sessions.filter((item) => item.id !== id);
-    const shouldFold = foldWhenEmpty && remaining.length === 0;
+    // liveIds is current even while other closes are in flight; the rendered list may not be.
+    const shouldFold = foldWhenEmpty && liveIds.current.size === 0;
     setMenuOpen(false);
     setClosingIds((set) => new Set(set).add(id));
     if (shouldFold) {
@@ -160,11 +282,7 @@ export default function BottomSshTerminal() {
     try {
       await terminalInvoke(id, { op: "close" });
       setSessions((list) => list.filter((item) => item.id !== id));
-      setSelectedId((current) => {
-        if (current !== id) return current;
-        const index = sessions.findIndex((item) => item.id === id);
-        return remaining[Math.min(index, remaining.length - 1)]?.id ?? null;
-      });
+      setSelectedId((current) => (current === id ? nextSession(liveIds.current, id) : current));
     } catch (failure) {
       liveIds.current.add(id);
       if (shouldFold) setOpen(true);
@@ -243,6 +361,8 @@ export default function BottomSshTerminal() {
         <SshHostPicker
           connecting={connecting}
           error={pickerError}
+          target={pickerTarget}
+          onTarget={setPickerTarget}
           onConnect={connect}
           onClearError={clearPickerError}
           onDismiss={dismissPicker}
@@ -254,7 +374,7 @@ export default function BottomSshTerminal() {
           ref={pane}
           aria-label={t("ssh.title")}
           data-ssh-terminal-surface
-          className="relative flex min-h-0 shrink-0 flex-col border-t border-border bg-background"
+          className="@container relative flex min-h-0 shrink-0 flex-col border-t border-border bg-background"
           style={{ height: `min(${height}px, 70%, calc(100% - ${CHAT_ROOM}px))` }}
         >
           <div
@@ -319,12 +439,12 @@ export default function BottomSshTerminal() {
                       "hover:bg-accent hover:text-foreground",
                       menuOpen && "border-border/80 bg-accent text-foreground",
                     )}
-                    onClick={() => setMenuOpen((was) => !was)}
+                    onClick={() => { setHostMenuOpen(false); setMenuPlace(placeMenu(menu.current)); setMenuOpen((was) => !was); }}
                   >
                     {selected ? (
                       <>
                         <StatusDot session={selected} />
-                        <span className="truncate font-mono text-xs">{selected.target}</span>
+                        <SessionName target={selected.target} ordinal={selected.ordinal} />
                       </>
                     ) : (
                       <>
@@ -343,14 +463,17 @@ export default function BottomSshTerminal() {
                     <div
                       role="menu"
                       aria-label={t("ssh.switchHost")}
-                      className="absolute left-0 top-full z-30 mt-1 w-64 max-w-[calc(100vw-2rem)] overflow-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                      style={menuStyle}
+                      className={cn("absolute left-0 z-30 flex w-64 max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md", menuSide)}
                     >
-                      <div role="presentation" className="px-2 py-1 text-[11px] font-medium text-muted-foreground/80">
+                      <div role="presentation" className="shrink-0 px-2 py-1 text-[11px] font-medium text-muted-foreground/80">
                         {t("ssh.sessions")}
                       </div>
-                      <div className="max-h-48 overflow-y-auto">
+                      <div className="max-h-48 min-h-0 overflow-y-auto">
                         {sessions.map((session) => {
                           const current = session.id === selectedId;
+                          const { ordinal } = session;
+                          const name = sessionLabel(session.target, ordinal);
                           return (
                             <div
                               key={session.id}
@@ -371,12 +494,12 @@ export default function BottomSshTerminal() {
                                 }}
                               >
                                 <StatusDot session={session} />
-                                <span className="min-w-0 flex-1 truncate font-mono text-xs">{session.target}</span>
+                                <SessionName target={session.target} ordinal={ordinal} />
                                 {current ? <CheckIcon className="size-3 shrink-0 text-muted-foreground" /> : null}
                               </button>
                               <button
                                 type="button"
-                                aria-label={`${t("ssh.disconnect")} ${session.target}`}
+                                aria-label={`${t("ssh.disconnect")} ${name}`}
                                 title={t("ssh.disconnect")}
                                 disabled={closingIds.has(session.id)}
                                 className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground/70 transition-colors hover:bg-background/80 hover:text-foreground disabled:opacity-40"
@@ -391,14 +514,14 @@ export default function BottomSshTerminal() {
                           );
                         })}
                       </div>
-                      <div className="my-1 h-px bg-border/60" />
+                      <div className="my-1 h-px shrink-0 bg-border/60" />
                       <button
                         type="button"
                         role="menuitem"
                         data-ssh-picker-trigger=""
-                        disabled={sessions.length >= MAX_SESSIONS}
-                        className="flex h-7 w-full items-center gap-2 rounded-md px-2 text-xs text-foreground transition-colors hover:bg-accent disabled:opacity-40"
-                        onClick={openPicker}
+                        disabled={full}
+                        className="flex h-7 w-full shrink-0 items-center gap-2 rounded-md px-2 text-xs text-foreground transition-colors hover:bg-accent disabled:opacity-40"
+                        onClick={() => openPicker()}
                       >
                         <PlusIcon className="size-3.5 text-muted-foreground" />
                         <span>{t("ssh.newConnection")}</span>
@@ -419,14 +542,85 @@ export default function BottomSshTerminal() {
               ) : null}
             </div>
             <div className="flex shrink-0 items-center gap-0.5">
-              <Action
-                label={t("ssh.newConnection")}
-                disabled={sessions.length >= MAX_SESSIONS}
-                trigger
-                onClick={openPicker}
-              >
-                <PlusIcon />
-              </Action>
+              {sessions.length > 1 ? (
+                <button
+                  type="button"
+                  aria-label={t(listShown ? "ssh.hideSessions" : "ssh.showSessions")}
+                  title={t(listShown ? "ssh.hideSessions" : "ssh.showSessions")}
+                  aria-expanded={listShown}
+                  className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground @max-[34rem]:hidden [&_svg]:size-3.5"
+                  onClick={() => setSshSessionList(!listShown)}
+                >
+                  {listShown ? <PanelRightCloseIcon /> : <PanelRightOpenIcon />}
+                </button>
+              ) : null}
+              <div ref={hostMenu} className="relative flex items-center">
+                <Action
+                  label={selected ? t("ssh.newSessionTo", { target: selected.target }) : t("ssh.newConnection")}
+                  disabled={full || connecting !== null}
+                  trigger
+                  onClick={() => (selected ? openTarget(selected.target) : openPicker())}
+                >
+                  {connecting !== null ? <LoaderCircleIcon className="animate-spin" /> : <PlusIcon />}
+                </Action>
+                <button
+                  type="button"
+                  aria-haspopup="menu"
+                  aria-expanded={hostMenuOpen}
+                  aria-label={t("ssh.chooseHost")}
+                  title={t("ssh.chooseHost")}
+                  disabled={full || connecting !== null}
+                  className={cn(
+                    "-ms-0.5 inline-flex h-6 w-4 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40",
+                    hostMenuOpen && "bg-accent text-foreground",
+                  )}
+                  onClick={() => { setMenuOpen(false); setMenuPlace(placeMenu(hostMenu.current)); setHostMenuOpen((was) => !was); }}
+                >
+                  <ChevronDownIcon className="size-3" />
+                </button>
+                {hostMenuOpen ? (
+                  <div
+                    role="menu"
+                    aria-label={t("ssh.chooseHost")}
+                    style={menuStyle}
+                    className={cn("absolute right-0 z-30 flex w-60 max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md", menuSide)}
+                  >
+                    {recent.length > 0 ? (
+                      <>
+                        <div role="presentation" className="shrink-0 px-2 py-1 text-[11px] font-medium text-muted-foreground/80">
+                          {t("ssh.recentHosts")}
+                        </div>
+                        <div className="max-h-48 min-h-0 overflow-y-auto">
+                          {recent.map((target) => (
+                            <button
+                              key={target}
+                              type="button"
+                              role="menuitem"
+                              data-ssh-picker-trigger=""
+                              className="flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-colors hover:bg-accent"
+                              onClick={() => openTarget(target)}
+                            >
+                              <ServerIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                              <span className="min-w-0 flex-1 truncate font-mono">{target}</span>
+                            </button>
+                          ))}
+                        </div>
+                        <div className="my-1 h-px shrink-0 bg-border/60" />
+                      </>
+                    ) : null}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-ssh-picker-trigger=""
+                      className="flex h-7 w-full shrink-0 items-center gap-2 rounded-md px-2 text-left text-xs transition-colors hover:bg-accent"
+                      onClick={() => openPicker()}
+                    >
+                      <PlusIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                      <span>{t("ssh.otherHost")}</span>
+                    </button>
+                  </div>
+                ) : null}
+              </div>
               <Action
                 label={t("ssh.close")}
                 disabled={selected !== null && closingIds.has(selected.id)}
@@ -436,34 +630,45 @@ export default function BottomSshTerminal() {
               </Action>
             </div>
           </header>
-          <div ref={content} className="relative flex min-h-0 flex-1 flex-col">
-            {live ? (
-              <SshSurface
-                key={selected.id}
-                id={selected.id}
-                background={background}
-                send={send}
-                onExit={onSessionExit}
-                onError={onSessionError}
+          <div className="flex min-h-0 flex-1">
+            <div ref={content} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+              {live ? (
+                <SshSurface
+                  key={selected.id}
+                  id={selected.id}
+                  background={background}
+                  send={send}
+                  onExit={onSessionExit}
+                  onError={onSessionError}
+                />
+              ) : (
+                <div className="flex flex-1 items-center justify-center px-4">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-ssh-picker-trigger=""
+                    onClick={() => openPicker()}
+                  >
+                    <PlusIcon className="size-3.5" />
+                    {t("ssh.newConnection")}
+                  </Button>
+                </div>
+              )}
+              {live && selected.error ? (
+                <p role="alert" className="absolute bottom-2 left-3 max-w-[70%] truncate rounded-md border border-border/80 bg-background/95 px-2 py-1 text-xs text-error shadow-xs" title={selected.error}>
+                  {selected.error}
+                </p>
+              ) : null}
+            </div>
+            {listShown && sessions.length > 1 ? (
+              <SessionList
+                sessions={sessions}
+                selectedId={selectedId}
+                closingIds={closingIds}
+                onSelect={(id) => { setSelectedId(id); setPickerOpen(false); }}
+                onClose={(id) => void closeSession(id, true)}
               />
-            ) : (
-              <div className="flex flex-1 items-center justify-center px-4">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  data-ssh-picker-trigger=""
-                  onClick={openPicker}
-                >
-                  <PlusIcon className="size-3.5" />
-                  {t("ssh.newConnection")}
-                </Button>
-              </div>
-            )}
-            {live && selected.error ? (
-              <p role="alert" className="absolute bottom-2 left-3 max-w-[70%] truncate rounded-md border border-border/80 bg-background/95 px-2 py-1 text-xs text-error shadow-xs" title={selected.error}>
-                {selected.error}
-              </p>
             ) : null}
           </div>
         </section>
@@ -482,9 +687,14 @@ export default function BottomSshTerminal() {
           className="relative aria-expanded:bg-accent"
           onClick={() => {
             const next = !open;
-            setMenuOpen(false);
             setOpen(next);
-            setPickerOpen(next && sessions.length === 0);
+            if (next && sessions.length === 0) {
+              openPicker();
+            } else {
+              setMenuOpen(false);
+              setHostMenuOpen(false);
+              setPickerOpen(false);
+            }
           }}
         >
           <SquareTerminalIcon />

@@ -5,14 +5,14 @@ import { cn } from "~/lib/utils";
 import { forgetSshTarget, usePrefs, type SshLoginPref } from "~/state/prefs";
 import { Kbd } from "../ui/primitives";
 import { SshLoginForm } from "./SshLoginForm";
-import { forgetSshPasswords, openSshConfig, sshHosts, type SshHost, type SshLogin } from "./SshSurface";
+import { forgetSshPasswords, openSshConfig, sshHosts, type SshHost, type SshLogin, type SshStart } from "./SshSurface";
 
 /** One list like Winc's: hosts Verre connected to first, then those only in the SSH config.
  * Only Verre's own records can be removed; the config file is never written. */
 type Row = { typed: boolean; target: string; detail: string; removable: boolean };
 
 /** A saved key, or a password kept in the Windows credential store, signs in without asking. */
-function savedLogin(target: string, saved: SshLoginPref | undefined): SshLogin | null {
+export function savedLogin(target: string, saved: SshLoginPref | undefined): SshLogin | null {
   if (saved?.auth === "private_key") {
     return { target, authentication: "private_key", remember_password: false, password: null, identity: saved.identity ?? null };
   }
@@ -43,11 +43,13 @@ function RowAction({ label, icon: Icon, danger = false, onClick }: { label: stri
   );
 }
 
-export function SshHostPicker({ connecting, error, onConnect, onClearError, onDismiss }: {
+export function SshHostPicker({ connecting, error, target, onTarget, onConnect, onClearError, onDismiss }: {
   connecting: string | null;
   error: string;
-  /** Resolves true once the session has started. */
-  onConnect: (login: SshLogin) => Promise<boolean>;
+  /** The host whose sign-in form is shown; null shows the host list. */
+  target: string | null;
+  onTarget: (target: string | null) => void;
+  onConnect: (login: SshLogin) => Promise<SshStart>;
   onClearError: () => void;
   onDismiss: () => void;
 }) {
@@ -57,7 +59,6 @@ export function SshHostPicker({ connecting, error, onConnect, onClearError, onDi
   const [hosts, setHosts] = useState<SshHost[] | null>(null);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
-  const [target, setTarget] = useState<string | null>(null);
   const [nativePending, setNativePending] = useState(false);
   const [nativeError, setNativeError] = useState("");
   const card = useRef<HTMLDivElement>(null);
@@ -107,11 +108,11 @@ export function SshHostPicker({ connecting, error, onConnect, onClearError, onDi
     onClearError();
     const login = changeLogin ? null : savedLogin(row.target, logins[row.target]);
     if (!login) {
-      setTarget(row.target);
+      onTarget(row.target);
       return;
     }
     // A failed start opens the form with the error, so the sign-in can be changed there.
-    void onConnect(login).then((started) => { if (!started) setTarget(row.target); });
+    void onConnect(login).then((result) => { if (result === "failed") onTarget(row.target); });
   };
 
   const remove = (row: Row | undefined) => {
@@ -191,7 +192,7 @@ export function SshHostPicker({ connecting, error, onConnect, onClearError, onDi
             target={target}
             connecting={connecting !== null}
             error={error}
-            onBack={() => { onClearError(); setTarget(null); }}
+            onBack={() => { onClearError(); onTarget(null); }}
             onConnect={onConnect}
             onNativePending={setNativePending}
           />
