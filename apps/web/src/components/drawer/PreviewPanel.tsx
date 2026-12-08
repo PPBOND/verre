@@ -1,4 +1,4 @@
-import { ArrowLeftIcon, CodeIcon, CopyIcon, FileIcon, FolderOpenIcon, GitCommitHorizontalIcon, HistoryIcon, MessageSquareIcon, RefreshCwIcon, XIcon } from "lucide-react";
+import { ArrowLeftIcon, CodeIcon, CopyIcon, EllipsisIcon, EyeIcon, FileIcon, FolderOpenIcon, GitCommitHorizontalIcon, HistoryIcon, MessageSquareIcon, RefreshCwIcon, XIcon } from "lucide-react";
 import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import { client } from "~/api/client";
 import type { WorkspaceFileResult } from "~/api/types";
@@ -11,9 +11,8 @@ import { errorMessage, toast } from "~/state/toast";
 import { splitHighlighted, useHighlighter } from "../chat/highlight";
 import { ReviewMarkdown } from "../chat/Markdown";
 import { Button } from "../ui/button";
-import { ContextMenu, MenuItem, Tip } from "../ui/overlay";
+import { ContextMenu, Menu, MenuCheckboxItem, MenuItem, MenuPopup, MenuTrigger, Tip } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
-import { Segmented } from "../ui/segmented";
 import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
 import { type Blame, BlameCell, BlameHover, blameRootProps, useBlame } from "./GitBlame";
 import { type CommitFile, CommitFileDiff } from "./CommitFileDiff";
@@ -294,7 +293,10 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
   const name = basename(path) || path;
   const copyPath = () => void copyText(result?.resolvedPath ?? path).then((ok) => ok && toast.success(t("common.copied")));
   const language = content?.kind === "text" ? (content.language ?? path.split(".").at(-1)) : undefined;
-  const wideAction = onBack ? "@max-[560px]:hidden" : undefined;
+  const wideAction = "@max-[340px]:hidden";
+  const canOpenEditor = local && !EXECUTABLE.test(path);
+  const revealFile = () => void actions.openExternal(cwd, "folder", path);
+  const openEditor = () => void actions.openExternal(cwd, "editor", path, line);
 
   useEffect(() => {
     if (isMarkdown && line) setMode("source");
@@ -348,7 +350,7 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
 
   return (
     <>
-      <div {...drag} className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b ps-4 pe-2", chromeClass)}>
+      <div {...drag} className={cn("@container flex h-(--workspace-topbar-height) min-w-0 shrink-0 items-center gap-2 border-b ps-4 pe-2", chromeClass)}>
         {onBack ? (
           <Tip label={t("files.back")}>
             <Button size="icon-sm" variant="ghost" aria-label={t("files.back")} onClick={onBack}><ArrowLeftIcon /></Button>
@@ -361,49 +363,56 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
         <span className="flex-1" />
         {repoPath ? (
           <Tip label={t("git.fileHistory")}>
-            <Button size="icon-sm" variant="ghost" aria-label={t("git.fileHistory")} aria-pressed={history} data-pressed={history ? "" : undefined} onClick={toggleHistory}>
+            <Button size="icon-sm" variant="ghost" className={wideAction} aria-label={t("git.fileHistory")} aria-pressed={history} data-pressed={history ? "" : undefined} onClick={toggleHistory}>
               <HistoryIcon />
             </Button>
           </Tip>
         ) : null}
         {repoPath && content?.kind === "text" ? (
           <Tip label={t("git.blame")}>
-            <Button size="icon-sm" variant="ghost" aria-label={t("git.blame")} aria-pressed={!!blame} data-pressed={blame ? "" : undefined} onClick={toggleBlame}>
+            <Button size="icon-sm" variant="ghost" className={wideAction} aria-label={t("git.blame")} aria-pressed={!!blame} data-pressed={blame ? "" : undefined} onClick={toggleBlame}>
               <GitCommitHorizontalIcon />
             </Button>
           </Tip>
         ) : null}
         {isMarkdown && !history ? (
-          <Segmented
-            value={mode}
-            onChange={setMode}
-            label={t("preview.mode")}
-            className="shrink-0 [&>button]:h-6 [&>button]:px-2"
-            options={[
-              { value: "preview", label: t("preview.rendered") },
-              { value: "source", label: t("preview.source") },
-            ]}
-          />
+          <Tip label={t(mode === "preview" ? "preview.source" : "preview.rendered")}>
+            <Button size="icon-sm" variant="ghost" aria-label={t("preview.rendered")} aria-pressed={mode === "preview"} onClick={() => setMode(mode === "preview" ? "source" : "preview")}>
+              {mode === "preview" ? <CodeIcon /> : <EyeIcon />}
+            </Button>
+          </Tip>
         ) : null}
         {local ? (
           <Tip label={t("open.reveal")}>
-            <Button size="icon-sm" variant="ghost" className={wideAction} aria-label={t("open.reveal")} onClick={() => void actions.openExternal(cwd, "folder", path)}>
+            <Button size="icon-sm" variant="ghost" className={wideAction} aria-label={t("open.reveal")} onClick={revealFile}>
               <FolderOpenIcon />
             </Button>
           </Tip>
         ) : null}
-        {local && !EXECUTABLE.test(path) ? (
+        {canOpenEditor ? (
           <Tip label={t("open.editor")}>
-            <Button size="icon-sm" variant="ghost" className={wideAction} aria-label={t("open.editor")} onClick={() => void actions.openExternal(cwd, "editor", path, line)}>
+            <Button size="icon-sm" variant="ghost" className={wideAction} aria-label={t("open.editor")} onClick={openEditor}>
               <CodeIcon />
             </Button>
           </Tip>
         ) : null}
         <Tip label={t("open.copyFilePath")}>
-          <Button size="icon-sm" variant="ghost" aria-label={t("open.copyFilePath")} onClick={copyPath}>
+          <Button size="icon-sm" variant="ghost" className={wideAction} aria-label={t("open.copyFilePath")} onClick={copyPath}>
             <CopyIcon />
           </Button>
         </Tip>
+        <Menu>
+          <MenuTrigger render={<Button size="icon-sm" variant="ghost" className="@min-[340px]:hidden" aria-label={t("thread.more")} />}>
+            <EllipsisIcon />
+          </MenuTrigger>
+          <MenuPopup align="end">
+            {repoPath ? <MenuCheckboxItem checked={history} onCheckedChange={toggleHistory}><HistoryIcon />{t("git.fileHistory")}</MenuCheckboxItem> : null}
+            {repoPath && content?.kind === "text" ? <MenuCheckboxItem checked={!!blame} onCheckedChange={toggleBlame}><GitCommitHorizontalIcon />{t("git.blame")}</MenuCheckboxItem> : null}
+            {local ? <MenuItem onClick={revealFile}><FolderOpenIcon />{t("open.reveal")}</MenuItem> : null}
+            {canOpenEditor ? <MenuItem onClick={openEditor}><CodeIcon />{t("open.editor")}</MenuItem> : null}
+            <MenuItem onClick={copyPath}><CopyIcon />{t("open.copyFilePath")}</MenuItem>
+          </MenuPopup>
+        </Menu>
         <Tip label={t("common.close")}>
           <Button size="icon-sm" variant="ghost" aria-label={t("common.close")} onClick={actions.closeDrawer}>
             <XIcon />
