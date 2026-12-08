@@ -5,15 +5,26 @@ import { pageVisible } from "~/lib/desktopChrome";
 import { Button } from "../ui/button";
 import { CELL_HEIGHT, CELL_WIDTH, INSET, paintFrame, rgb, terminalKey, terminalSize, type Frame } from "./terminalFrame";
 
+export type SshAuthentication = "private_key" | "password";
+
+export type SshLogin = {
+  target: string;
+  authentication: SshAuthentication;
+  remember_password: boolean;
+  /** Typed in the form; empty means the saved password, or ssh asks in the terminal. */
+  password: string | null;
+  identity: string | null;
+};
+
 type Request =
-  | { op: "connect"; target: string; cols: number; rows: number; background: number }
+  | ({ op: "connect"; cols: number; rows: number; background: number } & SshLogin)
   | { op: "frame"; since: number | null; cols: number; rows: number; scroll: number; background: number }
   | { op: "input"; text: string; paste: boolean }
   | { op: "close" };
 
 export type SshHost = { alias: string; detail: string };
 
-async function desktopInvoke(id: number, request: Request | { op: "hosts" }): Promise<unknown> {
+async function desktopInvoke(id: number, request: Request | { op: "hosts" | "pick_identity" | "open_config" } | { op: "forget"; target: string }): Promise<unknown> {
   const invoke = window.__TAURI_INTERNALS__?.invoke;
   if (!invoke) throw new Error("SSH terminal requires the Windows desktop app");
   return await invoke("ssh_terminal", { id, request });
@@ -25,6 +36,19 @@ export async function terminalInvoke(id: number, request: Request): Promise<Fram
 
 export async function sshHosts(): Promise<SshHost[]> {
   return await desktopInvoke(0, { op: "hosts" }) as SshHost[];
+}
+
+export async function pickSshIdentity(): Promise<string | null> {
+  return await desktopInvoke(0, { op: "pick_identity" }) as string | null;
+}
+
+export async function openSshConfig(): Promise<void> {
+  await desktopInvoke(0, { op: "open_config" });
+}
+
+/** Deletes the passwords Verre saved in Windows Credential Manager for this host. */
+export async function forgetSshPasswords(target: string): Promise<void> {
+  await desktopInvoke(0, { op: "forget", target });
 }
 
 export function SshSurface({ id, background, send, onExit, onError }: {

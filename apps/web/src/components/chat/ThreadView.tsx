@@ -397,7 +397,7 @@ function ThreadHeader({ thread, threadId, gitOpen }: { thread: OpenThread | unde
   );
 
   return (
-    <header {...drag} className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-1 px-(--workspace-gutter) sm:gap-2", chromeClass)}>
+    <header {...drag} className={cn("@container/header flex h-(--workspace-topbar-height) shrink-0 items-center gap-1 px-(--workspace-gutter) sm:gap-2", chromeClass)}>
       <MobileSidebarButton className="size-9 sm:size-8 [&_svg:not([class*='size-'])]:size-5 sm:[&_svg:not([class*='size-'])]:size-5" />
       <div className="flex min-w-0 flex-1 items-center gap-1.5">
         <Tip label={where}>
@@ -410,10 +410,10 @@ function ThreadHeader({ thread, threadId, gitOpen }: { thread: OpenThread | unde
             {summary.live && !editing ? (
               <span className="size-1.5 shrink-0 rounded-full bg-success" aria-label={t("thread.live")} />
             ) : null}
-            {projectLabel ? <span className="max-w-36 truncate">{projectLabel}</span> : null}
+            {projectLabel ? <span className="max-w-36 truncate @max-[30rem]/header:hidden">{projectLabel}</span> : null}
           </button>
         </Tip>
-        {projectLabel ? <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground/45" /> : null}
+        {projectLabel ? <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground/45 @max-[30rem]/header:hidden" /> : null}
         {summary.parent ? (
           <>
             <button

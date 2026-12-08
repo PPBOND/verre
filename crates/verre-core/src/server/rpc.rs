@@ -561,6 +561,11 @@ async fn call(
             let cwd = workspace_cwd(state, client, &params.cwd)?;
             output(core.git_commit(&cwd, params, client.remote()).await?)
         }
+        "workspace.gitCommitDiff" => {
+            let params: GitCommitDiffParams = parse(params)?;
+            let cwd = workspace_cwd(state, client, &params.cwd)?;
+            output(core.git_commit_diff(&cwd, params, client.remote()).await?)
+        }
         "workspace.gitBlame" => {
             let params: GitBlameParams = parse(params)?;
             let cwd = workspace_cwd(state, client, &params.cwd)?;

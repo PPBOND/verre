@@ -705,28 +705,36 @@ pub(crate) fn side_path(
     start: u32,
     end: u32,
 ) -> Option<&str> {
+    if !covers(&result.rows, side, start, end) {
+        return None;
+    }
+    match side {
+        ReviewSide::Old => result.old_path.as_deref(),
+        ReviewSide::New => Some(&result.path),
+        ReviewSide::Source => None,
+    }
+}
+
+/// Whether lines `start..=end` of one side all appear in a single hunk of `rows`.
+pub(crate) fn covers(rows: &[GitReviewRow], side: ReviewSide, start: u32, end: u32) -> bool {
     let mut next = start;
-    for row in &result.rows {
+    for row in rows {
         if row.kind == Kind::Hunk {
             next = start;
         }
         let line = match side {
             ReviewSide::Old => row.old_line,
             ReviewSide::New => row.new_line,
-            ReviewSide::Source => return None,
+            ReviewSide::Source => return false,
         };
         if line == Some(next) {
             if next == end {
-                return match side {
-                    ReviewSide::Old => result.old_path.as_deref(),
-                    ReviewSide::New => Some(&result.path),
-                    ReviewSide::Source => None,
-                };
+                return true;
             }
             next += 1;
         }
     }
-    None
+    false
 }
 
 #[cfg(test)]

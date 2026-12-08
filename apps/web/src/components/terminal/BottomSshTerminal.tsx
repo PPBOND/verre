@@ -5,7 +5,7 @@ import { cn } from "~/lib/utils";
 import { rememberSshTarget, useSshBackground } from "~/state/prefs";
 import { Button } from "../ui/button";
 import { SshHostPicker } from "./SshHostPicker";
-import { SshSurface, terminalInvoke } from "./SshSurface";
+import { SshSurface, terminalInvoke, type SshLogin } from "./SshSurface";
 import { terminalSize } from "./terminalFrame";
 
 const DEFAULT_HEIGHT = 280;
@@ -97,6 +97,8 @@ export default function BottomSshTerminal() {
     setSessions((list) => list.map((item) => (item.id === id ? { ...item, ...patch } : item)));
   }, []);
 
+  const clearPickerError = useCallback(() => setPickerError(""), []);
+
   const dismissPicker = useCallback(() => {
     setPickerOpen(false);
     setPickerError("");
@@ -108,8 +110,9 @@ export default function BottomSshTerminal() {
     setPickerOpen(true);
   }, []);
 
-  async function connect(destination: string) {
-    if (!content.current || liveIds.current.size >= MAX_SESSIONS || connecting !== null) return;
+  async function connect(login: SshLogin): Promise<boolean> {
+    const destination = login.target;
+    if (!content.current || liveIds.current.size >= MAX_SESSIONS || connecting !== null) return false;
     const id = ++nextSessionId;
     liveIds.current.add(id);
     const size = terminalSize(content.current);
@@ -119,15 +122,15 @@ export default function BottomSshTerminal() {
     setPickerError("");
     setMenuOpen(false);
     try {
-      await terminalInvoke(id, { op: "connect", target: destination, background: parseInt(background.slice(1), 16), ...size });
+      await terminalInvoke(id, { op: "connect", ...login, background: parseInt(background.slice(1), 16), ...size });
       if (liveIds.current.has(id)) {
         updateSession(id, { ready: true });
         setSelectedId(id);
         setPickerOpen(false);
         rememberSshTarget(destination);
-      } else {
-        await terminalInvoke(id, { op: "close" });
+        return true;
       }
+      await terminalInvoke(id, { op: "close" });
     } catch (failure) {
       if (liveIds.current.has(id)) {
         liveIds.current.delete(id);
@@ -138,6 +141,7 @@ export default function BottomSshTerminal() {
     } finally {
       setConnecting(null);
     }
+    return false;
   }
 
   async function closeSession(id: number, foldWhenEmpty: boolean) {
@@ -193,7 +197,8 @@ export default function BottomSshTerminal() {
       queue = { tail: Promise.resolve(), queued: 0 };
       queues.current.set(id, queue);
     }
-    if (queue.queued >= 24 || text.length > MAX_INPUT || new TextEncoder().encode(text).length > MAX_INPUT) {
+    // A UTF-16 unit encodes to at most 3 UTF-8 bytes, so keystrokes skip the byte count.
+    if (queue.queued >= 24 || text.length > MAX_INPUT || (text.length * 3 > MAX_INPUT && new TextEncoder().encode(text).length > MAX_INPUT)) {
       updateSession(id, { error: t("ssh.inputLimit") });
       return;
     }
@@ -238,7 +243,8 @@ export default function BottomSshTerminal() {
         <SshHostPicker
           connecting={connecting}
           error={pickerError}
-          onConnect={(target) => void connect(target)}
+          onConnect={connect}
+          onClearError={clearPickerError}
           onDismiss={dismissPicker}
         />
       ) : null}

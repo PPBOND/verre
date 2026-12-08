@@ -3,7 +3,7 @@ import { type CSSProperties, useEffect, useMemo, useState } from "react";
 import { useT } from "~/i18n";
 import { relativeTime } from "~/lib/format";
 import { cn } from "~/lib/utils";
-import { DRAWER_MIN, clampDrawerWidth, setDrawerWidth, usePrefs } from "~/state/prefs";
+import { DRAWER_MIN, WORKSPACE_CHAT_MIN, clampDrawerWidth, setDrawerWidth, setWorkspaceChatWidth, usePrefs } from "~/state/prefs";
 import { actions, useStore } from "~/state/store";
 import { AgentIcon } from "./AgentIcon";
 import { PaneResizeHandle } from "./PaneResizeHandle";
@@ -22,8 +22,6 @@ import { Spinner } from "./ui/primitives";
 import { useHeaderChromeClass, useWindowDragProps } from "./WindowChrome";
 
 const MAX_VIEWPORT_SHARE = 0.72;
-const GIT_DRAWER_SHARE = 0.55;
-const FILE_TREE_WIDTH = 184;
 
 function maxWidth() {
   return Math.max(DRAWER_MIN, Math.floor(window.innerWidth * MAX_VIEWPORT_SHARE));
@@ -33,16 +31,25 @@ function maxWidth() {
 export function RightDrawer({ threadId, gitCwd, gitOpen }: { threadId: string; gitCwd: string | undefined; gitOpen: boolean }) {
   const drawer = useStore((s) => s.rightDrawer);
   const saved = usePrefs((s) => s.drawerWidth);
+  const chatWidth = usePrefs((s) => s.workspaceChatWidth);
   const desktop = useMediaQuery("(min-width: 48rem)");
   const [gitMounted, setGitMounted] = useState(false);
   useEffect(() => { if (gitOpen) setGitMounted(true); }, [gitOpen]);
   const keepGit = !!gitCwd && (gitMounted || gitOpen);
   if (!drawer && !keepGit) return null;
 
-  const extraWidth = drawer?.kind === "files" && drawer.file ? FILE_TREE_WIDTH : 0;
+  // Beside files, diffs and Git the conversation shrinks to half the width it shows at (its column
+  // capped by the chat width setting) and the view takes the rest; closing the view gives it back.
+  const workspace = gitOpen || drawer?.kind === "preview" || drawer?.kind === "changes" || (drawer?.kind === "files" && !!drawer.file);
+  const chat = chatWidth === null
+    ? `max(${WORKSPACE_CHAT_MIN}px, min(100%, var(--chat-content-max-width)) / 2)`
+    : `${chatWidth}px`;
+  const workspaceWidth = `max(${DRAWER_MIN}px, 100% - ${chat})`;
   const size = gitOpen
-    ? { "--git-drawer-width": `min(${saved}px, ${GIT_DRAWER_SHARE * 100}%)` } as CSSProperties
-    : desktop ? { width: saved + extraWidth, maxWidth: `max(${DRAWER_MIN}px, ${MAX_VIEWPORT_SHARE * 100}vw)` } : undefined;
+    ? { "--git-drawer-width": workspaceWidth } as CSSProperties
+    : !desktop ? undefined
+    : workspace ? { width: workspaceWidth }
+    : { width: saved, maxWidth: `max(${DRAWER_MIN}px, ${MAX_VIEWPORT_SHARE * 100}vw)` };
 
   return (
     <>
@@ -63,12 +70,11 @@ export function RightDrawer({ threadId, gitCwd, gitOpen }: { threadId: string; g
             "left-0 z-10 w-1.5 hover:bg-transparent after:pointer-events-none after:absolute after:top-1/2 after:left-0 after:h-8 after:w-px after:-translate-y-1/2 after:rounded-full after:bg-muted-foreground/40 hover:after:bg-ring",
             gitOpen && "@max-[48rem]/thread:hidden!",
           )}
-          resolveWidth={(width, containerWidth) => Math.min(
-            gitOpen ? Math.floor(containerWidth * GIT_DRAWER_SHARE) : maxWidth(),
-            clampDrawerWidth(width - extraWidth) + extraWidth,
-          )}
-          onResize={(width) => setDrawerWidth(width - extraWidth)}
-          onReset={() => setDrawerWidth(480)}
+          resolveWidth={(width, containerWidth) => workspace
+            ? Math.max(DRAWER_MIN, Math.min(containerWidth - WORKSPACE_CHAT_MIN, Math.round(width)))
+            : Math.min(maxWidth(), clampDrawerWidth(width))}
+          onResize={(width, containerWidth) => workspace ? setWorkspaceChatWidth(containerWidth - width) : setDrawerWidth(width)}
+          onReset={() => workspace ? setWorkspaceChatWidth(null) : setDrawerWidth(480)}
         /> : null}
         {keepGit ? <GitChangesWorkspace key={gitCwd} cwd={gitCwd} active={gitOpen} initialPath={gitOpen && drawer?.kind === "changes" ? drawer.path : undefined} /> : null}
         {!drawer || gitOpen ? null : drawer.kind === "raw" ? (

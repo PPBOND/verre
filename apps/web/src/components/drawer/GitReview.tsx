@@ -159,12 +159,6 @@ function GitReviewContent({ cwd, repoRoot, latest, failure, visible }: {
       {blocked ? <p role={review.draft ? undefined : "status"} className="border-b px-3 py-2 text-xs text-warning-foreground">{blocked}</p> : null}
       {contextError ? <p role="alert" className="border-b px-3 py-2 text-xs text-warning-foreground">{contextError}</p> : null}
       <ReviewControls review={review} visible={visible} onJump={(note) => void jumpToNote(note)} />
-      {hasRows ? (
-        <div className="flex items-center gap-1.5 border-b px-2 py-1.5 text-2xs">
-          <span className="rounded bg-diff-deletion px-1.5 py-0.5 text-diff-deletion-foreground">− {t("changes.before")}</span>
-          <span className="rounded bg-diff-addition px-1.5 py-0.5 text-diff-addition-foreground">+ {t("changes.after")}</span>
-        </div>
-      ) : null}
       {!hasRows ? (
         <p className="px-3 py-2 text-xs text-muted-foreground">{t(result.binary ? "changes.binary" : "changes.noText")}</p>
       ) : (

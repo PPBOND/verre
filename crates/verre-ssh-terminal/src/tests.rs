@@ -23,8 +23,11 @@ const TEST_BG: u32 = 0x111318;
 
 #[test]
 fn ssh_destination_is_one_argument() {
-    assert_eq!(&ssh_args("me@dev-box").unwrap()[5..], &["--", "me@dev-box"]);
-    assert!(ssh_args("me@[::1]").is_ok());
+    let private_key = Authentication::PrivateKey;
+    assert!(ssh_args("me@dev-box", None, private_key)
+        .unwrap()
+        .ends_with(&["--", "me@dev-box"]));
+    assert!(ssh_args("me@[::1]", None, private_key).is_ok());
     for target in [
         "",
         "-oProxyCommand=x",
@@ -34,8 +37,50 @@ fn ssh_destination_is_one_argument() {
         "a%PATH%",
         "a\\b",
     ] {
-        assert!(ssh_args(target).is_err(), "{target:?}");
+        assert!(ssh_args(target, None, private_key).is_err(), "{target:?}");
     }
+}
+
+#[test]
+fn ssh_identity_stays_one_argument_with_spaces() {
+    let key = r"C:\My keys\开发-ed25519";
+    let args = ssh_args("dev-box", Some(key), Authentication::PrivateKey).unwrap();
+    assert_eq!(
+        &args[5..],
+        &[
+            "-o",
+            "PreferredAuthentications=publickey",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-i",
+            key,
+            "--",
+            "dev-box"
+        ]
+    );
+    let mut command = Vec::new();
+    for arg in &args[9..] {
+        conpty::append_argument(&mut command, arg).unwrap();
+    }
+    assert_eq!(
+        String::from_utf16(&command).unwrap(),
+        r#" -i "C:\My keys\开发-ed25519" -- dev-box"#,
+    );
+    for invalid in ["relative.key", "-F", "C:\\key\0", "C:\\key\""] {
+        assert!(ssh_args("dev-box", Some(invalid), Authentication::PrivateKey).is_err());
+    }
+    let password = ssh_args("dev-box", None, Authentication::Password).unwrap();
+    assert_eq!(
+        &password[5..],
+        &[
+            "-o",
+            "PreferredAuthentications=password,keyboard-interactive",
+            "-o",
+            "NumberOfPasswordPrompts=3",
+            "--",
+            "dev-box"
+        ]
+    );
 }
 
 #[test]
@@ -138,6 +183,7 @@ fn conpty_round_trip_resize_and_disconnect() {
             ],
             size,
             TEST_BG,
+            None,
         )
         .unwrap();
         let ready = until(&session, size, |frame| frame.to_string().contains("child="));
@@ -185,6 +231,7 @@ fn conpty_drains_output_before_reporting_exit() {
         ],
         size,
         TEST_BG,
+        None,
     )
     .unwrap();
     let frame = until(&session, size, |frame| frame["exitCode"] == 0);
@@ -213,8 +260,8 @@ fn conpty_concurrent_sessions_are_independent() {
         "tests::fixture_child",
         "--nocapture",
     ];
-    let first = Session::spawn(&exe, &args, size, TEST_BG).unwrap();
-    let second = Session::spawn(&exe, &args, size, TEST_BG).unwrap();
+    let first = Session::spawn(&exe, &args, size, TEST_BG, None).unwrap();
+    let second = Session::spawn(&exe, &args, size, TEST_BG, None).unwrap();
 
     let spawn_child = |session: &Session| {
         let ready = until(session, size, |frame| frame.to_string().contains("child="));
@@ -256,6 +303,75 @@ fn conpty_concurrent_sessions_are_independent() {
         unsafe { WaitForSingleObject(child_b.as_raw_handle(), 1_000) },
         WAIT_OBJECT_0
     );
+}
+
+#[test]
+fn askpass_answers_once_then_asks_in_the_terminal() {
+    let size = Size::new(80, 12);
+    let login = askpass::Login {
+        name: "verre-test@host".into(),
+        prompt: ASKPASS_PROMPT.into(),
+        credential: String::new(),
+    };
+    let password = Zeroizing::new("synthetic-saved".to_owned());
+    let askpass = Askpass::with_login(login, false, Some(password)).unwrap();
+    let session = Session::spawn(
+        &std::env::current_exe().unwrap(),
+        &["--ignored", "--exact", "tests::fixture_ssh", "--nocapture"],
+        size,
+        TEST_BG,
+        Some(askpass),
+    )
+    .unwrap();
+    until(&session, size, |frame| {
+        let text = frame.to_string();
+        text.contains("FIRST=synthetic-saved") && text.contains("host's password:")
+    });
+    session.input("typed-secret\r".to_owned(), false).unwrap();
+    let done = until(&session, size, |frame| {
+        frame.to_string().contains("SECOND=typed-secret")
+    });
+    // Typed without echo: the only copy on screen is the fixture's report.
+    assert_eq!(
+        done.to_string().matches("typed-secret").count(),
+        1,
+        "{done}"
+    );
+}
+
+const ASKPASS_PROMPT: &str = "verre-test@host's password: ";
+
+/// Stands in for ssh: asks the askpass program twice, like a rejected first password.
+#[test]
+#[ignore = "launched by the askpass test"]
+fn fixture_ssh() {
+    for label in ["FIRST", "SECOND"] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::fixture_askpass",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let answer = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("ANSWER="))
+            .unwrap_or("");
+        println!("{label}={answer}");
+        io::stdout().flush().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "launched by the askpass test"]
+fn fixture_askpass() {
+    let session = std::env::var(askpass::SESSION).unwrap();
+    print!("ANSWER=");
+    io::stdout().flush().unwrap();
+    askpass::respond(&session, ASKPASS_PROMPT, None);
 }
 
 fn until(session: &Session, size: Size, matches: impl Fn(&Value) -> bool) -> Value {

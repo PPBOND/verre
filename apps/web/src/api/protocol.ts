@@ -15,6 +15,8 @@ import type { FsListParams } from "./bindings/FsListParams";
 import type { FsListResult } from "./bindings/FsListResult";
 import type { GitBlameParams } from "./bindings/GitBlameParams";
 import type { GitBlameResult } from "./bindings/GitBlameResult";
+import type { GitCommitDiffParams } from "./bindings/GitCommitDiffParams";
+import type { GitCommitDiffResult } from "./bindings/GitCommitDiffResult";
 import type { GitCommitParams } from "./bindings/GitCommitParams";
 import type { GitCommitResult } from "./bindings/GitCommitResult";
 import type { GitDiffParams } from "./bindings/GitDiffParams";
@@ -136,6 +138,7 @@ export interface Methods {
   "workspace.gitReview": [GitReviewParams, GitReviewResult];
   "workspace.gitLog": [GitLogParams, GitLogResult];
   "workspace.gitCommit": [GitCommitParams, GitCommitResult];
+  "workspace.gitCommitDiff": [GitCommitDiffParams, GitCommitDiffResult];
   "workspace.gitBlame": [GitBlameParams, GitBlameResult];
   "workspace.gitReviewContext": [GitReviewContextParams, GitReviewRow[]];
   "workspace.listFiles": [WorkspaceFileParams, FsEntry[]];

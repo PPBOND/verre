@@ -24,14 +24,14 @@ use windows_sys::Win32::{
         Threading::{
             CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, GetProcessId,
             InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
-            EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST,
-            PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+            LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_JOB_LIST,
             PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW,
         },
     },
 };
 
-use crate::Size;
+use crate::{Askpass, Size};
 
 pub(crate) struct Console(HPCON);
 
@@ -61,6 +61,7 @@ impl Console {
         program: &Path,
         args: &[&str],
         job: &Job,
+        askpass: Option<&Askpass>,
     ) -> io::Result<OwnedHandle> {
         let exe: Vec<u16> = program.as_os_str().encode_wide().chain([0]).collect();
         let mut command = Vec::new();
@@ -68,19 +69,7 @@ impl Console {
         command.extend(&exe[..exe.len() - 1]);
         command.push(b'"' as u16);
         for arg in args {
-            // Callers supply fixed switches and validated single-word arguments.
-            if arg.is_empty()
-                || arg
-                    .bytes()
-                    .any(|b| b.is_ascii_whitespace() || [0, b'"', b'\\'].contains(&b))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Invalid terminal process argument",
-                ));
-            }
-            command.push(b' ' as u16);
-            command.extend(arg.encode_utf16());
+            append_argument(&mut command, arg)?;
         }
         command.push(0);
 
@@ -103,6 +92,11 @@ impl Console {
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         startup.lpAttributeList = attrs.as_ptr();
         let mut info = PROCESS_INFORMATION::default();
+        let mut flags = EXTENDED_STARTUPINFO_PRESENT;
+        let environment = askpass.map_or(null(), |askpass| {
+            flags |= CREATE_UNICODE_ENVIRONMENT;
+            askpass.environment().as_ptr().cast()
+        });
         checked(unsafe {
             CreateProcessW(
                 exe.as_ptr(),
@@ -110,8 +104,8 @@ impl Console {
                 null(),
                 null(),
                 0,
-                EXTENDED_STARTUPINFO_PRESENT,
-                null(),
+                flags,
+                environment,
                 null(),
                 &startup.StartupInfo,
                 &mut info,
@@ -120,6 +114,28 @@ impl Console {
         drop(unsafe { OwnedHandle::from_raw_handle(info.hThread) });
         Ok(unsafe { OwnedHandle::from_raw_handle(info.hProcess) })
     }
+}
+
+pub(crate) fn append_argument(command: &mut Vec<u16>, arg: &str) -> io::Result<()> {
+    if arg.contains(['\0', '"']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid terminal process argument",
+        ));
+    }
+    command.push(b' ' as u16);
+    let quoted = arg.is_empty() || arg.bytes().any(|b| b.is_ascii_whitespace());
+    if quoted {
+        command.push(b'"' as u16);
+    }
+    command.extend(arg.encode_utf16());
+    if quoted {
+        // The Windows parser consumes half the backslashes before a closing quote.
+        let trailing = arg.bytes().rev().take_while(|&b| b == b'\\').count();
+        command.extend(std::iter::repeat_n(b'\\' as u16, trailing));
+        command.push(b'"' as u16);
+    }
+    Ok(())
 }
 
 impl Drop for Console {

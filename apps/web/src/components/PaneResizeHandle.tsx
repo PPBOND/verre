@@ -11,7 +11,7 @@ export function PaneResizeHandle({ side, className, label, resolveWidth, onResiz
   className?: string;
   label?: string;
   resolveWidth: (width: number, containerWidth: number) => number;
-  onResize: (width: number) => void;
+  onResize: (width: number, containerWidth: number) => void;
   onReset: () => void;
 }) {
   const t = useT();
@@ -52,7 +52,7 @@ export function PaneResizeHandle({ side, className, label, resolveWidth, onResiz
     setInitialEdge(null);
     // A click on the handle is also the first half of its double-click reset.
     if (event.type === "pointerup" && event.clientX !== start.x) {
-      onResize(resolveWidth(start.width + direction * (event.clientX - start.x), start.containerWidth));
+      onResize(resolveWidth(start.width + direction * (event.clientX - start.x), start.containerWidth), start.containerWidth);
     }
   };
 

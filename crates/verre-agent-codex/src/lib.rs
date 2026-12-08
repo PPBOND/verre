@@ -29,6 +29,7 @@ use verre_proto::{
 };
 
 pub use binary::resolve_binary;
+pub use mapping::recorded_file_change;
 
 const SOURCE_KINDS: &[&str] = &[
     "cli",

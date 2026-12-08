@@ -8,6 +8,7 @@
 
 mod blame;
 mod commit;
+mod file_diff;
 mod file_log;
 mod graph;
 mod log;
@@ -33,11 +34,11 @@ use gix::{
 };
 use verre_agent_api::Result;
 use verre_proto::rpc::{
-    GitBlameParams, GitBlameResult, GitCommitParams, GitCommitResult, GitCommitSummary,
-    GitLogParams, GitLogResult, GitRefLabel,
+    GitBlameParams, GitBlameResult, GitCommitDiffParams, GitCommitDiffResult, GitCommitParams,
+    GitCommitResult, GitCommitSummary, GitLogParams, GitLogResult, GitRefLabel,
 };
 
-use crate::{bad_request, files, internal};
+use crate::{bad_request, files, internal, not_found};
 
 /// Unused walks are dropped after this long.
 pub(crate) const IDLE: Duration = Duration::from_secs(30);
@@ -204,6 +205,42 @@ fn parse_id(repo: &gix::Repository, raw: &str) -> Result<ObjectId> {
     Ok(id)
 }
 
+/// Resolves what a user typed to a commit: a full id, then a reference name the way Git
+/// abbreviates them (`main`, `v1.0`, `origin/main`), then an id prefix of at least 4 digits.
+fn resolve_commit(repo: &gix::Repository, raw: &str) -> Result<ObjectId> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 255 {
+        return Err(bad_request("Expected a commit id or a branch or tag name"));
+    }
+    if let Ok(id) = parse_id(repo, raw) {
+        return Ok(id);
+    }
+    if let Ok(Some(mut reference)) = repo.try_find_reference(raw) {
+        let commit = reference
+            .peel_to_commit()
+            .map_err(|_| bad_request(format!("{raw} does not point to a commit")))?;
+        return Ok(commit.id);
+    }
+    let prefix = raw.to_ascii_lowercase();
+    if let Ok(prefix) = gix::hash::Prefix::from_hex(&prefix) {
+        match repo.objects.lookup_prefix(prefix, None).map_err(internal)? {
+            Some(Ok(id)) => {
+                let commit = repo
+                    .find_commit(id)
+                    .map_err(|_| bad_request(format!("{raw} is not a commit")))?;
+                return Ok(commit.id);
+            }
+            Some(Err(())) => {
+                return Err(bad_request(format!(
+                    "Several objects start with {raw}; type more of the id"
+                )))
+            }
+            None => {}
+        }
+    }
+    Err(not_found(format!("No commit, branch or tag named {raw}")))
+}
+
 fn is_binary(data: &[u8]) -> bool {
     data[..data.len().min(8000)].contains(&0)
 }
@@ -348,7 +385,21 @@ impl Caches {
     }
 
     pub(crate) fn commit(&self, repo: &Repo, params: &GitCommitParams) -> Result<GitCommitResult> {
-        commit::detail(&repo.repo, parse_id(&repo.repo, &params.id)?)
+        commit::detail(&repo.repo, resolve_commit(&repo.repo, &params.id)?)
+    }
+
+    pub(crate) fn commit_diff(
+        &self,
+        repo: &Repo,
+        params: &GitCommitDiffParams,
+    ) -> Result<GitCommitDiffResult> {
+        let old_path = params.old_path.as_deref().map(repo_path).transpose()?;
+        file_diff::diff(
+            &repo.repo,
+            parse_id(&repo.repo, &params.id)?,
+            repo_path(&params.path)?,
+            old_path,
+        )
     }
 
     /// Returns the cached value for `key` when `fresh` accepts it, else builds a new one without

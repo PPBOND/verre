@@ -819,6 +819,8 @@ pub struct ReviewSaveParams {
     pub end_line: u32,
     pub context_line: Option<u32>,
     pub text: String,
+    /// Full id of the commit whose changes the note is on; `snapshot` must be the same id.
+    pub commit: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1090,7 +1092,7 @@ pub struct GitGraphLine {
 #[ts(export)]
 pub struct GitCommitParams {
     pub cwd: String,
-    /// Full commit id.
+    /// Full or abbreviated commit id, or a branch, tag or other reference name.
     pub id: String,
 }
 
@@ -1121,6 +1123,35 @@ pub struct GitCommitResult {
     pub files: Vec<GitFileChange>,
     /// More files changed than `files` lists.
     pub files_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct GitCommitDiffParams {
+    pub cwd: String,
+    /// Full commit id.
+    pub id: String,
+    /// A file from the commit's `files`.
+    pub path: String,
+    /// The file's path in the first parent when it was renamed.
+    pub old_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GitCommitDiffResult {
+    pub path: String,
+    pub old_path: Option<String>,
+    /// Changes from the first parent, or from nothing for a root commit, with 3 lines of context.
+    pub rows: Vec<GitReviewRow>,
+    pub binary: bool,
+    /// The file is too large to compare, or `rows` stops at the row limit.
+    pub truncated: bool,
+    /// Notes saved on this file's changes in this commit.
+    #[serde(default)]
+    pub notes: Vec<ReviewNote>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

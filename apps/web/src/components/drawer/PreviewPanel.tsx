@@ -10,11 +10,12 @@ import { errorMessage, toast } from "~/state/toast";
 import { splitHighlighted, useHighlighter } from "../chat/highlight";
 import { ReviewMarkdown } from "../chat/Markdown";
 import { Button } from "../ui/button";
-import { Tip } from "../ui/overlay";
+import { ContextMenu, MenuItem, Tip } from "../ui/overlay";
 import { Spinner } from "../ui/primitives";
 import { Segmented } from "../ui/segmented";
 import { useHeaderChromeClass, useWindowDragProps } from "../WindowChrome";
 import { type Blame, BlameCell, useBlame } from "./GitBlame";
+import { type CommitFile, CommitFileDiff } from "./CommitFileDiff";
 import { CommitDetail, FileHistory, repoRelativePath } from "./GitHistory";
 import { overlaps, ReviewCode, ReviewControls, ReviewGutter, ReviewLines, REVIEW_WINDOW_THRESHOLD, useReview } from "./Review";
 
@@ -64,12 +65,16 @@ function BlameNotice({ blame, options, text }: { blame: Blame; options: BlameOpt
   );
 }
 
-function SourceView({ text, language, line, jump, area, lastLine, review, blameOptions }: {
+function SourceView({ text, language, line, jump, area, lastLine, review, blameOptions, onTrace }: {
   text: string; language: string | undefined; line?: number;
   jump?: { index: number; request: number }; area: RefObject<HTMLDivElement | null>;
   lastLine: number; review: ReturnType<typeof useReview>; blameOptions?: BlameOptions;
+  /** Opens the commit that last changed a 1-based line; the line's right-click menu offers it. */
+  onTrace?: (line: number) => void;
 }) {
+  const t = useT();
   const highlight = useHighlighter();
+  const clicked = useRef<{ line: number | null; selection: string }>({ line: null, selection: "" });
   const blame = useBlame({
     cwd: blameOptions?.cwd ?? "", path: blameOptions?.path ?? "", revision: blameOptions?.revision ?? 0,
     fileSnapshot: blameOptions?.fileSnapshot ?? null, enabled: !!blameOptions,
@@ -86,34 +91,65 @@ function SourceView({ text, language, line, jump, area, lastLine, review, blameO
   return (
     <>
       {blameOptions ? <BlameNotice blame={blame} options={blameOptions} text={text} /> : null}
-      <ReviewLines
-        area={area}
-        count={plain.length}
-        jump={jump}
-        className="file-preview-scrollbar flex-1"
-        onRange={blame.setRange}
-        renderRow={(index, fixed) => {
-          const number = index + 1;
-          const target = number === line || overlaps(review.active, "source", number);
+      <ContextMenu
+        disabled={!onTrace}
+        content={() => {
+          const { line: number, selection } = clicked.current;
           return (
-            <div className={cn("flex border-l-2 border-transparent", target && "border-info bg-info/15")}>
-              {blameOptions ? <BlameCell blame={blame} index={index} onOpen={blameOptions.onOpen} /> : null}
-              {number <= lastLine ? <ReviewGutter review={review} side="source" line={number} width={gutter} /> : (
-                <span style={{ width: gutter }} className="box-content shrink-0 select-none px-2 text-end text-muted-foreground/60">{number}</span>
-              )}
-              <ReviewCode text={plain[index] ?? ""} html={html?.[index]} highlight={highlight} language={language} fixed={fixed} />
-            </div>
+            <>
+              {number !== null && onTrace ? (
+                <MenuItem onClick={() => onTrace(number)}>
+                  <GitCommitHorizontalIcon />
+                  {t("git.traceLine", { line: number })}
+                </MenuItem>
+              ) : null}
+              {selection ? (
+                <MenuItem onClick={() => void copyText(selection).then((ok) => ok && toast.success(t("common.copied")))}>
+                  <CopyIcon />
+                  {t("common.copy")}
+                </MenuItem>
+              ) : null}
+            </>
           );
         }}
-      />
+      >
+        <div className="flex min-h-0 flex-1 flex-col" onContextMenuCapture={(event) => {
+          const row = event.target instanceof Element ? event.target.closest("[data-review-row]") : null;
+          clicked.current = {
+            line: row ? Number(row.getAttribute("data-review-row")) + 1 : null,
+            selection: window.getSelection()?.toString() ?? "",
+          };
+        }}>
+          <ReviewLines
+            area={area}
+            count={plain.length}
+            jump={jump}
+            className="file-preview-scrollbar flex-1"
+            onRange={blame.setRange}
+            renderRow={(index, fixed) => {
+              const number = index + 1;
+              const target = number === line || overlaps(review.active, "source", number);
+              return (
+                <div className={cn("flex border-l-2 border-transparent", target && "border-info bg-info/15")}>
+                  {blameOptions ? <BlameCell blame={blame} index={index} onOpen={blameOptions.onOpen} /> : null}
+                  {number <= lastLine ? <ReviewGutter review={review} side="source" line={number} width={gutter} /> : (
+                    <span style={{ width: gutter }} className="box-content shrink-0 select-none px-2 text-end text-muted-foreground/60">{number}</span>
+                  )}
+                  <ReviewCode text={plain[index] ?? ""} html={html?.[index]} highlight={highlight} language={language} fixed={fixed} />
+                </div>
+              );
+            }}
+          />
+        </div>
+      </ContextMenu>
     </>
   );
 }
 
-function WorkspaceText({ result, cwd, path, line, language, mode, toSource, blame }: {
+function WorkspaceText({ result, cwd, path, line, language, mode, toSource, blame, onTrace }: {
   result: WorkspaceFileResult & { content: Extract<WorkspaceFileResult["content"], { kind: "text" }> };
   cwd: string; path: string; line?: number; language?: string; mode: "preview" | "source"; toSource: () => void;
-  blame?: BlameOptions;
+  blame?: BlameOptions; onTrace?: (line: number) => void;
 }) {
   const t = useT();
   const { content, review: info } = result;
@@ -215,7 +251,7 @@ function WorkspaceText({ result, cwd, path, line, language, mode, toSource, blam
       ) : null}
       {!markdown ? (
         <SourceView text={content.text} language={language} line={noteJump ? noteJump.index + 1 : line}
-          jump={noteJump ?? lineJump} area={review.area} lastLine={info?.lastLine ?? 0} review={review} blameOptions={blame} />
+          jump={noteJump ?? lineJump} area={review.area} lastLine={info?.lastLine ?? 0} review={review} blameOptions={blame} onTrace={onTrace} />
       ) : null}
       {content.truncated ? (
         <p className="shrink-0 border-t bg-background/95 px-4 py-1.5 text-xs text-muted-foreground">{t("preview.truncated")}</p>
@@ -228,7 +264,9 @@ function WorkspaceText({ result, cwd, path, line, language, mode, toSource, blam
 export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: string; line?: number; onBack?: () => void }) {
   const t = useT();
   const drag = useWindowDragProps();
-  const chromeClass = useHeaderChromeClass("drawer");
+  // Opened from the file list, the list sits at the window edge and keeps clear of the caption buttons instead.
+  const edgeChrome = useHeaderChromeClass("drawer");
+  const chromeClass = onBack ? "" : edgeChrome;
   const local = useIsLocalDesktop();
   const [state, setState] = useState<LoadState>({ loading: true });
   const [attempt, setAttempt] = useState(0);
@@ -236,6 +274,7 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
   const [blameOn, setBlameOn] = useState(false);
   const [history, setHistory] = useState(false);
   const [commit, setCommit] = useState<string | null>(null);
+  const [commitFile, setCommitFile] = useState<CommitFile | null>(null);
   const gitStatus = useStore((s) => (cwd ? s.gitStatus[cwd] : undefined));
 
   useEffect(() => {
@@ -256,7 +295,7 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
   const name = basename(path) || path;
   const copyPath = () => void copyText(result?.resolvedPath ?? path).then((ok) => ok && toast.success(t("common.copied")));
   const language = content?.kind === "text" ? (content.language ?? path.split(".").at(-1)) : undefined;
-  const wideAction = onBack ? "@max-[420px]:hidden" : undefined;
+  const wideAction = onBack ? "@max-[560px]:hidden" : undefined;
 
   useEffect(() => {
     if (isMarkdown && line) setMode("source");
@@ -269,8 +308,34 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
   const repoPath = result && gitStatus?.isRepo && gitStatus.root ? repoRelativePath(gitStatus.root, cwd, result.resolvedPath) : null;
   const blame = blameOn && repoPath && content?.kind === "text" ? {
     cwd, path: repoPath, revision: attempt, truncated: content.truncated, fileSnapshot: result?.review?.snapshot ?? null,
-    onOpen: setCommit, onReload: () => setAttempt((n) => n + 1),
+    onOpen: openCommit, onReload: () => setAttempt((n) => n + 1),
   } : undefined;
+  function openCommit(id: string) {
+    setCommit(id);
+    setCommitFile(null);
+  }
+  /** Opens the change that last touched `number` of `path`, scrolled to that line. */
+  async function traceLine(path: string, number: number) {
+    try {
+      const found = await client().request("workspace.gitBlame", { cwd, path, startLine: number, endLine: number });
+      const snapshot = result?.review?.snapshot;
+      if (snapshot && found.fileSnapshot !== undefined && found.fileSnapshot !== snapshot) {
+        toast.info(t("git.lineChanged"));
+        return;
+      }
+      const range = found.ranges[0];
+      if (!range) return;
+      if (!range.commit) {
+        toast.info(t("git.lineUncommitted"));
+        return;
+      }
+      setCommit(range.commit);
+      setCommitFile({ path: range.sourcePath ?? path, line: range.sourceLine + number - range.startLine });
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  }
+  const trace = repoPath && content?.kind === "text" ? (number: number) => void traceLine(repoPath, number) : undefined;
   const toggleBlame = () => {
     setBlameOn(!blameOn);
     setHistory(false);
@@ -346,10 +411,15 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
           </Button>
         </Tip>
       </div>
-      {commit ? <CommitDetail cwd={cwd} id={commit} onSelect={setCommit} onBack={() => setCommit(null)} /> : null}
+      {commit && commitFile ? <CommitFileDiff cwd={cwd} id={commit} file={commitFile} onBack={() => setCommitFile(null)} /> : null}
+      {commit ? (
+        <div className={cn("flex min-h-0 flex-1 flex-col", commitFile && "hidden")}>
+          <CommitDetail cwd={cwd} id={commit} onSelect={openCommit} onBack={() => setCommit(null)} openPath={commitFile?.path} onOpenFile={setCommitFile} />
+        </div>
+      ) : null}
       {history && repoPath ? (
         <div className={cn("flex min-h-0 flex-1 flex-col", commit && "hidden")}>
-          <FileHistory cwd={cwd} path={repoPath} revision={attempt} selected={commit} onSelect={setCommit} />
+          <FileHistory cwd={cwd} path={repoPath} revision={attempt} selected={commit} onSelect={openCommit} />
         </div>
       ) : null}
       <div className={cn("min-h-0 flex-1", content?.kind === "text" ? "flex flex-col" : "file-preview-scrollbar overflow-auto", (commit || (history && repoPath)) && "hidden")}>
@@ -368,7 +438,7 @@ export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: s
           </div>
         ) : result && content?.kind === "text" ? (
           <WorkspaceText key={content.kind + (result.review?.snapshot ?? "")} result={{ ...result, content }} cwd={cwd} path={path}
-            line={line} language={language} mode={isMarkdown ? mode : "source"} toSource={() => setMode("source")} blame={blame} />
+            line={line} language={language} mode={isMarkdown ? mode : "source"} toSource={() => setMode("source")} blame={blame} onTrace={trace} />
         ) : content?.kind === "image" ? (
           <div className="flex min-h-full items-center justify-center p-4">
             <img

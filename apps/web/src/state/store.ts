@@ -76,7 +76,8 @@ export interface DraftReply {
   text: string;
 }
 
-type DraftReview = ReviewNote & { agentPath?: string };
+/** `commit` is set when the note is on a commit's changes rather than the work tree's. */
+type DraftReview = ReviewNote & { agentPath?: string; commit?: string };
 
 interface Draft {
   text: string;

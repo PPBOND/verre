@@ -1,5 +1,7 @@
 import type { GitBlameParams } from "~/api/bindings/GitBlameParams";
 import type { GitBlameResult } from "~/api/bindings/GitBlameResult";
+import type { GitCommitDiffParams } from "~/api/bindings/GitCommitDiffParams";
+import type { GitCommitDiffResult } from "~/api/bindings/GitCommitDiffResult";
 import type { GitCommitParams } from "~/api/bindings/GitCommitParams";
 import type { GitCommitResult } from "~/api/bindings/GitCommitResult";
 import type { GitCommitSummary } from "~/api/bindings/GitCommitSummary";
@@ -52,11 +54,13 @@ function build(): MockCommit[] {
       main = commitId;
     }
     const [name, email] = AUTHORS[index % AUTHORS.length]!;
-    const path = PATHS[index % PATHS.length]!;
     chronological.push({
       id: commitId, parents, subject: parents.length > 1 ? "Merge branch 'feat/preview'" : `${SUBJECTS[index % SUBJECTS.length]} (#${index + 1})`,
       authorName: name, authorEmail: email, authorTime: now - (total - index) * 5400, refs: [],
-      files: [{ path, status: index === 0 ? "added" : "modified", additions: (index * 7) % 40 + 1, deletions: (index * 3) % 12, oldPath: null }],
+      files: Array.from({ length: 1 + (index % 2) * 2 }, (_, offset) => ({
+        path: PATHS[(index + offset) % PATHS.length]!, status: index === 0 ? "added" : "modified",
+        additions: ((index + offset) * 7) % 40 + 1, deletions: ((index + offset) * 3) % 12, oldPath: null,
+      })),
     });
   }
   // Newest: 24 branches cut from the same commit and merged one by one, wider than the graph shows.
@@ -161,10 +165,26 @@ export function mockGitLog(params: GitLogParams): GitLogResult {
   };
 }
 
-export function mockGitCommit(params: GitCommitParams): GitCommitResult {
+/** Finds a commit the way the core does: full id, then a ref name, then an id prefix. */
+function resolve(raw: string) {
   const { commits, index } = repository();
-  const row = index.get(params.id);
-  if (row === undefined) throw new RpcFailure("not_found", "No such commit");
+  const name = raw.trim();
+  const id = name.toLowerCase();
+  const exact = index.get(id);
+  if (exact !== undefined) return exact;
+  const named = commits.findIndex((commit) => commit.refs.some((ref) => ref.name === name));
+  if (named >= 0) return named;
+  if (/^[0-9a-f]{4,39}$/.test(id)) {
+    const matches = commits.flatMap((commit, row) => commit.id.startsWith(id) ? [row] : []);
+    if (matches.length > 1) throw new RpcFailure("bad_request", `Several objects start with ${name}; type more of the id`);
+    if (matches.length) return matches[0]!;
+  }
+  throw new RpcFailure("not_found", `No commit, branch or tag named ${name}`);
+}
+
+export function mockGitCommit(params: GitCommitParams): GitCommitResult {
+  const { commits } = repository();
+  const row = resolve(params.id);
   const commit = commits[row]!;
   const signature = { name: commit.authorName, email: commit.authorEmail, time: commit.authorTime, offsetMinutes: 0 };
   return {
@@ -193,4 +213,23 @@ export function mockGitBlame(params: GitBlameParams, lineCount: number, fileSnap
     ranges.push(commit ? { startLine: line, lineCount: 1, commit: commit.id, sourceLine: line } : { startLine: line, lineCount: 1, sourceLine: line });
   }
   return { path: params.path, snapshot: "mock", fileSnapshot, lineCount, ranges, commits: [...used.values()] };
+}
+
+/** A file's changes in a mock commit: one hunk where every fifth line was rewritten. */
+export function mockGitCommitDiff(params: GitCommitDiffParams): GitCommitDiffResult {
+  if (!repository().index.has(params.id)) throw new RpcFailure("not_found", "No such commit");
+  const base = { path: params.path, oldPath: params.oldPath ?? null, truncated: false, notes: [] };
+  if (/\.(?:png|jpe?g|gif|webp|dat)$/i.test(params.path)) return { ...base, rows: [], binary: true };
+  const lines = 120;
+  const rows: GitCommitDiffResult["rows"] = [{ kind: "hunk", text: `@@ -1,${lines} +1,${lines} @@`, oldLine: null, newLine: null }];
+  for (let line = 1; line <= lines; line += 1) {
+    const text = `  const value${line} = compute(${line});`;
+    if (line % 5) {
+      rows.push({ kind: "context", text, oldLine: line, newLine: line });
+    } else {
+      rows.push({ kind: "removed", text: `  const value${line} = legacy(${line});`, oldLine: line, newLine: null });
+      rows.push({ kind: "added", text, oldLine: null, newLine: line });
+    }
+  }
+  return { ...base, rows, binary: false };
 }

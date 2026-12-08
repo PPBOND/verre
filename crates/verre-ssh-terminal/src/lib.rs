@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+mod askpass;
 mod conpty;
 mod hosts;
 mod screen;
@@ -15,10 +16,13 @@ use std::{
     time::Instant,
 };
 
+pub use askpass::handle_askpass;
+use askpass::Askpass;
 use conpty::{Console, Job};
-pub use hosts::{config_hosts, Host};
+pub use hosts::{config_hosts, open_config, Host};
 pub use screen::{Frame, Size};
 use screen::{Parser, Screen};
+use zeroize::Zeroizing;
 
 const CHUNK: usize = 32 * 1024;
 const MAX_INPUT: usize = 64 * 1024;
@@ -30,9 +34,35 @@ pub struct Session {
     input: SyncSender<Option<Vec<u8>>>,
 }
 
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Authentication {
+    PrivateKey,
+    Password,
+}
+
 impl Session {
-    pub fn connect(target: &str, size: Size, background: u32) -> io::Result<Self> {
-        let args = ssh_args(target)?;
+    pub fn connect(
+        target: &str,
+        identity: Option<&str>,
+        authentication: Authentication,
+        password: Option<String>,
+        remember_password: bool,
+        size: Size,
+        background: u32,
+    ) -> io::Result<Self> {
+        let password = password.map(Zeroizing::new);
+        let identity = match authentication {
+            Authentication::PrivateKey => identity,
+            Authentication::Password => None,
+        };
+        let args = ssh_args(target, identity, authentication)?;
+        if identity.is_some_and(|path| !Path::new(path).is_file()) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "SSH private key file is unavailable",
+            ));
+        }
         let ssh = conpty::system_directory()?.join("OpenSSH/ssh.exe");
         if !ssh.is_file() {
             return Err(io::Error::new(
@@ -40,10 +70,19 @@ impl Session {
                 "Windows OpenSSH Client (ssh.exe) is unavailable",
             ));
         }
-        Self::spawn(&ssh, &args, size, background)
+        let uses_password = matches!(authentication, Authentication::Password);
+        let password = password.filter(|text| uses_password && !text.is_empty());
+        let askpass = Askpass::new(&ssh, &args, remember_password && uses_password, password)?;
+        Self::spawn(&ssh, &args, size, background, askpass)
     }
 
-    fn spawn(program: &Path, args: &[&str], size: Size, background: u32) -> io::Result<Self> {
+    fn spawn(
+        program: &Path,
+        args: &[&str],
+        size: Size,
+        background: u32,
+        askpass: Option<Askpass>,
+    ) -> io::Result<Self> {
         let job = Arc::new(Job::new()?);
         let (pty, mut reader, mut writer) = Console::new(size)?;
         let (output, chunks) = mpsc::sync_channel(32);
@@ -80,7 +119,7 @@ impl Session {
                 }
             })?;
 
-        let process = pty.spawn(program, args, &job)?;
+        let process = pty.spawn(program, args, &job, askpass.as_ref())?;
         let session = Self {
             console: Arc::new(Mutex::new(Some(pty))),
             job,
@@ -95,6 +134,7 @@ impl Session {
             .name("verre-ssh-exit".into())
             .spawn(move || {
                 let code = conpty::wait(process).unwrap_or(1);
+                drop(askpass);
                 job.terminate();
                 let _ = input.try_send(None);
                 let pty = console.lock().unwrap().take();
@@ -196,6 +236,17 @@ fn parse_output(screen: &Mutex<Screen>, chunks: Receiver<Vec<u8>>) {
 }
 
 // Restrict the destination to one argument, including when OpenSSH expands it in config.
+/// Removes the passwords Verre saved for a host the user no longer wants listed.
+pub fn forget_passwords(target: &str) -> io::Result<()> {
+    if !valid_target(target) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Enter an SSH host alias or user@host",
+        ));
+    }
+    askpass::forget_passwords(target)
+}
+
 fn valid_target(target: &str) -> bool {
     !target.is_empty()
         && target.len() <= 255
@@ -205,22 +256,45 @@ fn valid_target(target: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-@:[]".contains(&b))
 }
 
-fn ssh_args(target: &str) -> io::Result<[&str; 7]> {
+fn ssh_args<'a>(
+    target: &'a str,
+    identity: Option<&'a str>,
+    authentication: Authentication,
+) -> io::Result<Vec<&'a str>> {
     if !valid_target(target) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Enter an SSH host alias or user@host",
         ));
     }
-    Ok([
+    let mut args = vec![
         "-t",
         "-o",
         "ServerAliveInterval=60",
         "-o",
         "ConnectTimeout=15",
-        "--",
-        target,
-    ])
+    ];
+    match authentication {
+        Authentication::PrivateKey => args.extend(["-o", "PreferredAuthentications=publickey"]),
+        Authentication::Password => args.extend([
+            "-o",
+            // Many servers ask for the password through PAM keyboard-interactive instead.
+            "PreferredAuthentications=password,keyboard-interactive",
+            "-o",
+            "NumberOfPasswordPrompts=3",
+        ]),
+    }
+    if let Some(path) = identity {
+        if !Path::new(path).is_absolute() || path.chars().any(|c| c.is_control() || c == '"') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Select an absolute path to an SSH private key",
+            ));
+        }
+        args.extend(["-o", "IdentitiesOnly=yes", "-i", path]);
+    }
+    args.extend(["--", target]);
+    Ok(args)
 }
 
 #[cfg(test)]

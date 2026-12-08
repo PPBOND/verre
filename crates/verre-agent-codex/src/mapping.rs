@@ -431,6 +431,57 @@ pub(crate) fn diffs(raw: &Value) -> Vec<ToolContent> {
         .collect()
 }
 
+/// Reads a completed edit from a Codex history item or legacy rollout event.
+pub fn recorded_file_change(
+    id: String,
+    turn_id: Option<String>,
+    ts: Option<i64>,
+    changes: &Value,
+) -> Option<ItemDraft> {
+    let content = if let Some(changes) = changes.as_object() {
+        changes.iter().filter_map(|(path, change)| {
+            let (old_text, new_text, unified) = match change["type"].as_str()? {
+                "add" => (None, Some(change["content"].as_str()?.to_owned()), None),
+                "delete" => (Some(change["content"].as_str()?.to_owned()), None, None),
+                "update" => (None, None, Some(change["unified_diff"].as_str()?.to_owned())),
+                _ => return None,
+            };
+            Some(ToolContent::Diff {
+                path: display_path(path),
+                old_text,
+                new_text,
+                unified,
+            })
+        }).collect::<Vec<_>>()
+    } else {
+        diffs(changes)
+    };
+    if content.is_empty() {
+        return None;
+    }
+    let locations = content.iter().filter_map(|block| match block {
+        ToolContent::Diff { path, .. } => Some(ToolLocation { path: path.clone(), line: None }),
+        _ => None,
+    }).collect();
+    Some(ItemDraft {
+        id: id.clone(),
+        ts,
+        turn_id,
+        kind: ItemKind::ToolCall(ToolCall {
+            call_id: id,
+            kind: ToolKind::Edit,
+            name: None,
+            title: "Edit files".into(),
+            status: ToolStatus::Completed,
+            input: None,
+            output: None,
+            content,
+            locations,
+            child_thread_ids: Vec::new(),
+        }),
+    })
+}
+
 pub(crate) fn locations(raw: &Value) -> Vec<ToolLocation> {
     array(raw)
         .iter()

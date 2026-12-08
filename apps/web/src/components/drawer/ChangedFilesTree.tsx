@@ -44,6 +44,16 @@ const STATUS: Record<string, [string, string]> = {
 
 type Selection = { selected?: string; selectedDisplay: string; onSelect: (path: string) => void };
 
+/** Folders holding only one folder show as one row, `apps/web/src`, so deep paths keep room for file names. */
+function compact(name: string, node: Node): [string, Node] {
+  while (node.files.length === 0 && node.folders.size === 1) {
+    const [child, next] = node.folders.entries().next().value!;
+    name = `${name}/${child}`;
+    node = next;
+  }
+  return [name, node];
+}
+
 function Folder({ name, prefix, node, ...selection }: Selection & { name: string; prefix: string; node: Node }) {
   const active = selection.selectedDisplay.startsWith(prefix);
   const [open, setOpen] = useState(active);
@@ -51,12 +61,12 @@ function Folder({ name, prefix, node, ...selection }: Selection & { name: string
   return (
     <div>
       <button type="button" aria-expanded={open} title={prefix} onClick={() => setOpen(!open)}
-        className="flex h-8 w-full items-center gap-1.5 rounded-md px-2 text-start text-xs hover:bg-accent">
+        className="flex h-7 w-full items-center gap-1.5 rounded-md px-1.5 text-start text-xs hover:bg-accent">
         <ChevronRightIcon className={cn("size-3 shrink-0 text-muted-foreground", open && "rotate-90")} />
         <FolderIcon className="size-3.5 shrink-0 text-muted-foreground" />
-        <span className="truncate">{name}</span>
+        <span className="truncate" dir="rtl"><bdi>{name}</bdi></span>
       </button>
-      {open ? <div className="ms-3 border-s ps-1"><Tree node={node} prefix={prefix} {...selection} /></div> : null}
+      {open ? <div className="ms-3 border-s ps-0.5"><Tree node={node} prefix={prefix} {...selection} /></div> : null}
     </div>
   );
 }
@@ -64,16 +74,17 @@ function Folder({ name, prefix, node, ...selection }: Selection & { name: string
 function Tree({ node, prefix, ...selection }: Selection & { node: Node; prefix: string }) {
   return (
     <>
-      {[...node.folders].map(([name, child]) => (
-        <Folder key={name} name={name} node={child} prefix={`${prefix}${name}/`} {...selection} />
-      ))}
+      {[...node.folders].map(([key, folder]) => {
+        const [name, child] = compact(key, folder);
+        return <Folder key={key} name={name} node={child} prefix={`${prefix}${name}/`} {...selection} />;
+      })}
       {node.files.map(({ file, name }) => {
         const active = selection.selected === file.path;
         const style = file.status ? STATUS[file.status] ?? ["?", "text-muted-foreground"] : null;
         return (
           <button type="button" key={file.path} title={file.path} aria-current={active || undefined}
             onClick={() => selection.onSelect(file.path)}
-            className={cn("flex h-8 w-full min-w-0 items-center gap-2 rounded-md px-2 text-start text-xs hover:bg-accent", active && "bg-accent")}>
+            className={cn("flex h-7 w-full min-w-0 items-center gap-1.5 rounded-md px-1.5 text-start text-xs hover:bg-accent", active && "bg-accent")}>
             {style ? <span className={cn("w-3 shrink-0 font-mono font-semibold", style[1])} aria-hidden>{style[0]}</span>
               : <FileDiffIcon className="size-3.5 shrink-0 text-muted-foreground" />}
             <span className="min-w-0 flex-1 truncate font-mono">{name}</span>
